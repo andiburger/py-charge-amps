@@ -48,7 +48,7 @@ async def index():
             return send_file(
                 output,
                 as_attachment=True,
-                download_name="charging_sessions.xlsx",
+                download_name=f"charging_sessions_{start_date.strftime('%Y-%m-%d')}_to_{end_date.strftime('%Y-%m-%d')}.xlsx",
                 mimetype=
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             )
