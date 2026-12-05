@@ -96,9 +96,9 @@ class ChargePointConnectorStatus:
     """Class representing the status of a connector of a charge point."""
     charge_point_id: str
     connector_id: int
-    total_consumption_kwh: float
-    status: str
-    measurements: list[ChargePointMeasurement] | None
+    total_consumption_kwh: float | None = 0.0
+    status: str = "Unknown"
+    measurements: list[ChargePointMeasurement] | None = None
     start_time: datetime | None = datetime_field()
     end_time: datetime | None = datetime_field()
     session_id: str | None = None

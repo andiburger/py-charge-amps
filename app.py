@@ -462,6 +462,71 @@ async def api_test_connection():
         return jsonify({"ok": False, "error": msg}), status
 
 
+@app.route("/api/status", methods=["GET", "POST"])
+async def api_wallbox_status():
+    """Fetch live status and real-time power measurements for owned chargepoints."""
+    data = request.get_json(silent=True) or request.args or {}
+    cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg, data)
+    key = get_or_create_encryption_key()
+    conn = cfg.get_connection_config(key)
+    if not conn["is_configured"]:
+        return jsonify({"error": translate("err_not_configured", lang)}), 400
+
+    requested_cp_id = (data.get("charge_point_id") or "").strip()
+    try:
+        async with Client(
+            conn["email"], conn["password"], conn["api_key"], conn["base_url"]
+        ) as client:
+            charge_points = await client.get_chargepoints()
+            if not charge_points:
+                return jsonify({"ok": True, "stations": []})
+
+            targets = [
+                cp for cp in charge_points
+                if not requested_cp_id or str(cp.id) == requested_cp_id
+            ] or [charge_points[0]]
+
+            stations = []
+            for cp in targets:
+                cp_status = await client.get_chargepoint_status(cp.id)
+                connectors_out = []
+                station_power_kw = 0.0
+                for cs in cp_status.connector_statuses or []:
+                    power_w = 0.0
+                    phases_active = 0
+                    for m in cs.measurements or []:
+                        current = float(m.current or 0.0)
+                        voltage = float(m.voltage or 0.0)
+                        if current > 0:
+                            phases_active += 1
+                        power_w += current * voltage
+                    power_kw = round(power_w / 1000.0, 2)
+                    station_power_kw += power_kw
+                    connectors_out.append({
+                        "connector_id": cs.connector_id,
+                        "status": cs.status or "Unknown",
+                        "power_kw": power_kw,
+                        "phases": phases_active,
+                        "session_kwh": round(float(cs.total_consumption_kwh or 0.0), 3),
+                        "start_time": cs.start_time.isoformat() if cs.start_time else None,
+                    })
+                stations.append({
+                    "id": cp.id,
+                    "name": cp.name or cp.id,
+                    "type": cp.type,
+                    "status": cp_status.status or "Unknown",
+                    "total_power_kw": round(station_power_kw, 2),
+                    "connectors": connectors_out,
+                })
+
+            log.debug("Wallbox status fetched for %d station(s)", len(stations))
+            return jsonify({"ok": True, "stations": stations})
+    except Exception as exc:
+        msg, status = _format_api_error(exc, lang)
+        return jsonify({"ok": False, "error": msg}), status
+
+
 @app.route("/api/metadata", methods=["POST", "GET"])
 async def api_metadata():
     """Fetch chargepoints, connectors, and known RFID tags in one request."""

@@ -27,7 +27,9 @@ from chargeampsdata import (
     ChargePointAuth,
     ChargePointConnector,
     ChargePointConnectorSettings,
+    ChargePointConnectorStatus,
     ChargePointIds,
+    ChargePointMeasurement,
     ChargePointPartner,
     ChargePointSchedule,
     ChargePointScheduleOverrideStatus,
@@ -866,7 +868,7 @@ class TestFlaskAppSecurityI18nAndRoutes(unittest.TestCase):
         self.assertIn("HTTPS", r_ssrf.get_json()["error"])
 
         # Unconfigured endpoints return 400
-        for ep in ("/api/metadata", "/get_rfid_tags", "/api/sessions", "/api/export", "/"):
+        for ep in ("/api/status", "/api/metadata", "/get_rfid_tags", "/api/sessions", "/api/export", "/"):
             resp = self.client.post(ep, json={})
             self.assertEqual(resp.status_code, 400)
 
@@ -935,6 +937,60 @@ class TestFlaskAppSecurityI18nAndRoutes(unittest.TestCase):
             self.assertEqual(r_err.status_code, expected_code)
             # Ensure raw RuntimeError details are never leaked to client
             self.assertNotIn("internal secret detail", r_err.get_json()["error"])
+
+    @patch("app.Client")
+    def test_wallbox_live_status_endpoint(self, mock_client_cls):
+        self._configure_valid_credentials()
+
+        cp = ChargePoint(
+            id="CP-100",
+            name="Garage",
+            password="x",
+            type="Aura",
+            is_loadbalanced=True,
+            firmware_version="1.0",
+            hardware_version="1.0",
+            connectors=[ChargePointConnector("CP-100", 1, "Type2")],
+        )
+        inst = self._mock_client_instance(chargepoints=[cp])
+        inst.get_chargepoint_status = AsyncMock(
+            return_value=ChargePointStatus(
+                id="CP-100",
+                status="Online",
+                connector_statuses=[
+                    ChargePointConnectorStatus(
+                        charge_point_id="CP-100",
+                        connector_id=1,
+                        total_consumption_kwh=6.42,
+                        status="Charging",
+                        measurements=[
+                            ChargePointMeasurement(phase="L1", current=16.0, voltage=230.0),
+                            ChargePointMeasurement(phase="L2", current=16.0, voltage=230.0),
+                            ChargePointMeasurement(phase="L3", current=16.0, voltage=230.0),
+                        ],
+                        start_time=datetime(2025, 6, 10, 14, 0, tzinfo=timezone.utc),
+                    )
+                ],
+            )
+        )
+        mock_client_cls.return_value = inst
+
+        res = self.client.get("/api/status?charge_point_id=CP-100")
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(len(body["stations"]), 1)
+        self.assertAlmostEqual(body["stations"][0]["total_power_kw"], 11.04)
+        self.assertEqual(body["stations"][0]["connectors"][0]["phases"], 3)
+        self.assertAlmostEqual(body["stations"][0]["connectors"][0]["session_kwh"], 6.42)
+
+        # Empty chargepoints list returns empty stations list
+        mock_client_cls.return_value = self._mock_client_instance(chargepoints=[])
+        self.assertEqual(self.client.get("/api/status").get_json()["stations"], [])
+
+        # Upstream error returns localized HTTP error
+        mock_client_cls.return_value = self._mock_client_instance(exc=_make_http_error(503))
+        self.assertEqual(self.client.get("/api/status").status_code, 502)
 
     @patch("app.Client")
     def test_metadata_sessions_export_and_legacy_routes(self, mock_client_cls):

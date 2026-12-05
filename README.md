@@ -17,8 +17,9 @@ A modern Flask web application for querying, previewing, and exporting EV chargi
   - Smartphone-optimized responsive layout (mobile session cards, bottom-sheet settings modal, `44px` touch targets, iOS/Android safe-area & home-screen web-app support)
   - Automatic and toggleable **Dark / Light Mode**
   - **1-Click Date Range Presets** (*Current Month*, *Last Month*, *Last Quarter*, *This Year*)
+  - **Live Wallbox Status Strip:** Compact real-time status bar displaying station online/offline state, connector status, active phases, and live charging power (`kW`)
   - Clickable **RFID Tag Chips** with customizable **RFID Aliases / Friendly Names** (e.g. `9C8BE8DF` → *Company Car*) plus ChargePoint and connector filtering
-  - **Live Session Preview & KPIs** (*Session Count*, *Total kWh*, *Total Cost in €*) with instant client-side cost recalculation as you adjust the electricity price
+  - **Live Session Preview, Monthly Chart & KPIs** (*Session Count*, *Total kWh*, *Total Cost in €*) with segmented **Sessions / Monthly** view, proportional monthly energy bar chart, and instant client-side cost recalculation
 - **Multiple Export Formats:**
   - **Excel (`.xlsx`):** Formatted spreadsheet with individual sessions, kWh consumption, unit price, and dynamic `SUM` formulas
   - **Printable PDF Statement (`.pdf`):** Multi-page A4 billing receipt for employer or tax reimbursement (zero external native dependencies)

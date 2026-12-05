@@ -591,6 +591,249 @@
       font-size: 0.86rem;
     }
 
+    /* Compact Live Wallbox Strip */
+    .wallbox-strip {
+      padding: 0.85rem 1.05rem;
+      display: none;
+      flex-direction: column;
+      gap: 0.55rem;
+    }
+
+    .wallbox-strip.visible {
+      display: flex;
+    }
+
+    .wb-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+
+    .wb-station {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      min-width: 0;
+    }
+
+    .wb-name {
+      font-size: 0.88rem;
+      font-weight: 700;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .wb-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.32rem;
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 0.14rem 0.52rem;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      flex-shrink: 0;
+    }
+
+    .wb-badge.online {
+      background: var(--success-bg);
+      border-color: var(--success-border);
+      color: var(--success);
+    }
+
+    .wb-badge.charging {
+      background: var(--primary-soft);
+      border-color: var(--primary-border);
+      color: var(--primary);
+    }
+
+    .wb-badge.offline {
+      background: var(--danger-bg);
+      border-color: var(--danger-border);
+      color: var(--danger);
+    }
+
+    .wb-connectors {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+    }
+
+    .wb-conn-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      font-size: 0.76rem;
+      font-weight: 500;
+      padding: 0.24rem 0.6rem;
+      border-radius: 6px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+
+    .wb-conn-pill.charging {
+      background: var(--primary-soft);
+      border-color: var(--primary-border);
+      color: var(--primary);
+      font-weight: 600;
+    }
+
+    .refresh-icon-btn {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      border-radius: 6px;
+      width: 28px;
+      height: 28px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      font-size: 0.88rem;
+      transition: all 0.15s;
+      flex-shrink: 0;
+    }
+
+    .refresh-icon-btn:hover:not(:disabled) {
+      color: var(--primary);
+      border-color: var(--primary);
+      background: var(--primary-soft);
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .spinning {
+      animation: spin 0.75s linear infinite;
+    }
+
+    /* Segmented View Switcher */
+    .seg-control {
+      display: inline-flex;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 2px;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+
+    .seg-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 0.78rem;
+      font-weight: 600;
+      font-family: inherit;
+      padding: 0.32rem 0.68rem;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.14s;
+      white-space: nowrap;
+    }
+
+    .seg-btn:hover {
+      color: var(--text);
+    }
+
+    .seg-btn.active {
+      background: var(--surface);
+      color: var(--primary);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+    }
+
+    /* Monthly Bar Chart */
+    .chart-panel {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 1.1rem 1rem 0.85rem;
+      margin-bottom: 1rem;
+    }
+
+    .v-chart {
+      display: grid;
+      grid-auto-flow: column;
+      grid-auto-columns: minmax(42px, 1fr);
+      gap: 0.55rem;
+      align-items: end;
+      height: 175px;
+      overflow-x: auto;
+      padding-top: 1.35rem;
+    }
+
+    .v-bar-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      height: 100%;
+      justify-content: flex-end;
+      min-width: 42px;
+    }
+
+    .v-bar-val {
+      font-size: 0.7rem;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-bottom: 0.28rem;
+      white-space: nowrap;
+    }
+
+    .v-bar-track {
+      width: 100%;
+      max-width: 38px;
+      height: 120px;
+      display: flex;
+      align-items: flex-end;
+      border-radius: 6px 6px 3px 3px;
+      background: rgba(148, 163, 184, 0.13);
+      overflow: hidden;
+    }
+
+    .v-bar-fill {
+      width: 100%;
+      background: linear-gradient(180deg, var(--primary) 0%, var(--primary-hover) 100%);
+      border-radius: 6px 6px 2px 2px;
+      min-height: 3px;
+      transition: height 0.25s ease;
+    }
+
+    .v-bar-lbl {
+      font-size: 0.72rem;
+      font-weight: 600;
+      color: var(--text);
+      margin-top: 0.42rem;
+      white-space: nowrap;
+    }
+
+    .share-bar {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      min-width: 90px;
+      justify-content: flex-end;
+    }
+
+    .share-track {
+      width: 48px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--border);
+      overflow: hidden;
+    }
+
+    .share-fill {
+      height: 100%;
+      background: var(--primary);
+      border-radius: 999px;
+    }
+
     .modal-backdrop {
       position: fixed;
       inset: 0;
@@ -899,6 +1142,15 @@
         font-size: 1.18rem;
       }
 
+      .chart-panel {
+        display: none;
+      }
+
+      .seg-btn {
+        min-height: 34px;
+        padding: 0.35rem 0.62rem;
+      }
+
       /* Transform wide 7-col table into stacked mobile session cards */
       .table-wrap {
         border: none;
@@ -1037,6 +1289,25 @@
 
   <main class="main">
     <div class="stack">
+      <!-- 0. Slim Live Wallbox Status Strip -->
+      <section id="wallboxStrip" class="card wallbox-strip" aria-label="Wallbox Status">
+        <div class="wb-top">
+          <div class="wb-station">
+            <span id="wbName" class="wb-name">Wallbox</span>
+            <span id="wbStatusBadge" class="wb-badge">–</span>
+          </div>
+          <button
+            type="button"
+            id="wbRefreshBtn"
+            class="refresh-icon-btn"
+            onclick="loadWallboxStatus()"
+            title="{{ t['wallbox_refresh_title'] }}"
+            aria-label="{{ t['wallbox_refresh_title'] }}"
+          >↻</button>
+        </div>
+        <div id="wbConnectors" class="wb-connectors"></div>
+      </section>
+
       <!-- 1. Independent Electricity Price Card -->
       <section class="card" aria-labelledby="priceHeading">
         <div class="card-header">
@@ -1184,6 +1455,14 @@
           <h2 id="previewHeading" class="card-title" data-i18n="preview_heading">{{ t['preview_heading'] }}</h2>
           <p class="card-desc" id="previewSubtitle" data-i18n="preview_subtitle">{{ t['preview_subtitle'] }}</p>
         </div>
+        <div class="seg-control" role="tablist">
+          <button type="button" id="tabSessionsBtn" class="seg-btn active" data-i18n="view_sessions" onclick="setPreviewMode('sessions')">
+            {{ t['view_sessions'] }}
+          </button>
+          <button type="button" id="tabMonthlyBtn" class="seg-btn" data-i18n="view_monthly" onclick="setPreviewMode('monthly')">
+            {{ t['view_monthly'] }}
+          </button>
+        </div>
       </div>
 
       <div class="kpi-grid">
@@ -1330,6 +1609,8 @@
       chargepoints: [],
       rfidTags: [],
       sessions: [],
+      wallboxStations: [],
+      previewMode: "sessions",
       hasQueriedSessions: false,
     };
 
@@ -1418,6 +1699,8 @@
       onChargePointChange();
       renderRfidChips();
       renderSecretButtons();
+      renderWallboxStatus();
+      document.getElementById("wbRefreshBtn").title = tr("wallbox_refresh_title");
 
       if (state.hasQueriedSessions) {
         renderSessionsTable();
@@ -1594,6 +1877,7 @@
 
         renderChargePointSelectors();
         renderRfidChips();
+        loadWallboxStatus();
 
         if (!silent) {
           showToast(tr("msg_meta_loaded", { cps: state.chargepoints.length, tags: state.rfidTags.length }), "ok");
@@ -1646,6 +1930,85 @@
       if ([...connSelect.options].some(o => o.value === prev)) {
         connSelect.value = prev;
       }
+      renderWallboxStatus();
+    }
+
+    /* Live Wallbox Status */
+    function translateConnectorState(rawStatus) {
+      const s = String(rawStatus || "").toLowerCase();
+      if (s === "charging") return { text: tr("wb_charging"), cls: "charging" };
+      if (s === "available") return { text: tr("wb_available"), cls: "online" };
+      if (s === "preparing") return { text: tr("wb_preparing"), cls: "" };
+      if (s.includes("suspend")) return { text: tr("wb_suspended"), cls: "" };
+      if (s === "finishing") return { text: tr("wb_finishing"), cls: "" };
+      if (s === "offline" || s === "faulted" || s === "unavailable") return { text: tr("wb_offline"), cls: "offline" };
+      return { text: rawStatus || "–", cls: "" };
+    }
+
+    async function loadWallboxStatus() {
+      if (!state.isConfigured) {
+        document.getElementById("wallboxStrip").classList.remove("visible");
+        return;
+      }
+      const btn = document.getElementById("wbRefreshBtn");
+      btn.disabled = true;
+      btn.classList.add("spinning");
+      try {
+        const res = await fetch("/api/status", { headers: apiHeaders(false) });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+          state.wallboxStations = data.stations || [];
+          renderWallboxStatus();
+        }
+      } catch (_) {
+      } finally {
+        btn.disabled = false;
+        btn.classList.remove("spinning");
+      }
+    }
+
+    function renderWallboxStatus() {
+      const strip = document.getElementById("wallboxStrip");
+      if (!state.isConfigured || !state.wallboxStations.length) {
+        strip.classList.remove("visible");
+        return;
+      }
+      const selectedId = document.getElementById("cpSelect").value;
+      const station = state.wallboxStations.find(st => String(st.id) === String(selectedId)) || state.wallboxStations[0];
+      strip.classList.add("visible");
+
+      const typeSuffix = station.type ? ` · ${station.type}` : "";
+      document.getElementById("wbName").textContent = `${station.name}${typeSuffix}`;
+
+      const badge = document.getElementById("wbStatusBadge");
+      const isOnline = String(station.status || "").toLowerCase() === "online";
+      const isCharging = (station.connectors || []).some(c => String(c.status || "").toLowerCase() === "charging" || c.power_kw > 0.05);
+      if (isCharging) {
+        badge.className = "wb-badge charging";
+        badge.textContent = `⚡ ${tr("wb_charging")} · ${formatNumber(station.total_power_kw, 2)} kW`;
+      } else if (isOnline) {
+        badge.className = "wb-badge online";
+        badge.textContent = `● ${tr("wb_online")}`;
+      } else {
+        badge.className = "wb-badge offline";
+        badge.textContent = `● ${station.status || tr("wb_offline")}`;
+      }
+
+      const connWrap = document.getElementById("wbConnectors");
+      connWrap.innerHTML = "";
+      (station.connectors || []).forEach(c => {
+        const pill = document.createElement("span");
+        const stInfo = translateConnectorState(c.status);
+        const activeCharging = stInfo.cls === "charging" || c.power_kw > 0.05;
+        pill.className = `wb-conn-pill ${activeCharging ? "charging" : ""}`;
+        let details = `#${c.connector_id} ${stInfo.text}`;
+        if (activeCharging) {
+          details += ` · ${formatNumber(c.power_kw, 2)} kW`;
+          if (c.session_kwh > 0) details += ` (${formatNumber(c.session_kwh, 2)} kWh)`;
+        }
+        pill.textContent = details;
+        connWrap.appendChild(pill);
+      });
     }
 
     function formatRfidDisplay(tag) {
@@ -1792,6 +2155,89 @@
       }
     }
 
+    function setPreviewMode(mode) {
+      state.previewMode = mode === "monthly" ? "monthly" : "sessions";
+      document.getElementById("tabSessionsBtn").classList.toggle("active", state.previewMode === "sessions");
+      document.getElementById("tabMonthlyBtn").classList.toggle("active", state.previewMode === "monthly");
+      if (state.hasQueriedSessions) {
+        renderSessionsTable();
+      }
+    }
+
+    function formatMonthLabel(ymKey) {
+      const [y, m] = ymKey.split("-").map(Number);
+      const d = new Date(y, (m || 1) - 1, 1);
+      return d.toLocaleDateString(localeCode(), { month: "short", year: "numeric" });
+    }
+
+    function renderMonthlyOverview(container, totalKwh, priceCents, costColHeader) {
+      const buckets = new Map();
+      state.sessions.forEach(s => {
+        const ym = s.start_time ? String(s.start_time).slice(0, 7) : "–";
+        const cur = buckets.get(ym) || { ym, count: 0, kwh: 0 };
+        cur.count += 1;
+        cur.kwh += Number(s.kwh || 0);
+        buckets.set(ym, cur);
+      });
+
+      const months = Array.from(buckets.values()).sort((a, b) => a.ym.localeCompare(b.ym));
+      const maxKwh = Math.max(...months.map(m => m.kwh), 0.001);
+
+      let barsHtml = "";
+      let rowsHtml = "";
+      months.forEach(m => {
+        const label = m.ym.includes("-") ? formatMonthLabel(m.ym) : m.ym;
+        const pctMax = Math.max((m.kwh / maxKwh) * 100, 3);
+        const sharePct = totalKwh > 0 ? (m.kwh / totalKwh) * 100 : 0;
+        const costEur = (m.kwh * priceCents) / 100;
+
+        barsHtml += `
+          <div class="v-bar-col" title="${escapeHtml(label)}: ${formatNumber(m.kwh, 2)} kWh (${formatNumber(costEur, 2)} €)">
+            <span class="v-bar-val">${formatNumber(m.kwh, 1)}</span>
+            <div class="v-bar-track">
+              <div class="v-bar-fill" style="height: ${pctMax.toFixed(1)}%;"></div>
+            </div>
+            <span class="v-bar-lbl">${escapeHtml(label)}</span>
+          </div>
+        `;
+
+        rowsHtml += `
+          <tr>
+            <td data-label="${escapeHtml(tr("col_month"))}"><strong>${escapeHtml(label)}</strong></td>
+            <td class="num" data-label="${escapeHtml(tr("kpi_sessions"))}">${m.count}</td>
+            <td class="num" data-label="${escapeHtml(tr("col_share"))}">
+              <span class="share-bar">
+                <span>${formatNumber(sharePct, 1)} %</span>
+                <span class="share-track"><span class="share-fill" style="width:${sharePct.toFixed(1)}%"></span></span>
+              </span>
+            </td>
+            <td class="num" data-label="${escapeHtml(tr("col_consumption"))}">${formatNumber(m.kwh, 3)} kWh</td>
+            <td class="num" data-label="${costColHeader}"><strong>${formatNumber(costEur, 2)} €</strong></td>
+          </tr>
+        `;
+      });
+
+      container.innerHTML = `
+        <div class="chart-panel" aria-label="Monthly Energy Chart (kWh)">
+          <div class="v-chart">${barsHtml}</div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>${escapeHtml(tr("col_month"))}</th>
+                <th class="num">${escapeHtml(tr("kpi_sessions"))}</th>
+                <th class="num">${escapeHtml(tr("col_share"))}</th>
+                <th class="num">${escapeHtml(tr("col_consumption"))}</th>
+                <th class="num">${costColHeader}</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>
+      `;
+    }
+
     function renderSessionsTable() {
       const container = document.getElementById("tableContainer");
       const priceCents = getCurrentPriceCents();
@@ -1810,11 +2256,20 @@
       }
 
       const costColHeader = escapeHtml(tr("col_cost_with_rate", { rate: formatNumber(priceCents, 2) }));
-      let totalKwh = 0;
+      const totalKwh = state.sessions.reduce((acc, s) => acc + Number(s.kwh || 0), 0);
+      const totalCost = (totalKwh * priceCents) / 100;
+      document.getElementById("kpiCount").textContent = String(state.sessions.length);
+      document.getElementById("kpiKwh").textContent = `${formatNumber(totalKwh, 3)} kWh`;
+      document.getElementById("kpiCost").textContent = `${formatNumber(totalCost, 2)} €`;
+
+      if (state.previewMode === "monthly") {
+        renderMonthlyOverview(container, totalKwh, priceCents, costColHeader);
+        return;
+      }
+
       let rowsHtml = "";
       state.sessions.forEach((s, idx) => {
         const kwh = Number(s.kwh || 0);
-        totalKwh += kwh;
         const costEur = (kwh * priceCents) / 100;
         const endDisplay = s.end_time ? formatIsoDateTime(s.end_time) : escapeHtml(tr("status_active_session"));
         rowsHtml += `
@@ -1829,11 +2284,6 @@
           </tr>
         `;
       });
-
-      const totalCost = (totalKwh * priceCents) / 100;
-      document.getElementById("kpiCount").textContent = String(state.sessions.length);
-      document.getElementById("kpiKwh").textContent = `${formatNumber(totalKwh, 3)} kWh`;
-      document.getElementById("kpiCost").textContent = `${formatNumber(totalCost, 2)} €`;
       container.innerHTML = `
         <div class="table-wrap">
           <table>
@@ -2011,6 +2461,7 @@
         showToast(data.message, "ok");
         if (conn.is_configured) {
           loadMetadata(true);
+          loadWallboxStatus();
         }
       } catch (_) {
         setModalAlert(tr("msg_network_error"), "err");
@@ -2045,6 +2496,7 @@
       renderRfidChips();
       if (state.isConfigured) {
         loadMetadata(true);
+        loadWallboxStatus();
       }
     });
   </script>
