@@ -1,3 +1,4 @@
+import base64
 import configparser
 from datetime import datetime, timezone
 import io
@@ -17,6 +18,7 @@ from yarl import URL
 import app as flask_app
 from chargeampscfgparser import ChargeAmpsCfgParser, DEFAULT_BASE_URL
 from chargeampsclient import API_BASE_URL, Client, Session, UNUSED_RFID_SLOT, User
+from exportwriters import CsvResult, PdfResult
 from chargeampsdata import (
     ChargeAmpsUser,
     ChargePoint,
@@ -50,7 +52,7 @@ from utils.utils import (
     sanitize_filename_token,
     validate_base_url,
 )
-from xlsxresultwriter import XlsxResult, _sanitize_spreadsheet_text
+from xlsxresultwriter import XlsxResult, _sanitize_spreadsheet_text, format_rfid_with_alias
 
 
 def _make_jwt(exp_offset: int = 3600) -> str:
@@ -332,6 +334,14 @@ class TestDecoupledConfiguration(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             after.save_price_kwh(-5)
+
+        # RFID aliases lifecycle (set, update, delete, invalid)
+        aliases = after.save_rfid_alias("9c8be8df", "Company Car")
+        self.assertEqual(aliases, {"9C8BE8DF": "Company Car"})
+        aliases_cleared = after.save_rfid_alias("9C8BE8DF", "")
+        self.assertEqual(aliases_cleared, {})
+        with self.assertRaises(ValueError):
+            after.save_rfid_alias("bad tag!", "Car")
 
 
 class TestChargeAmpsClientAndSession(unittest.IsolatedAsyncioTestCase):
@@ -653,6 +663,64 @@ class TestXlsxExport(unittest.TestCase):
         with self.assertRaises(ValueError):
             XlsxResult().gen_output_file([], -10, lang="en")
 
+    def test_pdf_and_csv_exports_and_rfid_aliases(self):
+        self.assertEqual(format_rfid_with_alias(None, {"A": "Car"}), "-")
+        self.assertEqual(format_rfid_with_alias("9c8be8df", {"9C8BE8DF": "Fleet (1)"}), "Fleet (1) (9c8be8df)")
+
+        # Generate 26 sessions to exercise multi-page PDF pagination + special chars
+        many_sessions = [
+            ChargingSession(
+                id=i,
+                charge_point_id="CP1",
+                connector_id=1,
+                user_id="U1",
+                rfid="9C8BE8DF" if i % 2 == 0 else "=BAD",
+                rfidDec="1",
+                rfidDecReverse="1",
+                organisationId=None,
+                session_type="RFID",
+                total_consumption_kwh=5.25,
+                externalTransactionId=None,
+                externalId=None,
+                start_time=datetime(2025, 5, 1, 8, 0, tzinfo=timezone.utc) if i > 1 else None,
+                end_time=datetime(2025, 5, 1, 9, 0, tzinfo=timezone.utc) if i < 26 else None,
+            )
+            for i in range(1, 27)
+        ]
+        aliases = {"9C8BE8DF": "Dienstwagen (äöüß)"}
+
+        pdf_bytes = PdfResult().gen_output_file(
+            many_sessions,
+            "29,50",
+            lang="de",
+            rfid_aliases=aliases,
+            period_start=datetime(2025, 5, 1),
+            period_end=datetime(2025, 5, 31),
+            station_name="Garage\\Nord",
+            rfid_filter="9C8BE8DF",
+        ).getvalue()
+        self.assertTrue(pdf_bytes.startswith(b"%PDF-1.4"))
+        self.assertTrue(pdf_bytes.endswith(b"%%EOF\n"))
+        self.assertIn(b"/Count 2", pdf_bytes)  # 26 rows -> 2 pages
+
+        # Empty PDF & invalid price
+        empty_pdf = PdfResult().gen_output_file([], 25.0, lang="sv").getvalue()
+        self.assertIn(b"/Count 1", empty_pdf)
+        with self.assertRaises(ValueError):
+            PdfResult().gen_output_file([], -1, lang="en")
+
+        # CSV export in German (`;`) and English (`,`) with UTF-8 BOM
+        csv_de = CsvResult().gen_output_file(many_sessions[:2], "29,5", lang="de", rfid_aliases=aliases).getvalue().decode("utf-8")
+        self.assertTrue(csv_de.startswith("\ufeff"))
+        self.assertIn(";", csv_de)
+        self.assertIn("Dienstwagen (äöüß) (9C8BE8DF)", csv_de)
+        self.assertIn("'=BAD", csv_de)
+
+        csv_en = CsvResult().gen_output_file([], 25.0, lang="en").getvalue().decode("utf-8")
+        self.assertIn("Energy (kWh),Price (ct/kWh)", csv_en)
+        with self.assertRaises(ValueError):
+            CsvResult().gen_output_file([], -5, lang="en")
+
 
 class TestFlaskAppSecurityI18nAndRoutes(unittest.TestCase):
 
@@ -722,6 +790,28 @@ class TestFlaskAppSecurityI18nAndRoutes(unittest.TestCase):
         # Query param ?lang=de overrides saved language
         res_de = self.client.get("/?lang=de")
         self.assertIn("Strompreis", res_de.get_data(as_text=True))
+
+    def test_healthz_and_optional_basic_auth(self):
+        # Without APP_PASSWORD, both /healthz and / succeed
+        self.assertEqual(self.client.get("/healthz").status_code, 200)
+        self.assertEqual(self.client.get("/").status_code, 200)
+
+        with patch.dict(os.environ, {"APP_USERNAME": "admin", "APP_PASSWORD": "secret-ui-pw"}):
+            # /healthz remains unauthenticated for Docker healthcheck
+            self.assertEqual(self.client.get("/healthz").status_code, 200)
+
+            # Unauthenticated / and /api/config return 401 with WWW-Authenticate
+            r_unauth = self.client.get("/")
+            self.assertEqual(r_unauth.status_code, 401)
+            self.assertIn("Basic", r_unauth.headers.get("WWW-Authenticate", ""))
+
+            # Wrong password rejected
+            bad_hdr = "Basic " + base64.b64encode(b"admin:wrong").decode()
+            self.assertEqual(self.client.get("/", headers={"Authorization": bad_hdr}).status_code, 401)
+
+            # Valid credentials accepted
+            ok_hdr = "Basic " + base64.b64encode(b"admin:secret-ui-pw").decode()
+            self.assertEqual(self.client.get("/", headers={"Authorization": ok_hdr}).status_code, 200)
 
     def test_validation_and_ssrf_rejection_localized(self):
         # Invalid price in English
@@ -915,7 +1005,18 @@ class TestFlaskAppSecurityI18nAndRoutes(unittest.TestCase):
         self.assertEqual(r_sess.status_code, 200)
         self.assertEqual(r_sess.get_json()["count"], 1)
 
-        # Localized English Excel export with sanitized filename
+        # Localized English Excel, PDF, and CSV exports + RFID alias endpoint
+        r_alias = self.client.post(
+            "/api/config/rfid_alias",
+            json={"rfid": "9C8BE8DF", "alias": "Company Car"},
+        )
+        self.assertEqual(r_alias.status_code, 200)
+        self.assertEqual(r_alias.get_json()["rfid_aliases"]["9C8BE8DF"], "Company Car")
+        self.assertEqual(
+            self.client.post("/api/config/rfid_alias", json={"rfid": "bad tag!"}).status_code,
+            400,
+        )
+
         r_exp = self.client.post(
             "/api/export",
             json={
@@ -927,6 +1028,21 @@ class TestFlaskAppSecurityI18nAndRoutes(unittest.TestCase):
         )
         self.assertEqual(r_exp.status_code, 200)
         self.assertIn("charging_sessions_9C8BE8DF_2025-06-01_to_2025-06-30.xlsx", r_exp.headers.get("Content-Disposition", ""))
+
+        r_pdf = self.client.post(
+            "/api/export/pdf",
+            json={"start_date": "2025-06-01", "end_date": "2025-06-30", "rfid": "9C8BE8DF", "lang": "de"},
+        )
+        self.assertEqual(r_pdf.status_code, 200)
+        self.assertEqual(r_pdf.mimetype, "application/pdf")
+        self.assertTrue(r_pdf.data.startswith(b"%PDF-1.4"))
+
+        r_csv = self.client.post(
+            "/api/export/csv",
+            json={"start_date": "2025-06-01", "end_date": "2025-06-30", "lang": "sv"},
+        )
+        self.assertEqual(r_csv.status_code, 200)
+        self.assertEqual(r_csv.mimetype, "text/csv")
 
         # Invalid price on /api/export returns 400
         self.assertEqual(

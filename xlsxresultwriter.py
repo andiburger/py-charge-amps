@@ -17,6 +17,18 @@ def _sanitize_spreadsheet_text(value: str | None) -> str:
     return text
 
 
+def format_rfid_with_alias(rfid: str | None, aliases: dict[str, str] | None = None) -> str:
+    """Format RFID tag alongside its configured alias if present."""
+    raw = (rfid or "").strip()
+    if not raw or raw == "-":
+        return "-"
+    if aliases:
+        alias = aliases.get(raw.upper())
+        if alias:
+            return f"{alias} ({raw})"
+    return raw
+
+
 class XlsxResult:
     """Class to generate a localized xlsx file with charging sessions data."""
 
@@ -28,6 +40,7 @@ class XlsxResult:
         charge_sessions: list[ChargingSession],
         kwh_price: float | str,
         lang: str = "de",
+        rfid_aliases: dict[str, str] | None = None,
     ) -> BytesIO:
         """
         Generates an xlsx file with the charging sessions data.
@@ -49,7 +62,7 @@ class XlsxResult:
 
         worksheet.set_column(0, 0, 10)
         worksheet.set_column(1, 2, 20)
-        worksheet.set_column(3, 3, 20)
+        worksheet.set_column(3, 3, 28)
         worksheet.set_column(4, 4, 16)
         worksheet.set_column(5, 5, 16)
         worksheet.set_column(6, 6, 16)
@@ -138,8 +151,9 @@ class XlsxResult:
             else:
                 worksheet.write_string(row, 2, active_label, cell_format)
 
+            display_rfid = format_rfid_with_alias(csession.rfid, rfid_aliases)
             worksheet.write_string(
-                row, 3, _sanitize_spreadsheet_text(csession.rfid), cell_format
+                row, 3, _sanitize_spreadsheet_text(display_rfid), cell_format
             )
             worksheet.write_number(
                 row, 4, float(csession.total_consumption_kwh or 0.0), kwh_format

@@ -1,4 +1,5 @@
 from datetime import datetime
+import hmac
 import os
 import re
 from aiohttp import ClientError, ClientResponseError
@@ -7,6 +8,7 @@ from flask import Flask, Response, jsonify, render_template, request, send_file
 
 from chargeampscfgparser import ChargeAmpsCfgParser, DEFAULT_BASE_URL
 from chargeampsclient import Client, UNUSED_RFID_SLOT
+from exportwriters import CsvResult, PdfResult
 from utils.i18n import (
     DEFAULT_LANGUAGE,
     SUPPORTED_LANGUAGES,
@@ -55,6 +57,31 @@ def _resolve_request_lang(cfg: ChargeAmpsCfgParser | None = None, payload: dict 
     return normalize_language(best_match or DEFAULT_LANGUAGE)
 
 
+@app.before_request
+def _enforce_optional_basic_auth() -> Response | None:
+    expected_password = os.getenv("APP_PASSWORD", "")
+    if not expected_password or request.path == "/healthz":
+        return None
+
+    expected_username = os.getenv("APP_USERNAME", "")
+    auth = request.authorization
+    if auth is not None:
+        user_ok = (
+            hmac.compare_digest(auth.username or "", expected_username)
+            if expected_username
+            else True
+        )
+        pass_ok = hmac.compare_digest(auth.password or "", expected_password)
+        if user_ok and pass_ok:
+            return None
+
+    return Response(
+        translate("err_auth_required", DEFAULT_LANGUAGE),
+        401,
+        {"WWW-Authenticate": 'Basic realm="Charge Amps Extractor"'},
+    )
+
+
 @app.after_request
 def _apply_security_headers(response: Response) -> Response:
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -64,9 +91,17 @@ def _apply_security_headers(response: Response) -> Response:
         "Content-Security-Policy",
         "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
     )
-    if request.path.startswith("/api/") or request.path in ("/config", "/generate_cfg"):
+    if (
+        request.path.startswith("/api/")
+        or request.path in ("/config", "/generate_cfg", "/healthz")
+    ):
         response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@app.route("/healthz", methods=["GET"])
+def healthz():
+    return jsonify({"status": "ok"}), 200
 
 
 def _safe_connection_payload(conn: dict) -> dict:
@@ -205,7 +240,9 @@ async def index():
                 charge_point_id=request.form.get("charge_point_id"),
                 connector_id=request.form.get("connector_id"),
             )
-            output = XlsxResult().gen_output_file(sessions, price_kwh, lang=lang)
+            output = XlsxResult().gen_output_file(
+                sessions, price_kwh, lang=lang, rfid_aliases=cfg.get_rfid_aliases()
+            )
             return send_file(
                 output,
                 as_attachment=True,
@@ -226,6 +263,7 @@ async def index():
         "index.html",
         connection=_safe_connection_payload(conn),
         price_kwh=saved_price,
+        rfid_aliases=cfg.get_rfid_aliases(),
         default_base_url=DEFAULT_BASE_URL,
         current_lang=lang,
         t=TRANSLATIONS[lang],
@@ -246,8 +284,27 @@ def api_get_config():
             "price_kwh": price_kwh,
             "is_configured": price_kwh is not None,
         },
+        "rfid_aliases": cfg.get_rfid_aliases(),
         "language": lang,
     })
+
+
+@app.route("/api/config/rfid_alias", methods=["POST"])
+def api_save_rfid_alias():
+    data = request.get_json(silent=True) or request.form or {}
+    cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg, data)
+    raw_rfid = data.get("rfid", "")
+    raw_alias = data.get("alias", "")
+    try:
+        aliases = cfg.save_rfid_alias(raw_rfid, raw_alias)
+        return jsonify({
+            "ok": True,
+            "rfid_aliases": aliases,
+            "message": translate("msg_alias_saved", lang),
+        })
+    except ValueError:
+        return jsonify({"ok": False, "error": translate("err_invalid_rfid", lang)}), 400
 
 
 @app.route("/api/config/language", methods=["POST"])
@@ -478,9 +535,7 @@ async def api_sessions():
         return jsonify({"error": msg}), status
 
 
-@app.route("/api/export", methods=["POST"])
-async def api_export():
-    """Export filtered charging sessions to Excel (.xlsx) with independent price and language."""
+async def _run_export(fmt: str):
     data = request.get_json(silent=True) or request.form or {}
     cfg = _get_cfg()
     lang = _resolve_request_lang(cfg, data)
@@ -506,7 +561,7 @@ async def api_export():
         if price_kwh is None or price_kwh < 0:
             return jsonify({"error": translate("err_invalid_price", lang)}), 400
 
-        sessions, _ = await _fetch_filtered_sessions(
+        sessions, cp = await _fetch_filtered_sessions(
             conn=conn,
             start_dt=start_dt,
             end_dt=end_dt,
@@ -515,18 +570,51 @@ async def api_export():
             charge_point_id=data.get("charge_point_id"),
             connector_id=data.get("connector_id"),
         )
-        output = XlsxResult().gen_output_file(sessions, price_kwh, lang=lang)
+        aliases = cfg.get_rfid_aliases()
         prefix = translate("xlsx_filename_prefix", lang)
         all_token = translate("xlsx_filename_all", lang)
         to_token = translate("xlsx_filename_to", lang)
         rfid_suffix = sanitize_filename_token(data.get("rfid"), fallback=all_token)
-        filename = (
-            f"{prefix}_{rfid_suffix}_{start_dt.strftime('%Y-%m-%d')}_{to_token}_{end_dt.strftime('%Y-%m-%d')}.xlsx"
+        base_name = (
+            f"{prefix}_{rfid_suffix}_{start_dt.strftime('%Y-%m-%d')}_{to_token}_{end_dt.strftime('%Y-%m-%d')}"
+        )
+
+        if fmt == "pdf":
+            output = PdfResult().gen_output_file(
+                sessions,
+                price_kwh,
+                lang=lang,
+                rfid_aliases=aliases,
+                period_start=start_dt,
+                period_end=end_dt,
+                station_name=cp.name or cp.id,
+                rfid_filter=(data.get("rfid") or "").strip() or None,
+            )
+            return send_file(
+                output,
+                as_attachment=True,
+                download_name=f"{base_name}.pdf",
+                mimetype="application/pdf",
+            )
+
+        if fmt == "csv":
+            output = CsvResult().gen_output_file(
+                sessions, price_kwh, lang=lang, rfid_aliases=aliases
+            )
+            return send_file(
+                output,
+                as_attachment=True,
+                download_name=f"{base_name}.csv",
+                mimetype="text/csv; charset=utf-8",
+            )
+
+        output = XlsxResult().gen_output_file(
+            sessions, price_kwh, lang=lang, rfid_aliases=aliases
         )
         return send_file(
             output,
             as_attachment=True,
-            download_name=filename,
+            download_name=f"{base_name}.xlsx",
             mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
     except LookupError as exc:
@@ -536,6 +624,24 @@ async def api_export():
     except Exception as exc:
         msg, status = _format_api_error(exc, lang)
         return jsonify({"error": msg}), status
+
+
+@app.route("/api/export", methods=["POST"])
+async def api_export():
+    """Export filtered charging sessions to Excel (.xlsx)."""
+    return await _run_export("xlsx")
+
+
+@app.route("/api/export/pdf", methods=["POST"])
+async def api_export_pdf():
+    """Export filtered charging sessions as a printable PDF billing statement."""
+    return await _run_export("pdf")
+
+
+@app.route("/api/export/csv", methods=["POST"])
+async def api_export_csv():
+    """Export filtered charging sessions to UTF-8 CSV."""
+    return await _run_export("csv")
 
 
 @app.route("/config", methods=["GET"])

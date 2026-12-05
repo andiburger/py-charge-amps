@@ -16,10 +16,16 @@ A modern Flask web application for querying, previewing, and exporting EV chargi
 - **Modern Dashboard with Dark Mode:**
   - Automatic and toggleable **Dark / Light Mode**
   - **1-Click Date Range Presets** (*Current Month*, *Last Month*, *Last Quarter*, *This Year*)
-  - Clickable **RFID Tag Chips** plus ChargePoint and connector filtering
+  - Clickable **RFID Tag Chips** with customizable **RFID Aliases / Friendly Names** (e.g. `9C8BE8DF` → *Company Car*) plus ChargePoint and connector filtering
   - **Live Session Preview & KPIs** (*Session Count*, *Total kWh*, *Total Cost in €*) with instant client-side cost recalculation as you adjust the electricity price
-- **Excel Export (`.xlsx`):** Formatted spreadsheet with individual sessions, kWh consumption, unit price, and dynamic `SUM` formulas.
-- **Multi-Arch Docker Image:** Ready-to-run container images for `linux/amd64` and `linux/arm64` (Raspberry Pi, NAS, Linux servers) published to GitHub Container Registry (`ghcr.io`).
+- **Multiple Export Formats:**
+  - **Excel (`.xlsx`):** Formatted spreadsheet with individual sessions, kWh consumption, unit price, and dynamic `SUM` formulas
+  - **Printable PDF Statement (`.pdf`):** Multi-page A4 billing receipt for employer or tax reimbursement (zero external native dependencies)
+  - **UTF-8 CSV (`.csv`):** Spreadsheet-ready export with UTF-8 BOM
+- **Production-Ready Container:**
+  - Built-in `/healthz` endpoint and Docker `HEALTHCHECK`
+  - Optional HTTP Basic Auth UI protection via `APP_USERNAME` / `APP_PASSWORD`
+  - Multi-arch images (`linux/amd64`, `linux/arm64`) published to GitHub Container Registry (`ghcr.io`)
 
 ---
 
@@ -40,6 +46,9 @@ A modern Flask web application for querying, previewing, and exporting EV chargi
          - ENV_PATH=/data/.env
          - CFG_PATH=/data/cfg.ini
          - TZ=Europe/Berlin
+         # Optional: protect the web UI with HTTP Basic Auth
+         # - APP_USERNAME=admin
+         # - APP_PASSWORD=change-me
        restart: unless-stopped
    ```
 

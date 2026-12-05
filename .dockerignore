@@ -5,6 +5,7 @@ __pycache__
 *.py[cod]
 .DS_Store
 .env
+cfg.ini
 venv
 .venv
 env

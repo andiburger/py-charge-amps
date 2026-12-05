@@ -1,6 +1,7 @@
 import configparser
 from io import StringIO
 import os
+import re
 from utils.i18n import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES, normalize_language
 from utils.utils import (
     atomic_write_text,
@@ -12,6 +13,7 @@ from utils.utils import (
 )
 
 DEFAULT_BASE_URL = "https://eapi.charge.space"
+RFID_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 class ChargeAmpsCfgParser:
@@ -185,3 +187,33 @@ class ChargeAmpsCfgParser:
         self.__config.set("GENERAL", "language", code)
         self._write()
         return code
+
+    def get_rfid_aliases(self) -> dict[str, str]:
+        """Return mapping of uppercase RFID tag -> human-readable alias."""
+        if not self.__config.has_section("RFID_ALIASES"):
+            return {}
+        aliases: dict[str, str] = {}
+        for raw_tag, raw_alias in self.__config.items("RFID_ALIASES"):
+            tag = raw_tag.strip().upper()
+            alias = (raw_alias or "").strip()
+            if tag and alias and alias != "None":
+                aliases[tag] = alias
+        return aliases
+
+    def save_rfid_alias(self, rfid: str, alias: str | None) -> dict[str, str]:
+        """Set or delete (if alias is empty) a human-readable alias for an RFID tag."""
+        tag = (rfid or "").strip().upper()
+        if not tag or not RFID_KEY_RE.match(tag):
+            raise ValueError("Invalid RFID tag identifier.")
+
+        cleaned_alias = re.sub(r"[\r\n\t]", " ", (alias or "")).strip()[:80]
+        if not self.__config.has_section("RFID_ALIASES"):
+            self.__config.add_section("RFID_ALIASES")
+
+        if cleaned_alias:
+            self.__config.set("RFID_ALIASES", tag, cleaned_alias)
+        else:
+            self.__config.remove_option("RFID_ALIASES", tag)
+
+        self._write()
+        return self.get_rfid_aliases()

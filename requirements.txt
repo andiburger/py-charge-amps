@@ -1,6 +1,5 @@
 flask[async]
 xlsxwriter
-openpyxl
 aiohttp
 hypercorn
 PyJWT

@@ -163,6 +163,7 @@ cython_debug/
 #.idea/
 
 # application specific
+cfg.ini
 mycfg.ini
 ~$*.xlsx
 data/

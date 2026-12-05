@@ -421,6 +421,22 @@
       margin-top: 1.1rem;
     }
 
+    .secondary-export-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.6rem;
+      margin-top: 0.55rem;
+    }
+
+    .alias-box {
+      margin-top: 0.65rem;
+      padding: 0.6rem 0.7rem;
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      border: 1px dashed var(--border-strong);
+      display: none;
+    }
+
     .price-meta {
       display: flex;
       align-items: center;
@@ -857,14 +873,40 @@
             oninput="syncRfidChips()"
           >
           <div id="rfidChipsWrap" class="chips" style="margin-top: 0.5rem; margin-bottom: 0; display: none;"></div>
+
+          <div id="aliasEditorBox" class="alias-box">
+            <label for="rfidAliasInput" data-i18n="label_rfid_alias" style="display:block; font-size:0.75rem; color:var(--text-muted); margin-bottom:0.3rem;">
+              {{ t['label_rfid_alias'] }}
+            </label>
+            <div class="input-group">
+              <input
+                type="text"
+                id="rfidAliasInput"
+                maxlength="80"
+                data-i18n-placeholder="rfid_alias_placeholder"
+                placeholder="{{ t['rfid_alias_placeholder'] }}"
+              >
+              <button type="button" id="saveAliasBtn" class="btn btn-soft btn-sm" data-i18n="btn_save_alias" onclick="saveRfidAlias()">
+                {{ t['btn_save_alias'] }}
+              </button>
+            </div>
+          </div>
         </div>
 
         <div class="action-row">
           <button type="button" id="previewBtn" class="btn btn-secondary" data-i18n="btn_preview" onclick="loadSessionsPreview()">
             {{ t['btn_preview'] }}
           </button>
-          <button type="button" id="exportBtn" class="btn btn-primary" data-i18n="btn_export" onclick="downloadExcel()">
+          <button type="button" id="exportBtn" class="btn btn-primary" data-i18n="btn_export" onclick="downloadExport('xlsx')">
             {{ t['btn_export'] }}
+          </button>
+        </div>
+        <div class="secondary-export-row">
+          <button type="button" id="exportPdfBtn" class="btn btn-secondary btn-sm" data-i18n="btn_export_pdf" onclick="downloadExport('pdf')">
+            {{ t['btn_export_pdf'] }}
+          </button>
+          <button type="button" id="exportCsvBtn" class="btn btn-secondary btn-sm" data-i18n="btn_export_csv" onclick="downloadExport('csv')">
+            {{ t['btn_export_csv'] }}
           </button>
         </div>
       </section>
@@ -1019,6 +1061,7 @@
       hasApiKey: {{ 'true' if connection.has_api_key else 'false' }},
       maskedApiKey: {{ connection.masked_api_key | tojson }},
       email: {{ connection.email | tojson }},
+      rfidAliases: {{ rfid_aliases | tojson }},
       chargepoints: [],
       rfidTags: [],
       sessions: [],
@@ -1340,11 +1383,23 @@
       }
     }
 
+    function formatRfidDisplay(tag) {
+      const clean = String(tag || "").trim();
+      if (!clean || clean === "-") return "-";
+      const alias = state.rfidAliases[clean.toUpperCase()];
+      return alias ? `${alias} (${clean})` : clean;
+    }
+
     function renderRfidChips() {
       const wrap = document.getElementById("rfidChipsWrap");
       wrap.innerHTML = "";
-      if (!state.rfidTags.length) {
+      const knownSet = new Set(state.rfidTags);
+      Object.keys(state.rfidAliases || {}).forEach(k => knownSet.add(k));
+      const allKnown = Array.from(knownSet);
+
+      if (!allKnown.length) {
         wrap.style.display = "none";
+        syncRfidChips();
         return;
       }
       wrap.style.display = "flex";
@@ -1357,12 +1412,12 @@
       allChip.onclick = () => selectRfidChip("");
       wrap.appendChild(allChip);
 
-      state.rfidTags.forEach(tag => {
+      allKnown.forEach(tag => {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "chip";
         btn.dataset.rfid = tag;
-        btn.textContent = tag;
+        btn.textContent = formatRfidDisplay(tag);
         btn.onclick = () => selectRfidChip(tag);
         wrap.appendChild(btn);
       });
@@ -1375,11 +1430,50 @@
     }
 
     function syncRfidChips() {
-      const current = document.getElementById("rfidInput").value.trim().toLowerCase();
+      const rawVal = document.getElementById("rfidInput").value.trim();
+      const current = rawVal.toLowerCase();
       document.querySelectorAll("#rfidChipsWrap .chip").forEach(chip => {
         const chipVal = (chip.dataset.rfid || "").toLowerCase();
         chip.classList.toggle("active", chipVal === current);
       });
+
+      const aliasBox = document.getElementById("aliasEditorBox");
+      if (rawVal && current !== "all" && /^[A-Za-z0-9_-]{1,64}$/.test(rawVal)) {
+        aliasBox.style.display = "block";
+        document.getElementById("rfidAliasInput").value = state.rfidAliases[rawVal.toUpperCase()] || "";
+      } else {
+        aliasBox.style.display = "none";
+      }
+    }
+
+    async function saveRfidAlias() {
+      const rfid = document.getElementById("rfidInput").value.trim();
+      const alias = document.getElementById("rfidAliasInput").value.trim();
+      if (!rfid) return;
+      const btn = document.getElementById("saveAliasBtn");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/config/rfid_alias", {
+          method: "POST",
+          headers: apiHeaders(true),
+          body: JSON.stringify({ rfid, alias }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.error || tr("err_invalid_rfid"), "err");
+          return;
+        }
+        state.rfidAliases = data.rfid_aliases || {};
+        renderRfidChips();
+        if (state.sessions.length > 0) {
+          renderSessionsTable();
+        }
+        showToast(data.message, "ok");
+      } catch (_) {
+        showToast(tr("msg_network_error"), "err");
+      } finally {
+        btn.disabled = false;
+      }
     }
 
     function buildQueryPayload() {
@@ -1463,7 +1557,7 @@
             <td>${escapeHtml(formatIsoDateTime(s.start_time))}</td>
             <td>${endDisplay}</td>
             <td>#${escapeHtml(s.connector_id)}</td>
-            <td><span class="rfid-mono">${escapeHtml(s.rfid)}</span></td>
+            <td><span class="rfid-mono">${escapeHtml(formatRfidDisplay(s.rfid))}</span></td>
             <td class="num">${formatNumber(kwh, 3)} kWh</td>
             <td class="num"><strong>${formatNumber(costEur, 2)} €</strong></td>
           </tr>
@@ -1496,8 +1590,8 @@
       `;
     }
 
-    /* Excel Export */
-    async function downloadExcel() {
+    /* Exports: XLSX, PDF, CSV */
+    async function downloadExport(fmt) {
       if (!state.isConfigured) {
         openConnModal();
         showToast(tr("msg_configure_first"), "err");
@@ -1509,11 +1603,18 @@
         return;
       }
 
-      const btn = document.getElementById("exportBtn");
+      const cfgMap = {
+        xlsx: { url: "/api/export", btnId: "exportBtn", busyKey: "btn_exporting", idleKey: "btn_export", okKey: "msg_excel_downloaded", ext: "xlsx" },
+        pdf:  { url: "/api/export/pdf", btnId: "exportPdfBtn", busyKey: "btn_exporting_pdf", idleKey: "btn_export_pdf", okKey: "msg_pdf_downloaded", ext: "pdf" },
+        csv:  { url: "/api/export/csv", btnId: "exportCsvBtn", busyKey: "btn_loading", idleKey: "btn_export_csv", okKey: "msg_csv_downloaded", ext: "csv" },
+      };
+      const meta = cfgMap[fmt] || cfgMap.xlsx;
+      const btn = document.getElementById(meta.btnId);
       btn.disabled = true;
-      btn.textContent = tr("btn_exporting");
+      btn.textContent = tr(meta.busyKey);
+
       try {
-        const res = await fetch("/api/export", {
+        const res = await fetch(meta.url, {
           method: "POST",
           headers: apiHeaders(true),
           body: JSON.stringify(payload),
@@ -1530,7 +1631,7 @@
         }
 
         const blob = await res.blob();
-        let filename = `${tr("xlsx_filename_prefix")}_${payload.start_date}_${payload.end_date}.xlsx`;
+        let filename = `${tr("xlsx_filename_prefix")}_${payload.start_date}_${payload.end_date}.${meta.ext}`;
         const disposition = res.headers.get("Content-Disposition") || "";
         const match = disposition.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i);
         if (match && match[1]) {
@@ -1545,12 +1646,12 @@
         a.click();
         a.remove();
         window.URL.revokeObjectURL(url);
-        showToast(tr("msg_excel_downloaded"), "ok");
+        showToast(tr(meta.okKey), "ok");
       } catch (_) {
         showToast(tr("msg_network_error"), "err");
       } finally {
         btn.disabled = false;
-        btn.textContent = tr("btn_export");
+        btn.textContent = tr(meta.idleKey);
       }
     }
 
@@ -1677,6 +1778,7 @@
         onChargePointChange();
       }
       applyDatePreset("lastMonth", document.querySelector("#presetChips .chip.active"));
+      renderRfidChips();
       if (state.isConfigured) {
         loadMetadata(true);
       }
