@@ -2,11 +2,14 @@ services:
   py-charge-amps:
     image: ghcr.io/andiburger/py-charge-amps:latest
     container_name: py-charge-amps
-    build: .
+    # Zum lokalen Selbstbauen einkommentieren:
+    # build: .
     ports:
       - "5000:5000"
     volumes:
       - ./config:/data  # persistiert cfg.ini und .env
     environment:
       - ENV_PATH=/data/.env
+      - CFG_PATH=/data/cfg.ini
+      - TZ=Europe/Berlin
     restart: unless-stopped
