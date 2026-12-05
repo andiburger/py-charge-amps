@@ -3,26 +3,26 @@
 [![Build and Publish Docker Image](https://github.com/andiburger/py-charge-amps/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/andiburger/py-charge-amps/actions/workflows/docker-publish.yml)
 [![Release](https://github.com/andiburger/py-charge-amps/actions/workflows/release.yml/badge.svg)](https://github.com/andiburger/py-charge-amps/actions/workflows/release.yml)
 
-Eine moderne Flask-Webanwendung zum Abrufen, Auswerten und Exportieren von Ladevorgängen aus der **Charge Amps Cloud API** als fertig formatierte Excel-Abrechnung (`.xlsx`).
+A modern Flask web application for querying, previewing, and exporting EV charging sessions from the **Charge Amps Cloud API** into formatted Excel (`.xlsx`) billing reports.
 
 ## Features
 
-- **Entkoppelte Konfiguration:** Strompreis (`ct/kWh`) und API-/Verbindungsdaten (`E-Mail`, `Passwort`, `API-Key`, `Base URL`) sind vollständig unabhängig voneinander konfigurier- und speicherbar.
-- **Verschlüsselte Zugangsdaten:** E-Mail, Passwort und API-Key werden mit Fernet (`cryptography`) verschlüsselt in `cfg.ini` abgelegt; bestehende Secrets bleiben bei Teil-Updates erhalten.
-- **Integrierter Verbindungstest:** Live-Prüfung der Charge Amps API-Verbindung inklusive Anzeige gefundener Ladestationen und Anschlüsse.
-- **Effizientes Dashboard mit Dark Mode:**
-  - Automatischer & umschaltbarer **Dark / Light Mode**
-  - **1-Klick-Zeiträume** (*Aktueller Monat*, *Letzter Monat*, *Letztes Quartal*, *Dieses Jahr*)
-  - Direkt anklickbare **RFID-Tag-Chips** sowie Filterung nach Ladestation & Anschluss
-  - **Live-Vorschautabelle & KPIs** (*Anzahl*, *Gesamt-kWh*, *Gesamtkosten in €*) mit Echtzeit-Neuberechnung bei Preisänderungen
-- **Excel-Export (`.xlsx`):** Formatierte Abrechnungstabelle mit Einzelvorgängen, Verbräuchen und Summenformeln.
-- **Multi-Arch Docker Image:** Fertige Images für `linux/amd64` und `linux/arm64` (z. B. Raspberry Pi, NAS, Linux-Server) über GitHub Container Registry (`ghcr.io`).
+- **Decoupled Configuration:** Electricity pricing (`ct/kWh`) and API connection credentials (`Email`, `Password`, `API Key`, `Base URL`) are managed and saved completely independently of one another.
+- **Encrypted Credentials:** Email, password, and API key are stored encrypted using Fernet (`cryptography`) in `cfg.ini`; partial updates preserve existing secrets without requiring re-entry.
+- **Built-in Connection Test:** Verify your Charge Amps API credentials directly from the UI and inspect discovered charge points and connectors.
+- **Modern Dashboard with Dark Mode:**
+  - Automatic and toggleable **Dark / Light Mode**
+  - **1-Click Date Range Presets** (*Current Month*, *Last Month*, *Last Quarter*, *This Year*)
+  - Clickable **RFID Tag Chips** plus ChargePoint and connector filtering
+  - **Live Session Preview & KPIs** (*Session Count*, *Total kWh*, *Total Cost in €*) with instant client-side cost recalculation as you adjust the electricity price
+- **Excel Export (`.xlsx`):** Formatted spreadsheet with individual sessions, kWh consumption, unit price, and dynamic `SUM` formulas.
+- **Multi-Arch Docker Image:** Ready-to-run container images for `linux/amd64` and `linux/arm64` (Raspberry Pi, NAS, Linux servers) published to GitHub Container Registry (`ghcr.io`).
 
 ---
 
-## Schnellstart mit Docker Compose (Empfohlen)
+## Quick Start with Docker Compose (Recommended)
 
-1. `docker-compose.yml` herunterladen (oder Repository klonen):
+1. Download `docker-compose.yml` (or clone this repository):
 
    ```yaml
    services:
@@ -32,7 +32,7 @@ Eine moderne Flask-Webanwendung zum Abrufen, Auswerten und Exportieren von Ladev
        ports:
          - "5000:5000"
        volumes:
-         - ./config:/data  # persistiert cfg.ini und .env
+         - ./config:/data  # persists cfg.ini and .env
        environment:
          - ENV_PATH=/data/.env
          - CFG_PATH=/data/cfg.ini
@@ -40,17 +40,17 @@ Eine moderne Flask-Webanwendung zum Abrufen, Auswerten und Exportieren von Ladev
        restart: unless-stopped
    ```
 
-2. Container starten:
+2. Start the container:
 
    ```bash
    docker compose up -d
    ```
 
-3. Im Browser öffnen: [http://localhost:5000](http://localhost:5000)
+3. Open [http://localhost:5000](http://localhost:5000) in your browser.
 
-Die verschlüsselte Konfiguration (`cfg.ini`) sowie der Schlüssel (`.env`) werden persistent im lokalen Ordner `./config` gespeichert.
+Your encrypted configuration (`cfg.ini`) and encryption key (`.env`) are persisted in `./config`.
 
-### Direkt mit `docker run` starten
+### Run Directly with `docker run`
 
 ```bash
 docker run -d \
@@ -65,13 +65,13 @@ docker run -d \
 
 ---
 
-## Lokale Installation & Ausführung
+## Local Installation & Usage
 
-### Voraussetzungen
+### Requirements
 
-- Python **3.10+** (getestet mit Python 3.13)
+- Python **3.10+** (tested on Python 3.13)
 
-### Start per Start-Skript (macOS / Linux)
+### Using the Startup Script (macOS / Linux)
 
 ```bash
 git clone https://github.com/andiburger/py-charge-amps.git
@@ -79,18 +79,18 @@ cd py-charge-amps
 ./start_py_charge_amps.sh
 ```
 
-Das Skript richtet bei Bedarf automatisch eine virtuelle Umgebung ein, legt das `./data`-Verzeichnis an und startet den Server unter [http://127.0.0.1:5000](http://127.0.0.1:5000).
+The script automatically sets up a virtual environment if needed, creates the `./data` directory, and starts the web server at [http://127.0.0.1:5000](http://127.0.0.1:5000).
 
-### Manueller Start
+### Manual Setup
 
 ```bash
 python3 -m venv venv
-source venv/bin/activate  # Windows: venv\Scripts\activate
+source venv/bin/activate  # On Windows: venv\Scripts\activate
 pip install -r requirements.txt
 python app.py
 ```
 
-Für den produktiven ASGI-Betrieb wird `hypercorn` mitgeliefert:
+For production ASGI deployment, `hypercorn` is included:
 
 ```bash
 hypercorn app:app --bind 0.0.0.0:5000
@@ -98,24 +98,24 @@ hypercorn app:app --bind 0.0.0.0:5000
 
 ---
 
-## Bedienung
+## How to Use
 
-1. **Strompreis festlegen:** Direkt auf der Hauptseite im Feld **Strompreis (Tarif)** den Preis in `ct/kWh` (z. B. `27,43`) eintragen. Über **Als Standard speichern** wird er unabhängig von den API-Daten dauerhaft hinterlegt; für einzelne Exporte kann jederzeit ein abweichender Wert eingetragen werden.
-2. **API-Verbindung einrichten:** Oben rechts auf **⚙️ Verbindung & API** klicken, Charge Amps `E-Mail`, `Passwort`, `API-Key` sowie `Base URL` (`https://eapi.charge.space`) eintragen, optional per **🔌 Verbindung testen** prüfen und speichern.
-3. **Auswerten & Exportieren:** Zeitraum wählen, optional Station/Anschluss oder einen RFID-Chip anklicken und entweder per **🔍 Vorschau** im Browser prüfen oder direkt über **📥 Excel (.xlsx)** exportieren.
+1. **Set Electricity Price:** Enter your price in `ct/kWh` (e.g., `27.43` or `27,43`) directly on the main dashboard. Click **Save as Default** to persist it independently of your API credentials, or type a one-off price for a single export.
+2. **Configure API Connection:** Click **⚙️ Connection & API** in the top bar, enter your Charge Amps `Email`, `Password`, `API Key`, and `Base URL` (`https://eapi.charge.space`), optionally click **🔌 Test Connection**, and save.
+3. **Preview & Export:** Select a date range, optionally filter by station/connector or click an RFID chip, and click **🔍 Preview** to inspect sessions live or **📥 Excel (.xlsx)** to download the spreadsheet.
 
 ---
 
-## Tests & Releases
+## Testing & Releases
 
-Unit- und Endpunkt-Tests ausführen:
+Run the unit and endpoint test suite:
 
 ```bash
 python -m unittest test.py -v
 ```
 
-Neue Releases (inklusive Git-Tag, GitHub Release Notes und versioniertem Multi-Arch-Docker-Image auf `ghcr.io/andiburger/py-charge-amps:<version>`) können direkt in GitHub unter **Actions → Release → Run workflow** oder per Tag-Push (`git tag v1.0.0 && git push origin v1.0.0`) ausgelöst werden.
+New releases (creating a Git tag, GitHub Release notes, and versioned multi-arch Docker images at `ghcr.io/andiburger/py-charge-amps:<version>`) can be triggered via **Actions → Release → Run workflow** on GitHub or by pushing a semantic version tag (`git tag v1.0.1 && git push origin v1.0.1`).
 
-## Lizenz
+## License
 
-MIT License – siehe [LICENSE](LICENSE).
+MIT License. See [LICENSE](LICENSE) for details.
