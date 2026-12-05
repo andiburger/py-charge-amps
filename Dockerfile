@@ -10,7 +10,7 @@ RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
 # --- Final stage ---
 FROM python:3.13-alpine
 
-RUN apk add --no-cache libffi && mkdir -p /data
+RUN apk add --no-cache libffi ca-certificates tzdata && mkdir -p /data
 
 WORKDIR /app
 COPY --from=build /install /usr/local

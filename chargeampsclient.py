@@ -6,6 +6,7 @@ refreshes the connection when needed.
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout
 
 import logging
+import os
 import time
 import jwt
 
@@ -48,9 +49,13 @@ class User:
 
     def print_user_info(self) -> None:
         """Print user information"""
-        print("username: " + self._email + "\nfirstname: " + self._firstName +
-              "\nlastname: " + self._lastName + "\nuserstatus: " +
-              self._userStatus.name)
+        status_name = self._userStatus.name if self._userStatus else "Undef"
+        print(
+            f"username: {self._email or ''}\n"
+            f"firstname: {self._firstName or ''}\n"
+            f"lastname: {self._lastName or ''}\n"
+            f"userstatus: {status_name}"
+        )
 
     def update_user_info(self, user_info: dict | None) -> bool:
         """Update user information
@@ -73,17 +78,25 @@ class Client:
     """
     Client class for charge amps API"""
 
-    def __init__(self, email: str, password: str, apiKey: str, api_url: str):
+    def __init__(
+        self,
+        email: str,
+        password: str,
+        apiKey: str,
+        api_url: str,
+        verify_ssl: bool | None = None,
+    ):
         """
         Client class for charge amps API
         :param email: email address of the user
         :param password: password of the user
         :param apiKey: API key of the user
-        :param api_url: API URL of the charge amps backend"""
+        :param api_url: API URL of the charge amps backend
+        :param verify_ssl: Whether to verify TLS certificates (defaults to True)"""
         self._logger = logging.getLogger(__name__).getChild(
             self.__class__.__name__)
         self._user = User(username=email, password=password, apiKey=apiKey)
-        self._session = Session(api_url, self._user)
+        self._session = Session(api_url, self._user, verify_ssl=verify_ssl)
         return None
 
     async def __aenter__(self):
@@ -256,11 +269,12 @@ class Session:
     """
     Session class for charge amps API"""
 
-    def __init__(self, api_url: str, user: User):
+    def __init__(self, api_url: str, user: User, verify_ssl: bool | None = None):
         """
         Session class for charge amps API
         :param api_url: API URL of the charge amps backend
-        :param user: User object for authentication"""
+        :param user: User object for authentication
+        :param verify_ssl: Whether to verify TLS certificates (defaults to True)"""
         self._logger = logging.getLogger(__name__).getChild(
             self.__class__.__name__)
         self._token = None
@@ -268,7 +282,13 @@ class Session:
         self._headers = {}
         self.__lastresponse = {}
         self._base_url = api_url or API_BASE_URL
-        self._ssl = False
+        if verify_ssl is None:
+            verify_ssl = os.getenv("CHARGEAMPS_VERIFY_SSL", "true").lower() not in (
+                "0",
+                "false",
+                "no",
+            )
+        self._ssl = bool(verify_ssl)
         self._token_expire = 0
         self._user = user
         self._csession = None
@@ -297,7 +317,7 @@ class Session:
 
     async def _get_token(self) -> None:
         """Get token from the server"""
-        if self._token_expire > time.time():
+        if self._token and self._token_expire > time.time() + 30:
             return
 
         if self._token is None:
@@ -541,10 +561,9 @@ class Session:
             query_params["endTime"] = end_time.isoformat()
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/chargingsessions/{session_id}"
         response = await self._get(request_uri, params=query_params)
-        res = []
-        for session in await response.json():
-            res.append(ChargingSession.from_dict(session))
-        return res
+        payload = await response.json()
+        items = payload if isinstance(payload, list) else ([payload] if payload else [])
+        return [ChargingSession.from_dict(session) for session in items]
 
     async def get_chargepoint_connector_settings(
             self, charge_point_id: str,
@@ -650,7 +669,7 @@ class Session:
         :param connector_id: ID of the connector
         :return: None"""
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/connectors/{connector_id}/schedule/override"
-        await self._put(request_uri, json="{}")
+        await self._put(request_uri, json={})
 
     async def remote_start(self, charge_point_id: str, connector_id: int,
                            start_auth: StartAuth) -> None:
@@ -670,14 +689,14 @@ class Session:
         :param connector_id: ID of the connector
         :return: None"""
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/connectors/{connector_id}/remotestop"
-        await self._put(request_uri, json="{}")
+        await self._put(request_uri, json={})
 
     async def reboot(self, charge_point_id: str) -> None:
         """Reboot chargepoint
         :param charge_point_id: ID of the charge point
         :return: None"""
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/reboot"
-        await self._put(request_uri, json="{}")
+        await self._put(request_uri, json={})
 
     async def register(self, charge_point_id: str,
                        chrg_point_auth: ChargePointAuth) -> None:
@@ -742,4 +761,4 @@ class Session:
         :param schedule_id: ID of the schedule
         :return: None"""
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/schedules/{schedule_id}"
-        await self._delete(request_uri, json="{}")
+        await self._delete(request_uri, json={})

@@ -1,15 +1,25 @@
 from datetime import datetime
 import os
+import re
 from aiohttp import ClientError, ClientResponseError
 from dotenv import load_dotenv
-from flask import Flask, jsonify, render_template, request, send_file
+from flask import Flask, Response, jsonify, render_template, request, send_file
 
 from chargeampscfgparser import ChargeAmpsCfgParser, DEFAULT_BASE_URL
 from chargeampsclient import Client, UNUSED_RFID_SLOT
+from utils.i18n import (
+    DEFAULT_LANGUAGE,
+    SUPPORTED_LANGUAGES,
+    TRANSLATIONS,
+    normalize_language,
+    translate,
+)
 from utils.utils import (
     get_or_create_encryption_key,
     parse_price_value,
     resolve_config_paths,
+    sanitize_filename_token,
+    validate_base_url,
 )
 from xlsxresultwriter import XlsxResult
 
@@ -18,11 +28,45 @@ load_dotenv(ENV_PATH)
 
 app = Flask(__name__)
 app.config["TEMPLATES_AUTO_RELOAD"] = True
+app.config["MAX_CONTENT_LENGTH"] = 64 * 1024  # 64 KiB max request payload
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 def _get_cfg() -> ChargeAmpsCfgParser:
     _, cfg_path = resolve_config_paths()
     return ChargeAmpsCfgParser(cfg_path)
+
+
+def _resolve_request_lang(cfg: ChargeAmpsCfgParser | None = None, payload: dict | None = None) -> str:
+    """Resolve UI/API language from explicit payload, query, header, saved config, or Accept-Language."""
+    if payload and payload.get("lang"):
+        return normalize_language(payload.get("lang"))
+    if request.args.get("lang"):
+        return normalize_language(request.args.get("lang"))
+    header_lang = request.headers.get("X-Language")
+    if header_lang:
+        return normalize_language(header_lang)
+    active_cfg = cfg or _get_cfg()
+    saved_lang = active_cfg.get_language()
+    if saved_lang:
+        return saved_lang
+    best_match = request.accept_languages.best_match(SUPPORTED_LANGUAGES)
+    return normalize_language(best_match or DEFAULT_LANGUAGE)
+
+
+@app.after_request
+def _apply_security_headers(response: Response) -> Response:
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
+    )
+    if request.path.startswith("/api/") or request.path in ("/config", "/generate_cfg"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def _safe_connection_payload(conn: dict) -> dict:
@@ -36,33 +80,34 @@ def _safe_connection_payload(conn: dict) -> dict:
     }
 
 
-def _format_api_error(exc: Exception) -> tuple[str, int]:
+def _format_api_error(exc: Exception, lang: str) -> tuple[str, int]:
     if isinstance(exc, ClientResponseError):
         if exc.status in (401, 403):
-            return (
-                f"Authentifizierung fehlgeschlagen (HTTP {exc.status}). Bitte E-Mail, Passwort und API-Key prüfen.",
-                401,
-            )
+            return translate("err_auth_failed", lang, status=exc.status), 401
         if exc.status == 404:
-            return (
-                f"API-Endpunkt nicht gefunden (HTTP 404). Bitte die Base URL prüfen.",
-                400,
-            )
-        return (f"Charge Amps API-Fehler (HTTP {exc.status}): {exc.message}", 502)
+            return translate("err_endpoint_not_found", lang), 400
+        return translate("err_upstream_api", lang, status=exc.status), 502
     if isinstance(exc, ClientError):
-        return (f"Verbindungsfehler zur Charge Amps API: {exc}", 502)
-    return (f"Unerwarteter Fehler: {exc}", 500)
+        return translate("err_upstream_connect", lang), 502
+    app.logger.exception("Unhandled error in request")
+    return translate("err_unexpected", lang), 500
 
 
-def _parse_date_range(start_str: str, end_str: str) -> tuple[datetime, datetime]:
-    start_dt = datetime.strptime(start_str.strip(), "%Y-%m-%d").replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
-    end_dt = datetime.strptime(end_str.strip(), "%Y-%m-%d").replace(
-        hour=23, minute=59, second=59, microsecond=999999
-    )
+def _parse_date_range(start_str: str | None, end_str: str | None, lang: str) -> tuple[datetime, datetime]:
+    if not start_str or not end_str:
+        raise ValueError(translate("err_date_format", lang))
+    try:
+        start_dt = datetime.strptime(start_str.strip(), "%Y-%m-%d").replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        end_dt = datetime.strptime(end_str.strip(), "%Y-%m-%d").replace(
+            hour=23, minute=59, second=59, microsecond=999999
+        )
+    except ValueError as exc:
+        raise ValueError(translate("err_date_format", lang)) from exc
+
     if end_dt < start_dt:
-        raise ValueError("Das Enddatum darf nicht vor dem Startdatum liegen.")
+        raise ValueError(translate("err_end_before_start", lang))
     return start_dt, end_dt
 
 
@@ -70,6 +115,7 @@ async def _fetch_filtered_sessions(
     conn: dict,
     start_dt: datetime,
     end_dt: datetime,
+    lang: str,
     rfid: str | None = None,
     charge_point_id: str | None = None,
     connector_id: str | int | None = None,
@@ -79,7 +125,7 @@ async def _fetch_filtered_sessions(
     ) as client:
         charge_points = await client.get_chargepoints()
         if not charge_points:
-            raise LookupError("Keine Ladestationen (ChargePoints) im Account gefunden.")
+            raise LookupError(translate("err_no_chargepoints", lang))
 
         target_cp = charge_points[0]
         if charge_point_id:
@@ -90,9 +136,15 @@ async def _fetch_filtered_sessions(
 
         conn_str = str(connector_id).strip().lower() if connector_id is not None else "all"
         if conn_str and conn_str not in ("all", "", "none"):
+            try:
+                parsed_connector = int(conn_str)
+            except ValueError as exc:
+                raise ValueError(translate("err_invalid_connector", lang)) from exc
+            if parsed_connector < 1:
+                raise ValueError(translate("err_invalid_connector", lang))
             sessions = await client.get_connector_chargingsessions(
                 charge_point_id=target_cp.id,
-                connector_id=int(conn_str),
+                connector_id=parsed_connector,
                 start_time=start_dt,
                 end_time=end_dt,
             )
@@ -123,17 +175,15 @@ async def index():
     key = get_or_create_encryption_key()
     conn = cfg.get_connection_config(key)
     saved_price = cfg.get_price_kwh()
+    lang = _resolve_request_lang(cfg)
 
     if request.method == "POST":
         if not conn["is_configured"]:
-            return (
-                jsonify({"error": "Bitte zuerst die API-Verbindung konfigurieren."}),
-                400,
-            )
+            return jsonify({"error": translate("err_not_configured", lang)}), 400
         try:
             rfid = request.form.get("rfid", "")
             start_dt, end_dt = _parse_date_range(
-                request.form["start_date"], request.form["end_date"]
+                request.form.get("start_date"), request.form.get("end_date"), lang
             )
             raw_price = request.form.get("price_kwh")
             price_kwh = (
@@ -143,16 +193,19 @@ async def index():
             )
             if price_kwh is None:
                 price_kwh = 0.0
+            if price_kwh < 0:
+                return jsonify({"error": translate("err_invalid_price", lang)}), 400
 
             sessions, _ = await _fetch_filtered_sessions(
                 conn=conn,
                 start_dt=start_dt,
                 end_dt=end_dt,
+                lang=lang,
                 rfid=rfid,
                 charge_point_id=request.form.get("charge_point_id"),
                 connector_id=request.form.get("connector_id"),
             )
-            output = XlsxResult().gen_output_file(sessions, price_kwh)
+            output = XlsxResult().gen_output_file(sessions, price_kwh, lang=lang)
             return send_file(
                 output,
                 as_attachment=True,
@@ -166,7 +219,7 @@ async def index():
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         except Exception as exc:
-            msg, status = _format_api_error(exc)
+            msg, status = _format_api_error(exc, lang)
             return jsonify({"error": msg}), status
 
     return render_template(
@@ -174,6 +227,9 @@ async def index():
         connection=_safe_connection_payload(conn),
         price_kwh=saved_price,
         default_base_url=DEFAULT_BASE_URL,
+        current_lang=lang,
+        t=TRANSLATIONS[lang],
+        translations=TRANSLATIONS,
     )
 
 
@@ -183,34 +239,47 @@ def api_get_config():
     key = get_or_create_encryption_key()
     conn = cfg.get_connection_config(key)
     price_kwh = cfg.get_price_kwh()
+    lang = _resolve_request_lang(cfg)
     return jsonify({
         "connection": _safe_connection_payload(conn),
         "pricing": {
             "price_kwh": price_kwh,
             "is_configured": price_kwh is not None,
         },
+        "language": lang,
     })
+
+
+@app.route("/api/config/language", methods=["POST"])
+def api_save_language():
+    data = request.get_json(silent=True) or request.form or {}
+    raw_lang = data.get("language") or data.get("lang")
+    saved_lang = _get_cfg().save_language(raw_lang)
+    return jsonify({"ok": True, "language": saved_lang})
 
 
 @app.route("/api/config/price", methods=["POST"])
 def api_save_price():
-    data = request.get_json(silent=True) or request.form
+    data = request.get_json(silent=True) or request.form or {}
+    cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg, data)
     raw_price = data.get("price_kwh")
     try:
-        saved = _get_cfg().save_price_kwh(raw_price)
+        saved = cfg.save_price_kwh(raw_price)
         return jsonify({
             "ok": True,
             "price_kwh": saved,
-            "message": "Strompreis erfolgreich gespeichert.",
+            "message": translate("ok_price_saved", lang),
         })
-    except ValueError as exc:
-        return jsonify({"ok": False, "error": str(exc)}), 400
+    except ValueError:
+        return jsonify({"ok": False, "error": translate("err_invalid_price", lang)}), 400
 
 
 @app.route("/api/config/connection", methods=["POST"])
 def api_save_connection():
-    data = request.get_json(silent=True) or request.form
+    data = request.get_json(silent=True) or request.form or {}
     cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg, data)
     key = get_or_create_encryption_key()
     current = cfg.get_connection_config(key)
 
@@ -218,34 +287,31 @@ def api_save_connection():
     email = email.strip()
     password = data.get("password") or ""
     api_key = (data.get("api_key") or "").strip()
-    base_url = (data.get("base_url") or DEFAULT_BASE_URL).strip()
+    raw_base_url = (data.get("base_url") or DEFAULT_BASE_URL).strip()
 
-    if not email:
-        return jsonify({"ok": False, "error": "Bitte eine E-Mail-Adresse eingeben."}), 400
+    if not email or not EMAIL_RE.match(email):
+        return jsonify({"ok": False, "error": translate("err_email_required", lang)}), 400
     if not password and not current["has_password"]:
-        return jsonify({"ok": False, "error": "Bitte ein Passwort eingeben."}), 400
+        return jsonify({"ok": False, "error": translate("err_password_required", lang)}), 400
     if not api_key and not current["has_api_key"]:
-        return jsonify({"ok": False, "error": "Bitte einen API-Key eingeben."}), 400
-    if not base_url.startswith(("http://", "https://")):
-        return (
-            jsonify({
-                "ok": False,
-                "error": "Die Base URL muss mit http:// oder https:// beginnen.",
-            }),
-            400,
-        )
+        return jsonify({"ok": False, "error": translate("err_apikey_required", lang)}), 400
+
+    try:
+        validated_url = validate_base_url(raw_base_url)
+    except ValueError:
+        return jsonify({"ok": False, "error": translate("err_invalid_base_url", lang)}), 400
 
     updated = cfg.save_connection_config(
         email=email,
         password=password,
         api_key=api_key,
-        base_url=base_url,
+        base_url=validated_url,
         key=key,
     )
     return jsonify({
         "ok": True,
         "connection": _safe_connection_payload(updated),
-        "message": "Verbindungs- und API-Einstellungen gespeichert.",
+        "message": translate("ok_conn_saved", lang),
     })
 
 
@@ -253,33 +319,28 @@ def api_save_connection():
 async def api_test_connection():
     data = request.get_json(silent=True) or request.form or {}
     cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg, data)
     key = get_or_create_encryption_key()
     current = cfg.get_connection_config(key)
 
     email = (data.get("email") or current["email"] or "").strip()
     password = data.get("password") or current["password"] or ""
     api_key = (data.get("api_key") or current["api_key"] or "").strip()
-    base_url = (data.get("base_url") or current["base_url"] or DEFAULT_BASE_URL).strip()
+    raw_base_url = (data.get("base_url") or current["base_url"] or DEFAULT_BASE_URL).strip()
 
-    if not (email and password and api_key):
+    if not (email and EMAIL_RE.match(email) and password and api_key):
         return (
-            jsonify({
-                "ok": False,
-                "error": "Für den Verbindungstest werden E-Mail, Passwort und API-Key benötigt.",
-            }),
-            400,
-        )
-    if not base_url.startswith(("http://", "https://")):
-        return (
-            jsonify({
-                "ok": False,
-                "error": "Die Base URL muss mit http:// oder https:// beginnen.",
-            }),
+            jsonify({"ok": False, "error": translate("err_test_missing_fields", lang)}),
             400,
         )
 
     try:
-        async with Client(email, password, api_key, base_url) as client:
+        validated_url = validate_base_url(raw_base_url)
+    except ValueError:
+        return jsonify({"ok": False, "error": translate("err_invalid_base_url", lang)}), 400
+
+    try:
+        async with Client(email, password, api_key, validated_url) as client:
             charge_points = await client.get_chargepoints()
             cp_list = [
                 {
@@ -294,10 +355,10 @@ async def api_test_connection():
                 "ok": True,
                 "email": email,
                 "chargepoints": cp_list,
-                "message": f"Verbindung erfolgreich! {len(cp_list)} Ladestation(en) gefunden.",
+                "message": translate("ok_conn_test", lang, count=len(cp_list)),
             })
     except Exception as exc:
-        msg, status = _format_api_error(exc)
+        msg, status = _format_api_error(exc, lang)
         return jsonify({"ok": False, "error": msg}), status
 
 
@@ -305,13 +366,11 @@ async def api_test_connection():
 async def api_metadata():
     """Fetch chargepoints, connectors, and known RFID tags in one request."""
     cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg)
     key = get_or_create_encryption_key()
     conn = cfg.get_connection_config(key)
     if not conn["is_configured"]:
-        return (
-            jsonify({"error": "Bitte zuerst die API-Verbindung konfigurieren."}),
-            400,
-        )
+        return jsonify({"error": translate("err_not_configured", lang)}), 400
 
     try:
         async with Client(
@@ -337,7 +396,7 @@ async def api_metadata():
 
             return jsonify({"chargepoints": cp_payload, "tags": all_tags})
     except Exception as exc:
-        msg, status = _format_api_error(exc)
+        msg, status = _format_api_error(exc, lang)
         return jsonify({"error": msg}), status
 
 
@@ -345,10 +404,11 @@ async def api_metadata():
 async def get_rfid_tags():
     """Backwards-compatible endpoint returning RFID tags."""
     cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg)
     key = get_or_create_encryption_key()
     conn = cfg.get_connection_config(key)
     if not conn["is_configured"]:
-        return jsonify({"error": "Bitte zuerst die API-Verbindung konfigurieren."}), 400
+        return jsonify({"error": translate("err_not_configured", lang)}), 400
 
     try:
         async with Client(
@@ -356,11 +416,12 @@ async def get_rfid_tags():
         ) as client:
             charge_points = await client.get_chargepoints()
             if charge_points:
-                rfid_tags = await client.get_registered_rfid_tags(charge_points[0].id)
+                raw_tags = await client.get_registered_rfid_tags(charge_points[0].id)
+                rfid_tags = [t for t in raw_tags if t and t != UNUSED_RFID_SLOT]
                 return jsonify({"tags": rfid_tags})
-            return jsonify({"error": "Keine Ladestationen gefunden."}), 404
+            return jsonify({"error": translate("err_no_chargepoints", lang)}), 404
     except Exception as exc:
-        msg, status = _format_api_error(exc)
+        msg, status = _format_api_error(exc, lang)
         return jsonify({"error": msg}), status
 
 
@@ -369,22 +430,21 @@ async def api_sessions():
     """Fetch charging sessions as JSON for instant preview and dynamic price calculation."""
     data = request.get_json(silent=True) or request.form or {}
     cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg, data)
     key = get_or_create_encryption_key()
     conn = cfg.get_connection_config(key)
     if not conn["is_configured"]:
-        return (
-            jsonify({"error": "Bitte zuerst die API-Verbindung konfigurieren."}),
-            400,
-        )
+        return jsonify({"error": translate("err_not_configured", lang)}), 400
 
     try:
         start_dt, end_dt = _parse_date_range(
-            data.get("start_date", ""), data.get("end_date", "")
+            data.get("start_date"), data.get("end_date"), lang
         )
         sessions, cp = await _fetch_filtered_sessions(
             conn=conn,
             start_dt=start_dt,
             end_dt=end_dt,
+            lang=lang,
             rfid=data.get("rfid"),
             charge_point_id=data.get("charge_point_id"),
             connector_id=data.get("connector_id"),
@@ -414,53 +474,54 @@ async def api_sessions():
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     except Exception as exc:
-        msg, status = _format_api_error(exc)
+        msg, status = _format_api_error(exc, lang)
         return jsonify({"error": msg}), status
 
 
 @app.route("/api/export", methods=["POST"])
 async def api_export():
-    """Export filtered charging sessions to Excel (.xlsx) with independent price."""
+    """Export filtered charging sessions to Excel (.xlsx) with independent price and language."""
     data = request.get_json(silent=True) or request.form or {}
     cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg, data)
     key = get_or_create_encryption_key()
     conn = cfg.get_connection_config(key)
     if not conn["is_configured"]:
-        return (
-            jsonify({"error": "Bitte zuerst die API-Verbindung konfigurieren."}),
-            400,
-        )
+        return jsonify({"error": translate("err_not_configured", lang)}), 400
 
     try:
         start_dt, end_dt = _parse_date_range(
-            data.get("start_date", ""), data.get("end_date", "")
+            data.get("start_date"), data.get("end_date"), lang
         )
         raw_price = data.get("price_kwh")
-        price_kwh = (
-            parse_price_value(raw_price)
-            if (raw_price is not None and str(raw_price).strip() != "")
-            else cfg.get_price_kwh()
-        )
-        if price_kwh is None or price_kwh < 0:
-            return (
-                jsonify({
-                    "error": "Bitte einen gültigen Strompreis (ct/kWh) eingeben."
-                }),
-                400,
+        try:
+            price_kwh = (
+                parse_price_value(raw_price)
+                if (raw_price is not None and str(raw_price).strip() != "")
+                else cfg.get_price_kwh()
             )
+        except ValueError:
+            return jsonify({"error": translate("err_invalid_price", lang)}), 400
+
+        if price_kwh is None or price_kwh < 0:
+            return jsonify({"error": translate("err_invalid_price", lang)}), 400
 
         sessions, _ = await _fetch_filtered_sessions(
             conn=conn,
             start_dt=start_dt,
             end_dt=end_dt,
+            lang=lang,
             rfid=data.get("rfid"),
             charge_point_id=data.get("charge_point_id"),
             connector_id=data.get("connector_id"),
         )
-        output = XlsxResult().gen_output_file(sessions, price_kwh)
-        rfid_suffix = (data.get("rfid") or "alle").strip() or "alle"
+        output = XlsxResult().gen_output_file(sessions, price_kwh, lang=lang)
+        prefix = translate("xlsx_filename_prefix", lang)
+        all_token = translate("xlsx_filename_all", lang)
+        to_token = translate("xlsx_filename_to", lang)
+        rfid_suffix = sanitize_filename_token(data.get("rfid"), fallback=all_token)
         filename = (
-            f"ladevorgaenge_{rfid_suffix}_{start_dt.strftime('%Y-%m-%d')}_bis_{end_dt.strftime('%Y-%m-%d')}.xlsx"
+            f"{prefix}_{rfid_suffix}_{start_dt.strftime('%Y-%m-%d')}_{to_token}_{end_dt.strftime('%Y-%m-%d')}.xlsx"
         )
         return send_file(
             output,
@@ -473,7 +534,7 @@ async def api_export():
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     except Exception as exc:
-        msg, status = _format_api_error(exc)
+        msg, status = _format_api_error(exc, lang)
         return jsonify({"error": msg}), status
 
 
@@ -483,30 +544,48 @@ def show_config_form():
     key = get_or_create_encryption_key()
     conn = cfg.get_connection_config(key)
     price_kwh = cfg.get_price_kwh()
+    lang = _resolve_request_lang(cfg)
     return render_template(
         "config.html",
         connection=_safe_connection_payload(conn),
         price_kwh=price_kwh,
         default_base_url=DEFAULT_BASE_URL,
+        current_lang=lang,
+        t=TRANSLATIONS[lang],
+        translations=TRANSLATIONS,
     )
 
 
 @app.route("/generate_cfg", methods=["POST"])
 def generate_cfg():
-    """Backwards-compatible form handler that respects decoupled fields."""
+    """Backwards-compatible form handler that respects decoupled fields and validation."""
     cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg)
     key = get_or_create_encryption_key()
     email = request.form.get("email", "").strip()
     password = request.form.get("password", "")
     api_key = request.form.get("api_key", "").strip()
-    base_url = request.form.get("base_url", DEFAULT_BASE_URL).strip() or DEFAULT_BASE_URL
+    raw_url = request.form.get("base_url", DEFAULT_BASE_URL).strip() or DEFAULT_BASE_URL
     price_raw = request.form.get("price_kwh", "").strip()
 
+    try:
+        validated_url = validate_base_url(raw_url)
+    except ValueError:
+        return jsonify({"error": translate("err_invalid_base_url", lang)}), 400
+
+    if price_raw:
+        try:
+            parsed_price = parse_price_value(price_raw)
+            if parsed_price is None or parsed_price < 0:
+                raise ValueError("negative price")
+        except ValueError:
+            return jsonify({"error": translate("err_invalid_price", lang)}), 400
+
     conn = cfg.save_connection_config(
-        email=email,
+        email=email or None,
         password=password,
         api_key=api_key,
-        base_url=base_url,
+        base_url=validated_url,
         key=key,
     )
     if price_raw:
@@ -518,6 +597,9 @@ def generate_cfg():
         connection=_safe_connection_payload(conn),
         price_kwh=cfg.get_price_kwh(),
         default_base_url=DEFAULT_BASE_URL,
+        current_lang=lang,
+        t=TRANSLATIONS[lang],
+        translations=TRANSLATIONS,
     )
 
 

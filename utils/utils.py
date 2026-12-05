@@ -1,13 +1,19 @@
-from cryptography.fernet import Fernet, InvalidToken
-import os
-from dotenv import load_dotenv
-
 from dataclasses import field
 from datetime import datetime
+import ipaddress
+import math
+import os
+import re
+import tempfile
+from urllib.parse import urlparse
 
 from ciso8601 import parse_datetime
+from cryptography.fernet import Fernet, InvalidToken
 from dataclasses_json import config
+from dotenv import load_dotenv
 from marshmallow import fields
+
+MAX_PRICE_CENTS = 100_000.0
 
 
 def datetime_encoder(x: datetime | None) -> str | None:
@@ -47,6 +53,36 @@ def resolve_config_paths() -> tuple[str, str]:
     return env_path, cfg_path
 
 
+def atomic_write_text(path: str, content: str, mode: int = 0o600) -> None:
+    """Write text atomically to `path` with restrictive file permissions (`0o600`)."""
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    fd, tmp_path = tempfile.mkstemp(dir=parent or ".", prefix=".tmp_cfg_")
+    try:
+        try:
+            os.chmod(tmp_path, mode)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+            tmp_file.write(content)
+            tmp_file.flush()
+            try:
+                os.fsync(tmp_file.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def generate_key() -> bytes:
     """Generates a Fernet key for encryption/decryption."""
     return Fernet.generate_key()
@@ -78,23 +114,92 @@ def decrypt_or_plain(value: str | None, key: bytes) -> str:
 
 
 def parse_price_value(raw_value: str | float | int | None) -> float | None:
-    """Parse a price value (supports comma and dot decimals). Returns None if empty/None."""
+    """Parse a finite price value (supports comma and dot decimals). Returns None if empty/None."""
     if raw_value is None:
         return None
+    if isinstance(raw_value, bool):
+        raise ValueError("Boolean is not a valid price.")
     if isinstance(raw_value, (int, float)):
-        return float(raw_value)
-    cleaned = str(raw_value).strip()
-    if not cleaned or cleaned == "None":
-        return None
-    normalized = cleaned.replace(",", ".")
-    return float(normalized)
+        parsed = float(raw_value)
+    else:
+        cleaned = str(raw_value).strip()
+        if not cleaned or cleaned == "None":
+            return None
+        parsed = float(cleaned.replace(",", "."))
+
+    if not math.isfinite(parsed) or parsed > MAX_PRICE_CENTS:
+        raise ValueError("Price out of valid finite range.")
+    return parsed
+
+
+def validate_base_url(
+    raw_url: str | None,
+    allow_http: bool | None = None,
+    allow_private_hosts: bool | None = None,
+) -> str:
+    """Validate and normalize the API Base URL to prevent SSRF and cleartext credential leaks."""
+    if not raw_url or not str(raw_url).strip():
+        raise ValueError("Base URL is required.")
+
+    cleaned = str(raw_url).strip()
+    parsed = urlparse(cleaned)
+
+    http_ok = (
+        allow_http
+        if allow_http is not None
+        else os.getenv("ALLOW_INSECURE_HTTP", "").lower() in ("1", "true", "yes")
+    )
+    allowed_schemes = ("https", "http") if http_ok else ("https",)
+
+    if parsed.scheme.lower() not in allowed_schemes:
+        raise ValueError("Base URL must use HTTPS.")
+    if not parsed.hostname:
+        raise ValueError("Base URL must contain a valid hostname.")
+    if parsed.username or parsed.password:
+        raise ValueError("Base URL must not embed credentials.")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Base URL must not contain query parameters or fragments.")
+
+    private_ok = (
+        allow_private_hosts
+        if allow_private_hosts is not None
+        else os.getenv("ALLOW_PRIVATE_HOSTS", "").lower() in ("1", "true", "yes")
+    )
+    host_lower = parsed.hostname.lower()
+    if not private_ok:
+        if host_lower in ("localhost", "localhost.localdomain"):
+            raise ValueError("Loopback hosts are not allowed.")
+        try:
+            ip_obj = ipaddress.ip_address(host_lower)
+            if (
+                ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_unspecified
+                or ip_obj.is_private
+                or ip_obj.is_multicast
+            ):
+                raise ValueError("Private, loopback, or link-local IP addresses are not allowed.")
+        except ValueError as exc:
+            # If host_lower is a domain name, ip_address() raises ValueError with 'does not appear to be'
+            if "not allowed" in str(exc):
+                raise
+
+    normalized_path = parsed.path.rstrip("/")
+    return f"{parsed.scheme.lower()}://{parsed.netloc}{normalized_path}"
+
+
+def sanitize_filename_token(raw: str | None, fallback: str = "all") -> str:
+    """Sanitize untrusted text for safe inclusion in an HTTP download filename."""
+    if not raw:
+        return fallback
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "", str(raw).strip())[:32]
+    return cleaned or fallback
 
 
 def get_or_create_encryption_key(env_path: str | None = None) -> bytes:
     """
     Get or create an encryption key for credential encryption.
-    If the key already exists in the environment or .env file, it will be returned.
-    If not, a new key will be generated and saved to the .env file.
+    Saved atomically with 0600 permissions when created.
     """
     resolved_env_path = env_path or resolve_config_paths()[0]
     load_dotenv(dotenv_path=resolved_env_path)
@@ -113,9 +218,6 @@ def get_or_create_encryption_key(env_path: str | None = None) -> bytes:
         return key.encode() if isinstance(key, str) else key
 
     key = Fernet.generate_key().decode()
-    env_dir = os.path.dirname(os.path.abspath(resolved_env_path))
-    if env_dir:
-        os.makedirs(env_dir, exist_ok=True)
 
     if os.path.exists(resolved_env_path):
         with open(resolved_env_path, "r", encoding="utf-8") as f:
@@ -134,8 +236,6 @@ def get_or_create_encryption_key(env_path: str | None = None) -> bytes:
             lines[-1] += "\n"
         lines.append(f"EMAIL_ENCRYPTION_KEY={key}\n")
 
-    with open(resolved_env_path, "w", encoding="utf-8") as f:
-        f.writelines(lines)
-
+    atomic_write_text(resolved_env_path, "".join(lines), mode=0o600)
     os.environ["EMAIL_ENCRYPTION_KEY"] = key
     return key.encode()

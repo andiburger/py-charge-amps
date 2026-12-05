@@ -1,12 +1,14 @@
 import configparser
 import getpass
-import os
+from io import StringIO
 from dotenv import load_dotenv
 from utils.utils import (
+    atomic_write_text,
     encrypt,
     get_or_create_encryption_key,
     parse_price_value,
     resolve_config_paths,
+    validate_base_url,
 )
 
 DEFAULT_BASE_URL = "https://eapi.charge.space"
@@ -14,11 +16,11 @@ DEFAULT_BASE_URL = "https://eapi.charge.space"
 
 def prompt_cfg_interactive():
     """
-    Prompts the user for configuration details interactively and saves them to a cfg.ini file.
+    Prompts the user for configuration details interactively and saves them atomically to a cfg.ini file.
     """
     print("📦 Let's create your cfg.ini configuration file!\n")
 
-    config = configparser.ConfigParser()
+    config = configparser.RawConfigParser()
     config.optionxform = str
     load_dotenv()
     _, default_path = resolve_config_paths()
@@ -30,20 +32,23 @@ def prompt_cfg_interactive():
 
     key = get_or_create_encryption_key()
 
-    config["USERDATA"] = {
-        "email": encrypt(email, key) if email else "None",
-        "password": encrypt(password, key) if password else "None",
-        "apiKey": encrypt(api_key, key) if api_key else "None",
-    }
+    config.add_section("USERDATA")
+    config.set("USERDATA", "email", encrypt(email, key) if email else "None")
+    config.set("USERDATA", "password", encrypt(password, key) if password else "None")
+    config.set("USERDATA", "apiKey", encrypt(api_key, key) if api_key else "None")
 
     print("\n⚙️ GENERAL section:")
-    base_url = input(
+    raw_url = input(
         f"Enter base URL [default: {DEFAULT_BASE_URL}]: "
     ).strip() or DEFAULT_BASE_URL
-    while not base_url.startswith(("http://", "https://")):
-        base_url = input(
-            "❗ Please enter a valid base URL (must start with http/https): "
-        ).strip() or DEFAULT_BASE_URL
+    while True:
+        try:
+            base_url = validate_base_url(raw_url)
+            break
+        except ValueError:
+            raw_url = input(
+                "❗ Please enter a valid HTTPS base URL (e.g. https://eapi.charge.space): "
+            ).strip() or DEFAULT_BASE_URL
 
     price_input = input(
         "Enter price per kWh in cents (optional, e.g. 27.43): "
@@ -59,21 +64,20 @@ def prompt_cfg_interactive():
             except ValueError:
                 pass
             price_input = input(
-                "❗ Please enter a numeric value for price per kWh (in cents): "
+                "❗ Please enter a numeric value ≥ 0 for price per kWh (in cents): "
             ).strip()
 
-    config["GENERAL"] = {"baseUrl": base_url, "pricekWh": price_val}
+    config.add_section("GENERAL")
+    config.set("GENERAL", "baseUrl", base_url)
+    config.set("GENERAL", "pricekWh", price_val)
 
     path = input(
         f"\n📁 Where to save the config? [default: {default_path}]: "
     ).strip() or default_path
 
-    cfg_dir = os.path.dirname(os.path.abspath(path))
-    if cfg_dir:
-        os.makedirs(cfg_dir, exist_ok=True)
-
-    with open(path, "w", encoding="utf-8") as configfile:
-        config.write(configfile)
+    buf = StringIO()
+    config.write(buf)
+    atomic_write_text(path, buf.getvalue(), mode=0o600)
 
     print(f"\n✅ Configuration saved to {path}")
 

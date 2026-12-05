@@ -1,35 +1,57 @@
 from io import BytesIO
 import xlsxwriter
 from chargeampsdata import ChargingSession
+from utils.i18n import normalize_language, translate
+from utils.utils import parse_price_value
+
+
+def _sanitize_spreadsheet_text(value: str | None) -> str:
+    """Prevent spreadsheet formula injection on untrusted string fields."""
+    if value is None:
+        return "-"
+    text = str(value).strip()
+    if not text:
+        return "-"
+    if text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{text}"
+    return text
 
 
 class XlsxResult:
-    """Class to generate an xlsx file with charging sessions data."""
+    """Class to generate a localized xlsx file with charging sessions data."""
 
     def __init__(self):
         return None
 
     def gen_output_file(
-        self, charge_sessions: list[ChargingSession], kwh_price: float | str
+        self,
+        charge_sessions: list[ChargingSession],
+        kwh_price: float | str,
+        lang: str = "de",
     ) -> BytesIO:
         """
         Generates an xlsx file with the charging sessions data.
         :param charge_sessions: List of ChargingSession objects
         :param kwh_price: Price per kWh in cents
+        :param lang: Language code ('de', 'en', 'sv')
         :return: BytesIO object containing the xlsx file
         """
-        price_cents = float(str(kwh_price).replace(",", "."))
+        lang_code = normalize_language(lang)
+        price_cents = parse_price_value(kwh_price)
+        if price_cents is None or price_cents < 0:
+            raise ValueError(translate("err_invalid_price", lang_code))
+
         output = BytesIO()
 
         workbook = xlsxwriter.Workbook(output, {"in_memory": True})
-        worksheet = workbook.add_worksheet("Charging Summary")
+        sheet_title = translate("xlsx_sheet_name", lang_code)[:31]
+        worksheet = workbook.add_worksheet(sheet_title)
 
-        # Column widths for clean readability
         worksheet.set_column(0, 0, 10)
         worksheet.set_column(1, 2, 20)
         worksheet.set_column(3, 3, 20)
-        worksheet.set_column(4, 4, 14)
-        worksheet.set_column(5, 5, 14)
+        worksheet.set_column(4, 4, 16)
+        worksheet.set_column(5, 5, 16)
         worksheet.set_column(6, 6, 16)
 
         header_format = workbook.add_format({
@@ -49,7 +71,7 @@ class XlsxResult:
         })
         summary_kwh_format = workbook.add_format({
             "align": "center",
-            "num_format": "#,##0.00",
+            "num_format": "#,##0.000",
             "bold": True,
             "bg_color": "#F8FAFC",
             "border": 1,
@@ -89,17 +111,18 @@ class XlsxResult:
         })
 
         headers = [
-            "Nr.",
-            "Start",
-            "Ende",
-            "RFID Tag",
-            "Verbrauch (kWh)",
-            "Preis (ct/kWh)",
-            "Kosten (€)",
+            translate("xlsx_col_no", lang_code),
+            translate("xlsx_col_start", lang_code),
+            translate("xlsx_col_end", lang_code),
+            translate("xlsx_col_rfid", lang_code),
+            translate("xlsx_col_kwh", lang_code),
+            translate("xlsx_col_price", lang_code),
+            translate("xlsx_col_cost", lang_code),
         ]
         for col, title in enumerate(headers):
             worksheet.write(0, col, title, header_format)
 
+        active_label = translate("status_active_session", lang_code)
         row = 1
         for idx, csession in enumerate(charge_sessions, start=1):
             worksheet.write_number(row, 0, idx, cell_format)
@@ -113,9 +136,11 @@ class XlsxResult:
                 naive_end = csession.end_time.replace(tzinfo=None)
                 worksheet.write_datetime(row, 2, naive_end, date_format)
             else:
-                worksheet.write_string(row, 2, "Aktiv", cell_format)
+                worksheet.write_string(row, 2, active_label, cell_format)
 
-            worksheet.write_string(row, 3, csession.rfid or "-", cell_format)
+            worksheet.write_string(
+                row, 3, _sanitize_spreadsheet_text(csession.rfid), cell_format
+            )
             worksheet.write_number(
                 row, 4, float(csession.total_consumption_kwh or 0.0), kwh_format
             )
@@ -126,9 +151,11 @@ class XlsxResult:
             )
             row += 1
 
-        worksheet.write_string(row, 3, "Gesamt", summary_label_format)
+        worksheet.write_string(
+            row, 3, translate("xlsx_total", lang_code), summary_label_format
+        )
         if row > 1:
-            last_excel_row = row  # 0-based `row` equals 1-based last data row
+            last_excel_row = row
             worksheet.write_formula(
                 row, 4, f"=SUM(E2:E{last_excel_row})", summary_kwh_format
             )

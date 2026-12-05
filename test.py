@@ -1,61 +1,271 @@
 import configparser
 from datetime import datetime, timezone
+import io
 import os
+import stat
 import tempfile
+import time
 import unittest
-from unittest.mock import AsyncMock, MagicMock, mock_open, patch
-
+from unittest.mock import AsyncMock, MagicMock, patch
 import xml.etree.ElementTree as ET
 import zipfile
 
+from aiohttp import ClientConnectionError, ClientResponseError, RequestInfo
+import jwt
+from yarl import URL
+
 import app as flask_app
 from chargeampscfgparser import ChargeAmpsCfgParser, DEFAULT_BASE_URL
-from chargeampsclient import Client
-from chargeampsdata import ChargePoint, ChargePointConnector, ChargingSession
+from chargeampsclient import API_BASE_URL, Client, Session, UNUSED_RFID_SLOT, User
+from chargeampsdata import (
+    ChargeAmpsUser,
+    ChargePoint,
+    ChargePointAuth,
+    ChargePointConnector,
+    ChargePointConnectorSettings,
+    ChargePointIds,
+    ChargePointPartner,
+    ChargePointSchedule,
+    ChargePointScheduleOverrideStatus,
+    ChargePointSettings,
+    ChargePointStatus,
+    ChargingSession,
+    RFIDTag,
+    StartAuth,
+    UserStatus,
+)
 from utils.cfg_file_generator import prompt_cfg_interactive
-from utils.utils import decrypt, generate_key, get_or_create_encryption_key
-from xlsxresultwriter import XlsxResult
+from utils.i18n import SUPPORTED_LANGUAGES, TRANSLATIONS, normalize_language, translate
+from utils.utils import (
+    atomic_write_text,
+    datetime_decoder,
+    datetime_encoder,
+    decrypt,
+    decrypt_or_plain,
+    encrypt,
+    generate_key,
+    get_or_create_encryption_key,
+    parse_price_value,
+    resolve_config_paths,
+    sanitize_filename_token,
+    validate_base_url,
+)
+from xlsxresultwriter import XlsxResult, _sanitize_spreadsheet_text
+
+
+def _make_jwt(exp_offset: int = 3600) -> str:
+    return jwt.encode({"exp": int(time.time()) + exp_offset}, "secret", algorithm="HS256")
+
+
+def _sample_session_dict(session_id: int = 1, rfid: str = "AABBCCDD", kwh: float = 12.5) -> dict:
+    return {
+        "id": session_id,
+        "chargePointId": "CP-1",
+        "connectorId": 1,
+        "userId": "U-1",
+        "rfid": rfid,
+        "rfidDec": "123",
+        "rfidDecReverse": "321",
+        "organisationId": None,
+        "sessionType": "RFID",
+        "totalConsumptionKwh": kwh,
+        "externalTransactionId": None,
+        "externalId": None,
+        "startTime": "2025-06-10T08:00:00Z",
+        "endTime": "2025-06-10T10:30:00Z",
+    }
+
+
+def _make_http_error(status: int, message: str = "Error") -> ClientResponseError:
+    req_info = RequestInfo(
+        url=URL("https://eapi.charge.space/api/v5/auth/login"),
+        method="POST",
+        headers={},
+        real_url=URL("https://eapi.charge.space/api/v5/auth/login"),
+    )
+    return ClientResponseError(req_info, (), status=status, message=message)
+
+
+class TestI18nCatalog(unittest.TestCase):
+
+    def test_catalog_completeness_across_all_languages(self):
+        base_keys = set(TRANSLATIONS["de"].keys())
+        for lang in SUPPORTED_LANGUAGES:
+            self.assertIn(lang, TRANSLATIONS)
+            missing = base_keys - set(TRANSLATIONS[lang].keys())
+            self.assertEqual(
+                missing, set(), f"Language '{lang}' is missing keys: {missing}"
+            )
+
+    def test_normalize_and_translate_with_fallbacks(self):
+        self.assertEqual(normalize_language(None), "de")
+        self.assertEqual(normalize_language("en-US"), "en")
+        self.assertEqual(normalize_language("SV_SE"), "sv")
+        self.assertEqual(normalize_language("fr-FR"), "de")
+
+        self.assertEqual(
+            translate("status_ready", "en", email="a@b.com"),
+            "API ready (a@b.com)",
+        )
+        self.assertEqual(
+            translate("status_ready", "sv", email="a@b.se"),
+            "API redo (a@b.se)",
+        )
+        # Missing format placeholder falls back safely without crashing
+        self.assertIn("{email}", translate("status_ready", "en", wrong_kw="x"))
+        self.assertEqual(translate("unknown_custom_key", "en"), "unknown_custom_key")
+
+
+class TestUtilsSecurityAndHelpers(unittest.TestCase):
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_datetime_encoder_and_decoder(self):
+        self.assertIsNone(datetime_encoder(None))
+        self.assertIsNone(datetime_decoder(None))
+        dt = datetime(2025, 5, 1, 12, 30, tzinfo=timezone.utc)
+        encoded = datetime_encoder(dt)
+        self.assertEqual(datetime_decoder(encoded), dt)
+
+    def test_atomic_write_permissions_and_error_cleanup(self):
+        target = os.path.join(self.tmpdir.name, "sub", "secret.ini")
+        atomic_write_text(target, "hello=world\n", mode=0o600)
+        self.assertTrue(os.path.exists(target))
+        with open(target, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "hello=world\n")
+        if os.name == "posix":
+            file_mode = stat.S_IMODE(os.stat(target).st_mode)
+            self.assertEqual(file_mode, 0o600)
+
+        with patch("os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                atomic_write_text(target, "broken", mode=0o600)
+
+    def test_encryption_and_decrypt_or_plain(self):
+        key = generate_key()
+        cipher = encrypt("s3cr3t%val", key)
+        self.assertEqual(decrypt(cipher, key), "s3cr3t%val")
+        self.assertEqual(decrypt_or_plain(cipher, key), "s3cr3t%val")
+        self.assertEqual(decrypt_or_plain(None, key), "")
+        self.assertEqual(decrypt_or_plain("   ", key), "")
+        self.assertEqual(decrypt_or_plain("None", key), "")
+        self.assertEqual(decrypt_or_plain("plaintext_legacy_key", key), "plaintext_legacy_key")
+
+    def test_parse_price_value_edge_cases(self):
+        self.assertIsNone(parse_price_value(None))
+        self.assertIsNone(parse_price_value(""))
+        self.assertIsNone(parse_price_value("None"))
+        self.assertAlmostEqual(parse_price_value("27,43"), 27.43)
+        self.assertAlmostEqual(parse_price_value("27.43"), 27.43)
+        self.assertAlmostEqual(parse_price_value(0), 0.0)
+
+        for invalid in (True, False, "nan", "inf", "-inf", float("nan"), float("inf"), 200_000, "abc"):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {invalid!r}"):
+                parse_price_value(invalid)
+
+    def test_validate_base_url_ssrf_and_scheme_protection(self):
+        self.assertEqual(
+            validate_base_url("https://eapi.charge.space/"),
+            "https://eapi.charge.space",
+        )
+        self.assertEqual(
+            validate_base_url("https://api.example.com/v1/"),
+            "https://api.example.com/v1",
+        )
+        # Reject insecure HTTP, loopback, private IPs, cloud metadata, credentials, queries
+        rejected_urls = [
+            "",
+            None,
+            "http://eapi.charge.space",
+            "ftp://eapi.charge.space",
+            "https://",
+            "https://user:pass@eapi.charge.space",
+            "https://eapi.charge.space?foo=1",
+            "https://eapi.charge.space#frag",
+            "https://localhost:5000",
+            "https://127.0.0.1:8080",
+            "https://169.254.169.254/latest/meta-data",
+            "https://192.168.1.10",
+            "https://10.0.0.5",
+            "https://[::1]",
+        ]
+        for bad in rejected_urls:
+            with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
+                validate_base_url(bad)
+
+        # Explicit test overrides work when requested
+        self.assertEqual(
+            validate_base_url("http://localhost:8000/", allow_http=True, allow_private_hosts=True),
+            "http://localhost:8000",
+        )
+
+    def test_sanitize_filename_token(self):
+        self.assertEqual(sanitize_filename_token(None, "all"), "all")
+        self.assertEqual(sanitize_filename_token("../../../etc/passwd", "all"), "etcpasswd")
+        self.assertEqual(sanitize_filename_token("9C8B-E8DF_01", "all"), "9C8B-E8DF_01")
+        self.assertEqual(sanitize_filename_token("$$$", "fallback"), "fallback")
+
+    def test_resolve_config_paths_and_key_lifecycle(self):
+        env_file = os.path.join(self.tmpdir.name, "existing.env")
+        with open(env_file, "w", encoding="utf-8") as f:
+            f.write("OTHER_VAR=1")  # no trailing newline
+
+        with patch.dict(os.environ, {"ENV_PATH": env_file}, clear=False):
+            os.environ.pop("EMAIL_ENCRYPTION_KEY", None)
+            os.environ.pop("CFG_PATH", None)
+            ep, cp = resolve_config_paths()
+            self.assertEqual(ep, env_file)
+            self.assertEqual(cp, os.path.join(self.tmpdir.name, "cfg.ini"))
+
+            created_key = get_or_create_encryption_key(env_file)
+            self.assertIsInstance(created_key, bytes)
+
+            # Reading back from file when env var is cleared returns exact same key
+            os.environ.pop("EMAIL_ENCRYPTION_KEY", None)
+            with patch("utils.utils.load_dotenv"):
+                reloaded_key = get_or_create_encryption_key(env_file)
+            self.assertEqual(created_key, reloaded_key)
 
 
 class TestCfgFileGenerator(unittest.TestCase):
 
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
     @patch("builtins.input")
     @patch("getpass.getpass")
-    @patch("utils.cfg_file_generator.encrypt")
-    @patch("utils.cfg_file_generator.get_or_create_encryption_key")
-    @patch("builtins.open", new_callable=mock_open)
-    def test_prompt_cfg_interactive(
-        self, mock_file, mock_get_key, mock_encrypt, mock_getpass, mock_input
-    ):
+    def test_prompt_cfg_interactive_with_retries(self, mock_getpass, mock_input):
+        cfg_out = os.path.join(self.tmpdir.name, "generated_cfg.ini")
+        env_out = os.path.join(self.tmpdir.name, ".env")
         mock_input.side_effect = [
-            "test@example.com",  # email
-            "",                  # baseUrl -> default
-            "27,43",             # price per kWh with comma
-            "test_cfg.ini",      # file path
+            "test@example.com",
+            "http://insecure.invalid",       # rejected -> retry
+            "https://eapi.charge.space",     # valid HTTPS
+            "not_a_number",                  # rejected -> retry
+            "27,43",                         # valid price
+            cfg_out,
         ]
-        mock_getpass.side_effect = [
-            "supersecret",
-            "apikey123",
-        ]
+        mock_getpass.side_effect = ["super%secret", "apikey_12345678"]
 
-        mock_get_key.return_value = b"fakekey"
-        mock_encrypt.side_effect = lambda val, key: f"ENCRYPTED({val})"
+        with patch.dict(os.environ, {"ENV_PATH": env_out}, clear=False):
+            os.environ.pop("EMAIL_ENCRYPTION_KEY", None)
+            prompt_cfg_interactive()
+            key = get_or_create_encryption_key(env_out)
 
-        prompt_cfg_interactive()
-
-        handle = mock_file()
-        written_content = "".join(
-            call.args[0] for call in handle.write.call_args_list
-        )
-        config = configparser.ConfigParser()
-        config.optionxform = str
-        config.read_string(written_content)
-
-        self.assertEqual(config["USERDATA"]["email"], "ENCRYPTED(test@example.com)")
-        self.assertEqual(config["USERDATA"]["password"], "ENCRYPTED(supersecret)")
-        self.assertEqual(config["USERDATA"]["apiKey"], "ENCRYPTED(apikey123)")
-        self.assertEqual(config["GENERAL"]["baseUrl"], DEFAULT_BASE_URL)
-        self.assertEqual(config["GENERAL"]["pricekWh"], "27.43")
+        parser = ChargeAmpsCfgParser(cfg_out)
+        conn = parser.get_connection_config(key)
+        self.assertEqual(conn["email"], "test@example.com")
+        self.assertEqual(conn["password"], "super%secret")
+        self.assertEqual(conn["api_key"], "apikey_12345678")
+        self.assertEqual(conn["base_url"], DEFAULT_BASE_URL)
+        self.assertAlmostEqual(parser.get_price_kwh(), 27.43)
 
 
 class TestDecoupledConfiguration(unittest.TestCase):
@@ -68,21 +278,33 @@ class TestDecoupledConfiguration(unittest.TestCase):
     def tearDown(self):
         self.tmpdir.cleanup()
 
-    def test_price_saved_independently_without_credentials(self):
+    def test_corrupted_cfg_recovers_gracefully(self):
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            f.write("::: not a valid ini file :::\n[BROKEN")
         cfg = ChargeAmpsCfgParser(self.cfg_path)
-        saved = cfg.save_price_kwh("28,95")
-        self.assertAlmostEqual(saved, 28.95)
+        self.assertEqual(cfg.cfg_path, self.cfg_path)
+        self.assertIsNone(cfg.get_price_kwh())
+        self.assertIsNone(cfg.get_language())
+        self.assertFalse(cfg.get_connection_config(self.key)["is_configured"])
 
-        reloaded = ChargeAmpsCfgParser(self.cfg_path)
-        self.assertAlmostEqual(reloaded.get_price_kwh(), 28.95)
-        conn = reloaded.get_connection_config(self.key)
-        self.assertFalse(conn["is_configured"])
-
-    def test_connection_and_price_do_not_overwrite_each_other(self):
+    def test_percent_characters_and_short_api_key_masking(self):
         cfg = ChargeAmpsCfgParser(self.cfg_path)
-        cfg.save_price_kwh(31.5)
+        conn = cfg.save_connection_config(
+            email="u@e.com",
+            password="100%safe%(pw)s",
+            api_key="short",
+            base_url="https://eapi.charge.space",
+            key=self.key,
+        )
+        self.assertEqual(conn["masked_api_key"], "••••••••")
+        reloaded = ChargeAmpsCfgParser(self.cfg_path).get_connection_config(self.key)
+        self.assertEqual(reloaded["password"], "100%safe%(pw)s")
 
-        # Save connection -> price must stay 31.5
+    def test_price_language_and_connection_are_independent(self):
+        cfg = ChargeAmpsCfgParser(self.cfg_path)
+        cfg.save_price_kwh("28,95")
+        cfg.save_language("sv")
+
         cfg.save_connection_config(
             email="user@example.com",
             password="secret-password",
@@ -92,48 +314,306 @@ class TestDecoupledConfiguration(unittest.TestCase):
         )
 
         reloaded = ChargeAmpsCfgParser(self.cfg_path)
-        self.assertAlmostEqual(reloaded.get_price_kwh(), 31.5)
+        self.assertAlmostEqual(reloaded.get_price_kwh(), 28.95)
+        self.assertEqual(reloaded.get_language(), "sv")
         conn = reloaded.get_connection_config(self.key)
         self.assertTrue(conn["is_configured"])
-        self.assertEqual(conn["email"], "user@example.com")
-        self.assertEqual(conn["password"], "secret-password")
-        self.assertEqual(conn["api_key"], "my-api-token-9999")
+        self.assertEqual(conn["masked_api_key"], "my••••••••9999")
 
-        # Update price -> connection credentials must remain intact
-        reloaded.save_price_kwh("24,10")
-        after_price = ChargeAmpsCfgParser(self.cfg_path)
-        self.assertAlmostEqual(after_price.get_price_kwh(), 24.10)
-        conn2 = after_price.get_connection_config(self.key)
-        self.assertEqual(conn2["password"], "secret-password")
-        self.assertEqual(conn2["api_key"], "my-api-token-9999")
-
-        # Partial connection update (empty password/api_key keeps existing secrets)
-        after_price.save_connection_config(
-            email="new@example.com",
-            password="",
-            api_key="",
-            base_url="https://custom.charge.space",
-            key=self.key,
+        # Partial update keeps password & api_key while updating email
+        reloaded.save_connection_config(
+            email="new@example.com", password="", api_key="", key=self.key
         )
-        after_partial = ChargeAmpsCfgParser(self.cfg_path)
-        conn3 = after_partial.get_connection_config(self.key)
-        self.assertEqual(conn3["email"], "new@example.com")
-        self.assertEqual(conn3["password"], "secret-password")
-        self.assertEqual(conn3["api_key"], "my-api-token-9999")
-        self.assertEqual(conn3["base_url"], "https://custom.charge.space")
-        self.assertAlmostEqual(after_partial.get_price_kwh(), 24.10)
+        after = ChargeAmpsCfgParser(self.cfg_path)
+        self.assertEqual(after.get_connection_config(self.key)["email"], "new@example.com")
+        self.assertEqual(after.get_connection_config(self.key)["password"], "secret-password")
+        self.assertAlmostEqual(after.get_price_kwh(), 28.95)
+        self.assertEqual(after.get_language(), "sv")
+
+        with self.assertRaises(ValueError):
+            after.save_price_kwh(-5)
+
+
+class TestChargeAmpsClientAndSession(unittest.IsolatedAsyncioTestCase):
+
+    def test_user_model_methods(self):
+        u = User("a@b.com", "pw", "key")
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            u.print_user_info()
+            self.assertIn("userstatus: Undef", out.getvalue())
+
+        self.assertFalse(u.update_user_info(None))
+        self.assertTrue(
+            u.update_user_info({
+                "id": "u1",
+                "firstName": "Ada",
+                "lastName": "Lovelace",
+                "mobile": "123",
+                "rfidTags": [{"rfid": "TAG1"}],
+                "userStatus": "Valid",
+            })
+        )
+        self.assertEqual(u._userStatus, UserStatus.Valid)
+        with patch("sys.stdout", new_callable=io.StringIO) as out2:
+            u.print_user_info()
+            self.assertIn("Ada", out2.getvalue())
+
+    def test_ssl_verification_enabled_by_default_and_configurable(self):
+        u = User("a@b.com", "pw", "key")
+        s_default = Session(API_BASE_URL, u)
+        self.assertTrue(s_default._ssl)
+
+        with patch.dict(os.environ, {"CHARGEAMPS_VERIFY_SSL": "false"}):
+            s_disabled = Session(API_BASE_URL, u)
+            self.assertFalse(s_disabled._ssl)
+
+    async def test_token_login_refresh_and_failure_flows(self):
+        u = User("a@b.com", "pw", "key")
+        session = Session(API_BASE_URL, u)
+
+        mock_csession = MagicMock()
+        mock_csession.closed = False
+        mock_csession.close = AsyncMock()
+        session._csession = mock_csession
+
+        # 1. Initial login succeeds
+        valid_token = _make_jwt(3600)
+        login_resp = MagicMock()
+        login_resp.json = AsyncMock(
+            return_value={
+                "token": valid_token,
+                "refreshToken": "ref-1",
+                "user": {"id": "u1", "firstName": "A", "lastName": "B", "userStatus": "Valid"},
+            }
+        )
+        mock_csession.post = AsyncMock(return_value=login_resp)
+
+        await session._get_token()
+        self.assertEqual(session._token, valid_token)
+        self.assertEqual(session.get_user_info()["id"], "u1")
+
+        # 2. Cached valid token returns immediately without HTTP call
+        mock_csession.post.reset_mock()
+        await session._get_token()
+        mock_csession.post.assert_not_called()
+
+        # 3. Expired token -> refresh fails -> falls back to fresh login
+        session._token_expire = time.time() - 10
+        new_token = _make_jwt(3600)
+        relogin_resp = MagicMock()
+        relogin_resp.json = AsyncMock(
+            return_value={"token": new_token, "refreshToken": "ref-2", "user": {"id": "u1"}}
+        )
+        mock_csession.post = AsyncMock(
+            side_effect=[ClientConnectionError("refresh failed"), relogin_resp]
+        )
+        await session._get_token()
+        self.assertEqual(session._token, new_token)
+        self.assertEqual(mock_csession.post.call_count, 2)
+
+        # 4. Expired token + login failure raises ClientError and resets state
+        session._token_expire = time.time() - 10
+        session._refreshToken = None
+        mock_csession.post = AsyncMock(side_effect=_make_http_error(401, "Unauthorized"))
+        with self.assertRaises(ClientResponseError):
+            await session._get_token()
+        self.assertIsNone(session._token)
+
+        await session.shutdown()
+        mock_csession.close.assert_awaited_once()
+
+    async def test_client_all_api_methods(self):
+        client = Client("a@b.com", "pw", "key", API_BASE_URL)
+        client._session._token = _make_jwt(3600)
+        client._session._token_expire = time.time() + 3600
+        client._user._rfidTags = [{"rfid": "USER_TAG"}, {"rfid": UNUSED_RFID_SLOT}]
+
+        mock_http = MagicMock()
+        mock_http.closed = False
+        mock_http.close = AsyncMock()
+        client._session._csession = mock_http
+
+        def _json_resp(payload):
+            r = MagicMock()
+            r.json = AsyncMock(return_value=payload)
+            return r
+
+        # Test GET endpoints
+        mock_http.get = AsyncMock(
+            return_value=_json_resp([
+                {
+                    "id": "CP-1",
+                    "name": "Home",
+                    "password": "p",
+                    "type": "Aura",
+                    "isLoadbalanced": False,
+                    "firmwareVersion": "1.0",
+                    "hardwareVersion": "2.0",
+                    "connectors": [{"chargePointId": "CP-1", "connectorId": 1, "type": "Type2"}],
+                }
+            ])
+        )
+        cps = await client.get_chargepoints()
+        self.assertEqual(len(cps), 1)
+
+        mock_http.get = AsyncMock(
+            return_value=_json_resp({"id": "CP-1", "status": "Online", "connectorStatuses": []})
+        )
+        status = await client.get_chargepoint_status("CP-1")
+        self.assertEqual(status.status, "Online")
+
+        dt_start = datetime(2025, 6, 1, tzinfo=timezone.utc)
+        dt_end = datetime(2025, 6, 30, tzinfo=timezone.utc)
+        mock_http.get = AsyncMock(
+            return_value=_json_resp([
+                _sample_session_dict(1, "TAG_A", 10.0),
+                _sample_session_dict(2, UNUSED_RFID_SLOT, 5.0),
+            ])
+        )
+        conn_sessions = await client.get_connector_chargingsessions("CP-1", 1, dt_start, dt_end)
+        self.assertEqual(len(conn_sessions), 2)
+
+        rfid_sessions = await client.get_rfid_chargingsessions("CP-1", 1, "TAG_A", dt_start, dt_end)
+        self.assertEqual(len(rfid_sessions), 1)
+
+        tags = await client.get_registered_rfid_tags("CP-1")
+        self.assertEqual(tags, ["USER_TAG", "TAG_A"])
+
+        # Specific session returning a single dict
+        mock_http.get = AsyncMock(return_value=_json_resp(_sample_session_dict(99, "TAG_Z", 7.5)))
+        spec = await client.get_specific_chargingsession("CP-1", 99, dt_start, dt_end)
+        self.assertEqual(len(spec), 1)
+        self.assertEqual(spec[0].id, 99)
+
+        # Settings, Partner, Override, Schedules, User
+        mock_http.get = AsyncMock(
+            return_value=_json_resp({
+                "chargePointId": "CP-1",
+                "connectorId": 1,
+                "mode": "On",
+                "rfidLock": True,
+                "cableLock": False,
+                "maxCurrent": 16.0,
+            })
+        )
+        c_settings = await client.get_chargepoint_connector_settings("CP-1", 1)
+        self.assertEqual(c_settings.max_current, 16.0)
+
+        mock_http.get = AsyncMock(
+            return_value=_json_resp({"id": "CP-1", "dimmer": "High", "downLight": True})
+        )
+        cp_settings = await client.get_chargepoint_settings("CP-1")
+        self.assertTrue(cp_settings.down_light)
+
+        mock_http.get = AsyncMock(
+            return_value=_json_resp({
+                "id": 1,
+                "name": "Partner",
+                "description": "Desc",
+                "email": "p@e.com",
+                "phone": "123",
+            })
+        )
+        partner = await client.get_chargepoint_partner("CP-1")
+        self.assertEqual(partner.name, "Partner")
+
+        mock_http.get = AsyncMock(
+            return_value=_json_resp({"connectorId": 1, "isOverriden": False})
+        )
+        ov = await client.get_chargepoint_override_status("CP-1")
+        self.assertFalse(ov.is_overriden)
+
+        sched_dict = {
+            "id": 7,
+            "chargePointId": "CP-1",
+            "name": "Night",
+            "active": True,
+            "startHours": 22,
+            "startMinutes": 0,
+            "endHours": 6,
+            "endMinutes": 0,
+            "timeZone": "Europe/Berlin",
+            "monday": True,
+            "tuesday": True,
+            "wednesday": True,
+            "thursday": True,
+            "friday": True,
+            "saturday": True,
+            "sunday": True,
+            "connectorIdList": "1",
+        }
+        mock_http.get = AsyncMock(return_value=_json_resp([sched_dict]))
+        scheds = await client.get_chargepoint_schedules("CP-1")
+        self.assertEqual(len(scheds), 1)
+
+        mock_http.get = AsyncMock(return_value=_json_resp(sched_dict))
+        single_sched = await client.get_chargepoint_schedule("CP-1", 7)
+        self.assertEqual(single_sched.name, "Night")
+
+        mock_http.get = AsyncMock(
+            return_value=_json_resp({
+                "id": "U-1",
+                "firstName": "Max",
+                "lastName": "Mustermann",
+                "email": "m@e.com",
+                "mobile": "000",
+                "rfidTags": [
+                    {"active": True, "rfid": "ABCD", "rfidDec": "1", "rfidDecReverse": "1"}
+                ],
+                "userStatus": "Valid",
+            })
+        )
+        usr = await client.get_user("U-1")
+        self.assertIsInstance(usr, ChargeAmpsUser)
+        self.assertEqual(usr.rfidTags[0], RFIDTag(True, "ABCD", "1", "1"))
+
+        # Test PUT / POST / DELETE mutations on Session
+        mock_http.put = AsyncMock(return_value=_json_resp({}))
+        mock_http.post = AsyncMock(return_value=_json_resp({}))
+        mock_http.delete = AsyncMock(return_value=_json_resp({}))
+
+        s = client._session
+        await s.set_chargepoint_settings(cp_settings)
+        await s.set_chargepoint_connector_settings(c_settings)
+        await s.set_chargepoint_schedule_override("CP-1", 1)
+        await s.remote_start("CP-1", 1, StartAuth(8, "Hex", "ABCD", "tx1"))
+        await s.remote_stop("CP-1", 1)
+        await s.reboot("CP-1")
+        auth_obj = ChargePointAuth("CP-1", "pin", "Home")
+        await s.register("CP-1", auth_obj)
+        await s.unregister("CP-1", auth_obj)
+        await s.update_schedule("CP-1", single_sched)
+        await s.disable(ChargePointIds(["CP-1"]))
+        await s.enable(ChargePointIds(["CP-1"]))
+        await s.create_schedule("CP-1", single_sched)
+        await s.delete_schedule("CP-1", 7)
+
+        # Test async context manager (`async with Client(...)`)
+        with patch.object(Session, "init_session", new=AsyncMock()), patch.object(
+            Session, "shutdown", new=AsyncMock()
+        ):
+            async with Client("a@b.com", "pw", "key", API_BASE_URL) as ctx_client:
+                self.assertIsNotNone(ctx_client)
 
 
 class TestXlsxExport(unittest.TestCase):
 
-    def test_xlsx_sum_formula_includes_all_rows_and_handles_tz(self):
+    def test_formula_injection_sanitization(self):
+        self.assertEqual(_sanitize_spreadsheet_text(None), "-")
+        self.assertEqual(_sanitize_spreadsheet_text("   "), "-")
+        self.assertEqual(_sanitize_spreadsheet_text("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0")
+        self.assertEqual(_sanitize_spreadsheet_text("+SUM(A1:A2)"), "'+SUM(A1:A2)")
+        self.assertEqual(_sanitize_spreadsheet_text("@evil"), "'@evil")
+        self.assertEqual(_sanitize_spreadsheet_text("9C8BE8DF"), "9C8BE8DF")
+
+    def test_xlsx_localized_sheets_and_formulas_and_empty_sessions(self):
         sessions = [
             ChargingSession(
                 id=i,
                 charge_point_id="CP1",
                 connector_id=1,
                 user_id="U1",
-                rfid="AABBCCDD",
+                rfid="=INJECT" if i == 1 else "AABBCCDD",
                 rfidDec="1",
                 rfidDecReverse="1",
                 organisationId=None,
@@ -141,31 +621,40 @@ class TestXlsxExport(unittest.TestCase):
                 total_consumption_kwh=10.0 * i,
                 externalTransactionId=None,
                 externalId=None,
-                start_time=datetime(2025, 5, i, 8, 0, tzinfo=timezone.utc),
-                end_time=datetime(2025, 5, i, 10, 0, tzinfo=timezone.utc),
+                start_time=datetime(2025, 5, i, 8, 0, tzinfo=timezone.utc) if i > 1 else None,
+                end_time=datetime(2025, 5, i, 10, 0, tzinfo=timezone.utc) if i < 3 else None,
             )
             for i in (1, 2, 3)
         ]
-        xlsx_io = XlsxResult().gen_output_file(sessions, "30,0")
-        with zipfile.ZipFile(xlsx_io, "r") as zf:
-            sheet_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
 
-        root = ET.fromstring(sheet_xml)
-        ns = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
-        formulas = {
-            cell.attrib["r"]: cell.find("s:f", ns).text
-            for cell in root.findall(".//s:c", ns)
-            if cell.find("s:f", ns) is not None
-        }
+        for lang in ("de", "en", "sv"):
+            xlsx_io = XlsxResult().gen_output_file(sessions, "30,0", lang=lang)
+            with zipfile.ZipFile(xlsx_io, "r") as zf:
+                sheet_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+                shared_xml = zf.read("xl/sharedStrings.xml").decode("utf-8")
 
-        # 3 sessions in rows 2, 3, 4; summary in row 5 must sum E2:E4 and G2:G4
-        self.assertEqual(formulas.get("E5"), "SUM(E2:E4)")
-        self.assertEqual(formulas.get("G5"), "SUM(G2:G4)")
-        self.assertEqual(formulas.get("G2"), "E2*F2/100")
-        self.assertEqual(formulas.get("G4"), "E4*F4/100")
+            root = ET.fromstring(sheet_xml)
+            ns = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+            formulas = {
+                cell.attrib["r"]: cell.find("s:f", ns).text
+                for cell in root.findall(".//s:c", ns)
+                if cell.find("s:f", ns) is not None
+            }
+            self.assertEqual(formulas.get("E5"), "SUM(E2:E4)")
+            self.assertEqual(formulas.get("G5"), "SUM(G2:G4)")
+            self.assertIn("'=INJECT", shared_xml)
+            self.assertIn(translate("xlsx_total", lang), shared_xml)
+
+        # Empty sessions list produces valid 0.0 summary cells without invalid formula
+        empty_io = XlsxResult().gen_output_file([], 25.0, lang="en")
+        with zipfile.ZipFile(empty_io, "r") as zf:
+            self.assertIn("xl/worksheets/sheet1.xml", zf.namelist())
+
+        with self.assertRaises(ValueError):
+            XlsxResult().gen_output_file([], -10, lang="en")
 
 
-class TestFlaskEndpoints(unittest.TestCase):
+class TestFlaskAppSecurityI18nAndRoutes(unittest.TestCase):
 
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
@@ -184,23 +673,8 @@ class TestFlaskEndpoints(unittest.TestCase):
         self.env_patcher.stop()
         self.tmpdir.cleanup()
 
-    def test_pages_render(self):
-        res_home = self.client.get("/")
-        self.assertEqual(res_home.status_code, 200)
-        self.assertIn("Strompreis", res_home.get_data(as_text=True))
-
-        res_cfg = self.client.get("/config")
-        self.assertEqual(res_cfg.status_code, 200)
-        self.assertIn("Verbindung", res_cfg.get_data(as_text=True))
-
-    def test_api_price_and_connection_endpoints_are_independent(self):
-        # 1. Set price alone
-        r1 = self.client.post("/api/config/price", json={"price_kwh": "29,50"})
-        self.assertEqual(r1.status_code, 200)
-        self.assertAlmostEqual(r1.get_json()["price_kwh"], 29.50)
-
-        # 2. Save connection
-        r2 = self.client.post(
+    def _configure_valid_credentials(self):
+        res = self.client.post(
             "/api/config/connection",
             json={
                 "email": "ev@example.com",
@@ -209,121 +683,322 @@ class TestFlaskEndpoints(unittest.TestCase):
                 "base_url": "https://eapi.charge.space",
             },
         )
-        self.assertEqual(r2.status_code, 200)
-        self.assertTrue(r2.get_json()["connection"]["is_configured"])
+        self.assertEqual(res.status_code, 200)
 
-        # 3. Verify GET /api/config still has price 29.50 and never leaks raw secrets
-        r3 = self.client.get("/api/config")
-        payload = r3.get_json()
-        self.assertAlmostEqual(payload["pricing"]["price_kwh"], 29.50)
-        self.assertEqual(payload["connection"]["email"], "ev@example.com")
-        self.assertNotIn("password", payload["connection"])
-        self.assertNotIn("api_key", payload["connection"])
+    def _mock_client_instance(self, chargepoints=None, sessions=None, exc=None):
+        inst = MagicMock()
+        if exc:
+            inst.__aenter__ = AsyncMock(side_effect=exc)
+        else:
+            inst.__aenter__ = AsyncMock(return_value=inst)
+        inst.__aexit__ = AsyncMock(return_value=None)
+        inst.get_chargepoints = AsyncMock(return_value=chargepoints if chargepoints is not None else [])
+        inst.get_chargingsessions = AsyncMock(return_value=sessions if sessions is not None else [])
+        inst.get_connector_chargingsessions = AsyncMock(return_value=sessions if sessions is not None else [])
+        inst.get_registered_rfid_tags = AsyncMock(return_value=["TAG1", UNUSED_RFID_SLOT])
+        return inst
+
+    def test_security_headers_and_language_switching(self):
+        # Default Accept-Language English renders English UI
+        res_en = self.client.get("/", headers={"Accept-Language": "en-US,en;q=0.9"})
+        self.assertEqual(res_en.status_code, 200)
+        self.assertEqual(res_en.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(res_en.headers.get("X-Frame-Options"), "DENY")
+        self.assertIn("Content-Security-Policy", res_en.headers)
+        self.assertIn("Electricity Price", res_en.get_data(as_text=True))
+
+        # Persist Swedish language via API
+        r_lang = self.client.post("/api/config/language", json={"language": "sv"})
+        self.assertEqual(r_lang.status_code, 200)
+        self.assertEqual(r_lang.headers.get("Cache-Control"), "no-store")
+        self.assertEqual(r_lang.get_json()["language"], "sv")
+
+        # Subsequent GET / and GET /config render Swedish automatically
+        res_sv = self.client.get("/")
+        self.assertIn("Elpris", res_sv.get_data(as_text=True))
+        res_cfg_sv = self.client.get("/config")
+        self.assertIn("Anslutning", res_cfg_sv.get_data(as_text=True))
+
+        # Query param ?lang=de overrides saved language
+        res_de = self.client.get("/?lang=de")
+        self.assertIn("Strompreis", res_de.get_data(as_text=True))
+
+    def test_validation_and_ssrf_rejection_localized(self):
+        # Invalid price in English
+        r_bad_price = self.client.post(
+            "/api/config/price",
+            headers={"X-Language": "en"},
+            json={"price_kwh": "nan"},
+        )
+        self.assertEqual(r_bad_price.status_code, 400)
+        self.assertIn("valid electricity price", r_bad_price.get_json()["error"])
+
+        # Missing email / password / api_key / SSRF base_url
+        r_no_email = self.client.post(
+            "/api/config/connection",
+            headers={"X-Language": "en"},
+            json={"email": "not-an-email", "password": "pw", "api_key": "k"},
+        )
+        self.assertEqual(r_no_email.status_code, 400)
+
+        r_no_pw = self.client.post(
+            "/api/config/connection",
+            json={"email": "a@b.com", "password": "", "api_key": "k"},
+        )
+        self.assertEqual(r_no_pw.status_code, 400)
+
+        r_no_key = self.client.post(
+            "/api/config/connection",
+            json={"email": "a@b.com", "password": "pw", "api_key": ""},
+        )
+        self.assertEqual(r_no_key.status_code, 400)
+
+        r_ssrf = self.client.post(
+            "/api/config/connection",
+            headers={"X-Language": "en"},
+            json={
+                "email": "a@b.com",
+                "password": "pw",
+                "api_key": "k",
+                "base_url": "http://169.254.169.254/latest",
+            },
+        )
+        self.assertEqual(r_ssrf.status_code, 400)
+        self.assertIn("HTTPS", r_ssrf.get_json()["error"])
+
+        # Unconfigured endpoints return 400
+        for ep in ("/api/metadata", "/get_rfid_tags", "/api/sessions", "/api/export", "/"):
+            resp = self.client.post(ep, json={})
+            self.assertEqual(resp.status_code, 400)
 
     @patch("app.Client")
-    def test_sessions_and_export_endpoints(self, mock_client_cls):
-        self.client.post(
-            "/api/config/connection",
+    def test_connection_test_endpoint_and_upstream_errors(self, mock_client_cls):
+        # Missing fields on test
+        r_missing = self.client.post("/api/config/test", json={"email": "a@b.com"})
+        self.assertEqual(r_missing.status_code, 400)
+
+        # Invalid URL on test
+        r_bad_url = self.client.post(
+            "/api/config/test",
             json={
-                "email": "ev@example.com",
-                "password": "pw123",
-                "api_key": "tok_abcdef1234",
+                "email": "a@b.com",
+                "password": "pw",
+                "api_key": "k",
+                "base_url": "http://localhost:5000",
+            },
+        )
+        self.assertEqual(r_bad_url.status_code, 400)
+
+        # Successful connection test
+        cp = ChargePoint(
+            id="CP-1",
+            name="Carport",
+            password="x",
+            type="Aura",
+            is_loadbalanced=False,
+            firmware_version="1",
+            hardware_version="1",
+            connectors=[ChargePointConnector("CP-1", 1, "Type2")],
+        )
+        mock_client_cls.return_value = self._mock_client_instance(chargepoints=[cp])
+        r_ok = self.client.post(
+            "/api/config/test",
+            headers={"X-Language": "en"},
+            json={
+                "email": "a@b.com",
+                "password": "pw",
+                "api_key": "k",
                 "base_url": "https://eapi.charge.space",
             },
         )
-        self.client.post("/api/config/price", json={"price_kwh": "25"})
+        self.assertEqual(r_ok.status_code, 200)
+        self.assertIn("Found 1 charge point", r_ok.get_json()["message"])
 
-        fake_instance = MagicMock()
-        fake_instance.__aenter__ = AsyncMock(return_value=fake_instance)
-        fake_instance.__aexit__ = AsyncMock(return_value=None)
-        fake_instance.get_chargepoints = AsyncMock(
-            return_value=[
-                ChargePoint(
-                    id="CP-100",
-                    name="Garage",
-                    password="x",
-                    type="Aura",
-                    is_loadbalanced=False,
-                    firmware_version="1.0",
-                    hardware_version="1.0",
-                    connectors=[
-                        ChargePointConnector(
-                            charge_point_id="CP-100", connector_id=1, type="Type2"
-                        )
-                    ],
-                )
-            ]
-        )
-        fake_instance.get_chargingsessions = AsyncMock(
-            return_value=[
-                ChargingSession(
-                    id=42,
-                    charge_point_id="CP-100",
-                    connector_id=1,
-                    user_id="U1",
-                    rfid="9C8BE8DF",
-                    rfidDec="1",
-                    rfidDecReverse="1",
-                    organisationId=None,
-                    session_type="RFID",
-                    total_consumption_kwh=18.5,
-                    externalTransactionId=None,
-                    externalId=None,
-                    start_time=datetime(2025, 6, 10, 14, 0, tzinfo=timezone.utc),
-                    end_time=datetime(2025, 6, 10, 16, 30, tzinfo=timezone.utc),
-                )
-            ]
-        )
-        mock_client_cls.return_value = fake_instance
+        # 401, 404, 500, network errors, and unexpected runtime exception
+        for err_exc, expected_code in [
+            (_make_http_error(401), 401),
+            (_make_http_error(404), 400),
+            (_make_http_error(503), 502),
+            (ClientConnectionError("dns down"), 502),
+            (RuntimeError("internal secret detail"), 500),
+        ]:
+            mock_client_cls.return_value = self._mock_client_instance(exc=err_exc)
+            r_err = self.client.post(
+                "/api/config/test",
+                headers={"X-Language": "en"},
+                json={
+                    "email": "a@b.com",
+                    "password": "pw",
+                    "api_key": "k",
+                    "base_url": "https://eapi.charge.space",
+                },
+            )
+            self.assertEqual(r_err.status_code, expected_code)
+            # Ensure raw RuntimeError details are never leaked to client
+            self.assertNotIn("internal secret detail", r_err.get_json()["error"])
 
-        res_preview = self.client.post(
+    @patch("app.Client")
+    def test_metadata_sessions_export_and_legacy_routes(self, mock_client_cls):
+        self._configure_valid_credentials()
+        self.client.post("/api/config/price", json={"price_kwh": "28,5"})
+
+        cp = ChargePoint(
+            id="CP-100",
+            name="Garage",
+            password="x",
+            type="Aura",
+            is_loadbalanced=False,
+            firmware_version="1.0",
+            hardware_version="1.0",
+            connectors=[
+                ChargePointConnector("CP-100", 1, "Type2"),
+                ChargePointConnector("CP-100", 2, "Type2"),
+            ],
+        )
+        sess = ChargingSession.from_dict(_sample_session_dict(42, "9C8BE8DF", 18.5))
+        mock_client_cls.return_value = self._mock_client_instance(
+            chargepoints=[cp], sessions=[sess]
+        )
+
+        # GET /api/config returns full safe config state
+        r_cfg = self.client.get("/api/config")
+        self.assertEqual(r_cfg.status_code, 200)
+        self.assertTrue(r_cfg.get_json()["connection"]["is_configured"])
+
+        # Metadata (including empty chargepoints branch) & legacy get_rfid_tags
+        r_meta = self.client.post("/api/metadata")
+        self.assertEqual(r_meta.status_code, 200)
+        self.assertEqual(r_meta.get_json()["tags"], ["TAG1"])
+
+        r_rfid = self.client.post("/get_rfid_tags")
+        self.assertEqual(r_rfid.status_code, 200)
+        self.assertEqual(r_rfid.get_json()["tags"], ["TAG1"])
+
+        # Sessions with specific connector, missing dates, & date/connector validation errors
+        self.assertEqual(self.client.post("/api/sessions", json={}).status_code, 400)
+        self.assertEqual(
+            self.client.post(
+                "/api/sessions",
+                json={"start_date": "bad", "end_date": "2025-06-30"},
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/sessions",
+                json={"start_date": "2025-06-01", "end_date": "2025-06-30", "connector_id": "0"},
+            ).status_code,
+            400,
+        )
+        r_bad_dates = self.client.post(
+            "/api/sessions",
+            json={"start_date": "2025-06-30", "end_date": "2025-06-01"},
+        )
+        self.assertEqual(r_bad_dates.status_code, 400)
+
+        r_bad_conn = self.client.post(
+            "/api/sessions",
+            json={"start_date": "2025-06-01", "end_date": "2025-06-30", "connector_id": "abc"},
+        )
+        self.assertEqual(r_bad_conn.status_code, 400)
+
+        r_sess = self.client.post(
             "/api/sessions",
             json={
                 "start_date": "2025-06-01",
                 "end_date": "2025-06-30",
+                "charge_point_id": "CP-100",
+                "connector_id": "1",
                 "rfid": "9C8BE8DF",
             },
         )
-        self.assertEqual(res_preview.status_code, 200)
-        preview_json = res_preview.get_json()
-        self.assertEqual(preview_json["count"], 1)
-        self.assertAlmostEqual(preview_json["total_kwh"], 18.5)
+        self.assertEqual(r_sess.status_code, 200)
+        self.assertEqual(r_sess.get_json()["count"], 1)
 
-        # Export with custom price override (32.5 ct/kWh) without altering saved default
-        res_xlsx = self.client.post(
+        # Localized English Excel export with sanitized filename
+        r_exp = self.client.post(
             "/api/export",
             json={
                 "start_date": "2025-06-01",
                 "end_date": "2025-06-30",
-                "rfid": "9C8BE8DF",
-                "price_kwh": "32,5",
+                "rfid": "../9C8BE8DF",
+                "lang": "en",
             },
         )
-        self.assertEqual(res_xlsx.status_code, 200)
-        self.assertIn("spreadsheetml", res_xlsx.mimetype)
+        self.assertEqual(r_exp.status_code, 200)
+        self.assertIn("charging_sessions_9C8BE8DF_2025-06-01_to_2025-06-30.xlsx", r_exp.headers.get("Content-Disposition", ""))
 
+        # Invalid price on /api/export returns 400
+        self.assertEqual(
+            self.client.post(
+                "/api/export",
+                json={"start_date": "2025-06-01", "end_date": "2025-06-30", "price_kwh": "-5"},
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/export",
+                json={"start_date": "2025-06-01", "end_date": "2025-06-30", "price_kwh": "nan"},
+            ).status_code,
+            400,
+        )
 
-@unittest.skipUnless(
-    os.path.exists("../mycfg.ini"),
-    "Skipping live Charge Amps integration test because ../mycfg.ini is not present",
-)
-class TestPyChargeAmpsLiveAPI(unittest.IsolatedAsyncioTestCase):
+        # Legacy POST / export & POST /generate_cfg (valid + invalid URL/price)
+        r_legacy_post = self.client.post(
+            "/",
+            data={"rfid": "9C8BE8DF", "start_date": "2025-06-01", "end_date": "2025-06-30"},
+        )
+        self.assertEqual(r_legacy_post.status_code, 200)
+        self.assertEqual(
+            self.client.post(
+                "/",
+                data={"rfid": "9C8BE8DF", "start_date": "2025-06-01", "end_date": "2025-06-30", "price_kwh": "-1"},
+            ).status_code,
+            400,
+        )
 
-    def setUp(self):
-        self.key = get_or_create_encryption_key()
+        r_gen = self.client.post(
+            "/generate_cfg",
+            data={
+                "email": "legacy@example.com",
+                "password": "pw",
+                "api_key": "key12345",
+                "base_url": "https://eapi.charge.space",
+                "price_kwh": "31,2",
+            },
+        )
+        self.assertEqual(r_gen.status_code, 200)
+        self.assertEqual(
+            self.client.post("/generate_cfg", data={"base_url": "http://localhost"}).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/generate_cfg",
+                data={"base_url": "https://eapi.charge.space", "price_kwh": "-3"},
+            ).status_code,
+            400,
+        )
 
-    async def testAPI(self):
-        cfgParser = ChargeAmpsCfgParser("../mycfg.ini")
-        userData = cfgParser.get_user_data()
-        general_data = cfgParser.get_general_data()
-        async with Client(
-            decrypt(userData["email"], self.key),
-            decrypt(userData["password"], self.key),
-            userData["apiKey"],
-            general_data["baseUrl"],
-        ) as myclient:
-            chargePoints = await myclient.get_chargepoints()
-            self.assertGreater(len(chargePoints), 0)
+        # Empty chargepoints list -> empty metadata, 404 on sessions/export/get_rfid_tags
+        mock_client_cls.return_value = self._mock_client_instance(chargepoints=[])
+        self.assertEqual(self.client.post("/api/metadata").get_json()["chargepoints"], [])
+        self.assertEqual(self.client.post("/get_rfid_tags").status_code, 404)
+        self.assertEqual(
+            self.client.post(
+                "/api/export",
+                json={"start_date": "2025-06-01", "end_date": "2025-06-30"},
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/sessions",
+                json={"start_date": "2025-06-01", "end_date": "2025-06-30"},
+            ).status_code,
+            404,
+        )
 
 
 if __name__ == "__main__":

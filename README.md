@@ -7,8 +7,11 @@ A modern Flask web application for querying, previewing, and exporting EV chargi
 
 ## Features
 
+- **Multi-Language UI & Exports (i18n):** Switch seamlessly between **Deutsch (`DE`)**, **English (`EN`)**, and **Svenska (`SV`)** at any time — translating the entire dashboard, settings, API validation messages, and generated Excel workbooks.
 - **Decoupled Configuration:** Electricity pricing (`ct/kWh`) and API connection credentials (`Email`, `Password`, `API Key`, `Base URL`) are managed and saved completely independently of one another.
-- **Encrypted Credentials:** Email, password, and API key are stored encrypted using Fernet (`cryptography`) in `cfg.ini`; partial updates preserve existing secrets without requiring re-entry.
+- **Hardened Security & Reliability:**
+  - Fernet-encrypted credentials stored atomically with `0600` file permissions
+  - Full TLS certificate verification (`ca-certificates`), SSRF-safe HTTPS Base URL validation, HTTP security headers (`CSP`, `X-Frame-Options`, `no-store`), and spreadsheet formula-injection protection
 - **Built-in Connection Test:** Verify your Charge Amps API credentials directly from the UI and inspect discovered charge points and connectors.
 - **Modern Dashboard with Dark Mode:**
   - Automatic and toggleable **Dark / Light Mode**

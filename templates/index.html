@@ -1,15 +1,15 @@
 <!DOCTYPE html>
-<html lang="de">
+<html lang="{{ current_lang }}">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Charge Amps Extractor</title>
+  <title>{{ t['app_title'] }}</title>
   <link rel="icon" type="image/png" href="/static/logo.png">
   <script>
     (function () {
-      const saved = localStorage.getItem("theme");
+      const savedTheme = localStorage.getItem("theme");
       const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-      document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+      document.documentElement.setAttribute("data-theme", savedTheme || (prefersDark ? "dark" : "light"));
     })();
   </script>
   <style>
@@ -88,7 +88,6 @@
       font-variant-numeric: tabular-nums;
     }
 
-    /* Topbar */
     .topbar {
       background: var(--surface);
       border-bottom: 1px solid var(--border);
@@ -104,7 +103,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 1rem;
+      gap: 0.85rem;
       flex-wrap: wrap;
     }
 
@@ -136,7 +135,17 @@
     .topbar-actions {
       display: flex;
       align-items: center;
-      gap: 0.75rem;
+      gap: 0.55rem;
+      flex-wrap: wrap;
+    }
+
+    .lang-select {
+      width: auto !important;
+      padding: 0.38rem 0.6rem !important;
+      font-size: 0.8rem !important;
+      font-weight: 600;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
     }
 
     .status-pill {
@@ -169,13 +178,12 @@
       background: currentColor;
     }
 
-    /* Layout */
     .main {
       max-width: 1120px;
       margin: 1.5rem auto 3rem;
       padding: 0 1.5rem;
       display: grid;
-      grid-template-columns: 360px 1fr;
+      grid-template-columns: 365px 1fr;
       gap: 1.25rem;
       align-items: start;
     }
@@ -223,7 +231,6 @@
       margin: 0.2rem 0 0;
     }
 
-    /* Form Controls */
     .field {
       margin-bottom: 0.95rem;
     }
@@ -254,6 +261,7 @@
       color: var(--text-muted);
       border: 1px solid var(--border);
       font-weight: 500;
+      white-space: nowrap;
     }
 
     .hint-badge.saved {
@@ -318,7 +326,6 @@
       gap: 0.65rem;
     }
 
-    /* Chips */
     .chips {
       display: flex;
       flex-wrap: wrap;
@@ -350,7 +357,6 @@
       color: #fff;
     }
 
-    /* Buttons */
     .btn {
       display: inline-flex;
       align-items: center;
@@ -415,17 +421,16 @@
       margin-top: 1.1rem;
     }
 
-    /* Price Helper */
     .price-meta {
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 0.5rem;
       margin-top: 0.45rem;
       font-size: 0.78rem;
       color: var(--text-muted);
     }
 
-    /* KPIs & Table */
     .kpi-grid {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
@@ -538,7 +543,6 @@
       font-size: 0.86rem;
     }
 
-    /* Modal / Drawer for Connection Config */
     .modal-backdrop {
       position: fixed;
       inset: 0;
@@ -621,7 +625,7 @@
     }
 
     .secret-wrap input {
-      padding-right: 2.6rem;
+      padding-right: 4.5rem;
     }
 
     .toggle-eye {
@@ -676,7 +680,6 @@
       margin-top: 0.75rem;
     }
 
-    /* Toast */
     .toast {
       position: fixed;
       bottom: 1.25rem;
@@ -712,14 +715,13 @@
   </style>
 </head>
 <body>
-  <!-- Header -->
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
         <img src="/static/logo.png" alt="Logo" onerror="this.style.display='none'">
         <div>
-          <h1 class="brand-title">Charge Amps Extractor</h1>
-          <p class="brand-sub">Ladevorgänge auswerten &amp; als Excel exportieren</p>
+          <h1 class="brand-title" data-i18n="app_title">{{ t['app_title'] }}</h1>
+          <p class="brand-sub" data-i18n="app_subtitle">{{ t['app_subtitle'] }}</p>
         </div>
       </div>
 
@@ -728,38 +730,44 @@
           <span class="dot"></span>
           <span id="connStatusText">
             {% if connection.is_configured %}
-              API bereit ({{ connection.email }})
+              {{ t['status_ready'].format(email=connection.email) }}
             {% else %}
-              API nicht konfiguriert
+              {{ t['status_missing'] }}
             {% endif %}
           </span>
         </span>
-        <button type="button" id="themeToggleBtn" class="btn btn-secondary btn-sm" onclick="toggleTheme()" title="Darstellung wechseln">
-          🌙 Dark
+
+        <select id="langSelect" class="lang-select" aria-label="Language" onchange="changeLanguage(this.value)">
+          <option value="de" {{ 'selected' if current_lang == 'de' else '' }}>🇩🇪 DE</option>
+          <option value="en" {{ 'selected' if current_lang == 'en' else '' }}>🇬🇧 EN</option>
+          <option value="sv" {{ 'selected' if current_lang == 'sv' else '' }}>🇸🇪 SV</option>
+        </select>
+
+        <button type="button" id="themeToggleBtn" class="btn btn-secondary btn-sm" onclick="toggleTheme()">
+          {{ t['theme_dark'] }}
         </button>
-        <button type="button" class="btn btn-secondary btn-sm" onclick="openConnModal()">
-          ⚙️ Verbindung &amp; API
+
+        <button type="button" id="openConnBtn" class="btn btn-secondary btn-sm" data-i18n="btn_conn_api" onclick="openConnModal()">
+          {{ t['btn_conn_api'] }}
         </button>
       </div>
     </div>
   </header>
 
-  <!-- Main Workspace -->
   <main class="main">
-    <!-- Left Column: Independent Price + Export Filters -->
     <div class="stack">
       <!-- 1. Independent Electricity Price Card -->
       <section class="card" aria-labelledby="priceHeading">
         <div class="card-header">
           <div>
-            <h2 id="priceHeading" class="card-title">💶 Strompreis (Tarif)</h2>
-            <p class="card-desc">Unabhängig von API-Token &amp; Zugangsdaten speicherbar</p>
+            <h2 id="priceHeading" class="card-title" data-i18n="price_heading">{{ t['price_heading'] }}</h2>
+            <p class="card-desc" data-i18n="price_desc">{{ t['price_desc'] }}</p>
           </div>
           <span id="savedPriceBadge" class="hint-badge {{ 'saved' if price_kwh is not none else '' }}">
             {% if price_kwh is not none %}
-              Standard: {{ "%.2f"|format(price_kwh)|replace(".", ",") }} ct
+              {{ t['price_saved_badge'].format(price="%.2f"|format(price_kwh)) }}
             {% else %}
-              Kein Standard
+              {{ t['price_no_default'] }}
             {% endif %}
           </span>
         </div>
@@ -770,20 +778,22 @@
               type="text"
               inputmode="decimal"
               id="priceInput"
-              placeholder="z.B. 27,43"
-              value="{{ ('%.4f'|format(price_kwh)).rstrip('0').rstrip('.')|replace('.', ',') if price_kwh is not none else '30' }}"
+              aria-label="Price per kWh in cents"
+              data-i18n-placeholder="price_placeholder"
+              placeholder="{{ t['price_placeholder'] }}"
+              value="{{ ('%.4f'|format(price_kwh)).rstrip('0').rstrip('.') if price_kwh is not none else '30' }}"
               oninput="onPriceInput()"
             >
             <span class="affix-unit">ct/kWh</span>
           </div>
-          <button type="button" id="savePriceBtn" class="btn btn-soft btn-sm" onclick="saveDefaultPrice()">
-            Als Standard speichern
+          <button type="button" id="savePriceBtn" class="btn btn-soft btn-sm" data-i18n="btn_save_default_price" onclick="saveDefaultPrice()">
+            {{ t['btn_save_default_price'] }}
           </button>
         </div>
 
         <div class="price-meta">
-          <span id="euroEquivalent">= 0,3000 €/kWh</span>
-          <span id="priceDirtyHint">Wird direkt für Vorschau &amp; Export genutzt</span>
+          <span id="euroEquivalent">= 0.3000 €/kWh</span>
+          <span id="priceDirtyHint">{{ t['price_hint_default'] }}</span>
         </div>
       </section>
 
@@ -791,106 +801,103 @@
       <section class="card" aria-labelledby="filterHeading">
         <div class="card-header">
           <div>
-            <h2 id="filterHeading" class="card-title">⚡ Abfrage &amp; Zeitraum</h2>
-            <p class="card-desc">Zeitraum, Station und RFID-Tag auswählen</p>
+            <h2 id="filterHeading" class="card-title" data-i18n="filter_heading">{{ t['filter_heading'] }}</h2>
+            <p class="card-desc" data-i18n="filter_desc">{{ t['filter_desc'] }}</p>
           </div>
-          <button type="button" id="syncMetaBtn" class="btn btn-secondary btn-sm" onclick="loadMetadata()">
-            🔄 Station &amp; RFIDs laden
+          <button type="button" id="syncMetaBtn" class="btn btn-secondary btn-sm" data-i18n="btn_sync_meta" onclick="loadMetadata()">
+            {{ t['btn_sync_meta'] }}
           </button>
         </div>
 
-        <!-- Quick Date Presets -->
         <div class="field">
           <div class="label-row">
-            <label>Schnellauswahl Zeitraum</label>
+            <label data-i18n="quick_range_label">{{ t['quick_range_label'] }}</label>
           </div>
           <div class="chips" id="presetChips">
-            <button type="button" class="chip" onclick="applyDatePreset('thisMonth', this)">Aktueller Monat</button>
-            <button type="button" class="chip active" onclick="applyDatePreset('lastMonth', this)">Letzter Monat</button>
-            <button type="button" class="chip" onclick="applyDatePreset('lastQuarter', this)">Letztes Quartal</button>
-            <button type="button" class="chip" onclick="applyDatePreset('thisYear', this)">Dieses Jahr</button>
+            <button type="button" class="chip" data-preset="thisMonth" data-i18n="preset_this_month" onclick="applyDatePreset('thisMonth', this)">{{ t['preset_this_month'] }}</button>
+            <button type="button" class="chip active" data-preset="lastMonth" data-i18n="preset_last_month" onclick="applyDatePreset('lastMonth', this)">{{ t['preset_last_month'] }}</button>
+            <button type="button" class="chip" data-preset="lastQuarter" data-i18n="preset_last_quarter" onclick="applyDatePreset('lastQuarter', this)">{{ t['preset_last_quarter'] }}</button>
+            <button type="button" class="chip" data-preset="thisYear" data-i18n="preset_this_year" onclick="applyDatePreset('thisYear', this)">{{ t['preset_this_year'] }}</button>
           </div>
           <div class="date-grid">
             <div>
-              <label for="startDate" style="display:block; margin-bottom:0.25rem; font-size:0.76rem; color:var(--text-muted);">Von</label>
+              <label for="startDate" data-i18n="date_from" style="display:block; margin-bottom:0.25rem; font-size:0.76rem; color:var(--text-muted);">{{ t['date_from'] }}</label>
               <input type="date" id="startDate" required onchange="clearActivePreset()">
             </div>
             <div>
-              <label for="endDate" style="display:block; margin-bottom:0.25rem; font-size:0.76rem; color:var(--text-muted);">Bis (einschl.)</label>
+              <label for="endDate" data-i18n="date_to" style="display:block; margin-bottom:0.25rem; font-size:0.76rem; color:var(--text-muted);">{{ t['date_to'] }}</label>
               <input type="date" id="endDate" required onchange="clearActivePreset()">
             </div>
           </div>
         </div>
 
-        <!-- ChargePoint & Connector -->
         <div class="date-grid field" id="cpRow" style="display: none;">
           <div>
-            <label for="cpSelect" style="display:block; margin-bottom:0.3rem;">Ladestation</label>
+            <label for="cpSelect" data-i18n="label_chargepoint" style="display:block; margin-bottom:0.3rem;">{{ t['label_chargepoint'] }}</label>
             <select id="cpSelect" onchange="onChargePointChange()"></select>
           </div>
           <div>
-            <label for="connectorSelect" style="display:block; margin-bottom:0.3rem;">Anschluss</label>
+            <label for="connectorSelect" data-i18n="label_connector" style="display:block; margin-bottom:0.3rem;">{{ t['label_connector'] }}</label>
             <select id="connectorSelect">
-              <option value="all">Alle Anschlüsse</option>
-              <option value="1">Anschluss 1</option>
+              <option value="all">{{ t['all_connectors'] }}</option>
             </select>
           </div>
         </div>
 
-        <!-- RFID Filter -->
         <div class="field">
           <div class="label-row">
-            <label for="rfidInput">RFID-Tag</label>
-            <span style="font-size:0.74rem; color:var(--text-muted);">Leer lassen = alle Tags</span>
+            <label for="rfidInput" data-i18n="label_rfid">{{ t['label_rfid'] }}</label>
+            <span data-i18n="rfid_hint_empty" style="font-size:0.74rem; color:var(--text-muted);">{{ t['rfid_hint_empty'] }}</span>
           </div>
           <input
             type="text"
             id="rfidInput"
-            placeholder="Alle RFID-Tags (oder Tag eingeben / wählen)"
+            data-i18n-placeholder="rfid_placeholder"
+            placeholder="{{ t['rfid_placeholder'] }}"
             oninput="syncRfidChips()"
           >
           <div id="rfidChipsWrap" class="chips" style="margin-top: 0.5rem; margin-bottom: 0; display: none;"></div>
         </div>
 
         <div class="action-row">
-          <button type="button" id="previewBtn" class="btn btn-secondary" onclick="loadSessionsPreview()">
-            🔍 Vorschau
+          <button type="button" id="previewBtn" class="btn btn-secondary" data-i18n="btn_preview" onclick="loadSessionsPreview()">
+            {{ t['btn_preview'] }}
           </button>
-          <button type="button" id="exportBtn" class="btn btn-primary" onclick="downloadExcel()">
-            📥 Excel (.xlsx)
+          <button type="button" id="exportBtn" class="btn btn-primary" data-i18n="btn_export" onclick="downloadExcel()">
+            {{ t['btn_export'] }}
           </button>
         </div>
       </section>
     </div>
 
-    <!-- Right Column: Live Summary & Preview Table -->
+    <!-- Live Summary & Preview Table -->
     <section class="card" aria-labelledby="previewHeading">
       <div class="card-header">
         <div>
-          <h2 id="previewHeading" class="card-title">📊 Ladevorgänge &amp; Kostenübersicht</h2>
-          <p class="card-desc" id="previewSubtitle">Änderungen am Strompreis aktualisieren die Kosten sofort live.</p>
+          <h2 id="previewHeading" class="card-title" data-i18n="preview_heading">{{ t['preview_heading'] }}</h2>
+          <p class="card-desc" id="previewSubtitle" data-i18n="preview_subtitle">{{ t['preview_subtitle'] }}</p>
         </div>
       </div>
 
       <div class="kpi-grid">
         <div class="kpi-box">
-          <div class="kpi-label">Ladevorgänge</div>
+          <div class="kpi-label" data-i18n="kpi_sessions">{{ t['kpi_sessions'] }}</div>
           <div class="kpi-value" id="kpiCount">–</div>
         </div>
         <div class="kpi-box">
-          <div class="kpi-label">Gesamtverbrauch</div>
+          <div class="kpi-label" data-i18n="kpi_consumption">{{ t['kpi_consumption'] }}</div>
           <div class="kpi-value" id="kpiKwh">–</div>
         </div>
         <div class="kpi-box highlight">
-          <div class="kpi-label">Gesamtkosten</div>
+          <div class="kpi-label" data-i18n="kpi_cost">{{ t['kpi_cost'] }}</div>
           <div class="kpi-value" id="kpiCost">–</div>
         </div>
       </div>
 
       <div id="tableContainer">
         <div class="empty-state">
-          <strong>Noch keine Ladevorgänge geladen</strong>
-          <p>Wähle links Zeitraum &amp; optional einen RFID-Tag und klicke auf <b>Vorschau</b> oder direkt auf <b>Excel (.xlsx)</b>.</p>
+          <strong data-i18n="empty_initial_title">{{ t['empty_initial_title'] }}</strong>
+          <p data-i18n="empty_initial_desc">{{ t['empty_initial_desc'] }}</p>
         </div>
       </div>
     </section>
@@ -900,8 +907,8 @@
   <div id="connModalBackdrop" class="modal-backdrop" onclick="if(event.target===this) closeConnModal()">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="connModalTitle">
       <div class="modal-header">
-        <h2 id="connModalTitle">🔐 Verbindung &amp; API-Token</h2>
-        <button type="button" class="icon-btn" onclick="closeConnModal()" aria-label="Schließen">✕</button>
+        <h2 id="connModalTitle" data-i18n="modal_conn_title">{{ t['modal_conn_title'] }}</h2>
+        <button type="button" class="icon-btn" onclick="closeConnModal()" aria-label="Close">✕</button>
       </div>
 
       <form id="connForm" onsubmit="saveConnection(event)">
@@ -910,61 +917,66 @@
 
           <div class="field">
             <div class="label-row">
-              <label for="cfgEmail">Charge Amps E-Mail</label>
+              <label for="cfgEmail" data-i18n="label_email">{{ t['label_email'] }}</label>
             </div>
             <input
               type="email"
               id="cfgEmail"
               value="{{ connection.email }}"
-              placeholder="name@beispiel.de"
+              data-i18n-placeholder="email_placeholder"
+              placeholder="{{ t['email_placeholder'] }}"
+              autocomplete="username"
               required
             >
           </div>
 
           <div class="field">
             <div class="label-row">
-              <label for="cfgPassword">Passwort</label>
+              <label for="cfgPassword" data-i18n="label_password">{{ t['label_password'] }}</label>
               <span id="pwdSavedBadge" class="hint-badge {{ 'saved' if connection.has_password else '' }}">
-                {{ 'Gespeichert' if connection.has_password else 'Erforderlich' }}
+                {{ t['badge_saved'] if connection.has_password else t['badge_required'] }}
               </span>
             </div>
             <div class="secret-wrap">
               <input
                 type="password"
                 id="cfgPassword"
-                placeholder="{{ '•••••••• (leer lassen zum Behalten)' if connection.has_password else 'Passwort eingeben' }}"
+                autocomplete="current-password"
+                placeholder="{{ t['pwd_placeholder_saved'] if connection.has_password else t['pwd_placeholder_new'] }}"
               >
-              <button type="button" class="toggle-eye" onclick="toggleSecret('cfgPassword', this)">Zeigen</button>
+              <button type="button" class="toggle-eye" onclick="toggleSecret('cfgPassword', this)">{{ t['btn_show'] }}</button>
             </div>
           </div>
 
           <div class="field">
             <div class="label-row">
-              <label for="cfgApiKey">API-Key / Token</label>
+              <label for="cfgApiKey" data-i18n="label_api_key">{{ t['label_api_key'] }}</label>
               <span id="keySavedBadge" class="hint-badge {{ 'saved' if connection.has_api_key else '' }}">
-                {{ connection.masked_api_key if connection.has_api_key else 'Erforderlich' }}
+                {{ connection.masked_api_key if connection.has_api_key else t['badge_required'] }}
               </span>
             </div>
             <div class="secret-wrap">
               <input
                 type="password"
                 id="cfgApiKey"
-                placeholder="{{ 'Neuen API-Key eingeben oder leer lassen' if connection.has_api_key else 'Charge Amps API-Key eingeben' }}"
+                autocomplete="off"
+                placeholder="{{ t['key_placeholder_saved'] if connection.has_api_key else t['key_placeholder_new'] }}"
               >
-              <button type="button" class="toggle-eye" onclick="toggleSecret('cfgApiKey', this)">Zeigen</button>
+              <button type="button" class="toggle-eye" onclick="toggleSecret('cfgApiKey', this)">{{ t['btn_show'] }}</button>
             </div>
           </div>
 
           <div class="field">
             <div class="label-row">
-              <label for="cfgBaseUrl">API Base URL</label>
+              <label for="cfgBaseUrl" data-i18n="label_base_url">{{ t['label_base_url'] }}</label>
               <button
                 type="button"
                 class="chip"
+                data-i18n="btn_default_url"
                 style="padding: 0.1rem 0.45rem; font-size: 0.72rem;"
                 onclick="document.getElementById('cfgBaseUrl').value='{{ default_base_url }}'"
               >
-                Standard URL
+                {{ t['btn_default_url'] }}
               </button>
             </div>
             <input
@@ -976,33 +988,62 @@
             >
           </div>
 
-          <div class="info-note">
-            💡 Gespeicherte Passwörter und API-Keys werden verschlüsselt abgelegt. Dein konfigurierter Strompreis bleibt beim Ändern der Verbindung unangetastet.
+          <div class="info-note" data-i18n="conn_security_note">
+            {{ t['conn_security_note'] }}
           </div>
         </div>
 
         <div class="modal-footer">
-          <button type="button" id="testConnBtn" class="btn btn-secondary" onclick="testConnection()">
-            🔌 Verbindung testen
+          <button type="button" id="testConnBtn" class="btn btn-secondary" data-i18n="btn_test_conn" onclick="testConnection()">
+            {{ t['btn_test_conn'] }}
           </button>
-          <button type="submit" id="saveConnBtn" class="btn btn-primary">
-            Speichern
+          <button type="submit" id="saveConnBtn" class="btn btn-primary" data-i18n="btn_save">
+            {{ t['btn_save'] }}
           </button>
         </div>
       </form>
     </div>
   </div>
 
-  <div id="toast" class="toast"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script>
+    const I18N = {{ translations | tojson }};
+    const LOCALE_MAP = { de: "de-DE", en: "en-GB", sv: "sv-SE" };
+
     const state = {
+      lang: {{ current_lang | tojson }},
       savedPrice: {{ price_kwh if price_kwh is not none else 'null' }},
       isConfigured: {{ 'true' if connection.is_configured else 'false' }},
+      hasPassword: {{ 'true' if connection.has_password else 'false' }},
+      hasApiKey: {{ 'true' if connection.has_api_key else 'false' }},
+      maskedApiKey: {{ connection.masked_api_key | tojson }},
+      email: {{ connection.email | tojson }},
       chargepoints: [],
       rfidTags: [],
       sessions: [],
+      hasQueriedSessions: false,
     };
+
+    function tr(key, vars = {}) {
+      const dict = I18N[state.lang] || I18N.de;
+      let str = dict[key] || I18N.de[key] || key;
+      Object.entries(vars).forEach(([k, v]) => {
+        str = str.replaceAll(`{${k}}`, String(v));
+      });
+      return str;
+    }
+
+    function localeCode() {
+      return LOCALE_MAP[state.lang] || "de-DE";
+    }
+
+    function formatNumber(val, decimals = 2) {
+      return Number(val || 0).toLocaleString(localeCode(), {
+        minimumFractionDigits: decimals,
+        maximumFractionDigits: decimals,
+      });
+    }
 
     function formatDateInput(d) {
       const y = d.getFullYear();
@@ -1011,18 +1052,11 @@
       return `${y}-${m}-${day}`;
     }
 
-    function formatDeNumber(val, decimals = 2) {
-      return Number(val || 0).toLocaleString("de-DE", {
-        minimumFractionDigits: decimals,
-        maximumFractionDigits: decimals,
-      });
-    }
-
-    function formatIsoToDe(isoStr) {
+    function formatIsoDateTime(isoStr) {
       if (!isoStr) return "–";
       const d = new Date(isoStr);
       if (isNaN(d.getTime())) return isoStr;
-      return d.toLocaleString("de-DE", {
+      return d.toLocaleString(localeCode(), {
         year: "numeric",
         month: "2-digit",
         day: "2-digit",
@@ -1034,7 +1068,13 @@
     function getCurrentPriceCents() {
       const raw = document.getElementById("priceInput").value.trim().replace(",", ".");
       const parsed = parseFloat(raw);
-      return isNaN(parsed) || parsed < 0 ? 0 : parsed;
+      return !Number.isFinite(parsed) || parsed < 0 ? 0 : parsed;
+    }
+
+    function apiHeaders(isJson = true) {
+      const h = { "X-Language": state.lang };
+      if (isJson) h["Content-Type"] = "application/json";
+      return h;
     }
 
     function showToast(msg, type = "ok") {
@@ -1045,6 +1085,108 @@
       window.__toastTimer = setTimeout(() => {
         t.classList.remove("show");
       }, 3400);
+    }
+
+    /* Language Switching */
+    async function changeLanguage(newLang, persist = true) {
+      if (!I18N[newLang]) return;
+      state.lang = newLang;
+      document.documentElement.lang = newLang;
+      localStorage.setItem("lang", newLang);
+      document.getElementById("langSelect").value = newLang;
+
+      document.title = tr("app_title");
+      document.querySelectorAll("[data-i18n]").forEach(el => {
+        el.textContent = tr(el.getAttribute("data-i18n"));
+      });
+      document.querySelectorAll("[data-i18n-placeholder]").forEach(el => {
+        el.placeholder = tr(el.getAttribute("data-i18n-placeholder"));
+      });
+
+      syncThemeButton();
+      renderConnectionState();
+      renderSavedPriceBadge();
+      onPriceInput();
+      onChargePointChange();
+      renderRfidChips();
+      renderSecretButtons();
+
+      if (state.hasQueriedSessions) {
+        renderSessionsTable();
+      } else {
+        document.getElementById("tableContainer").innerHTML = `
+          <div class="empty-state">
+            <strong>${escapeHtml(tr("empty_initial_title"))}</strong>
+            <p>${escapeHtml(tr("empty_initial_desc"))}</p>
+          </div>
+        `;
+      }
+
+      if (persist) {
+        try {
+          await fetch("/api/config/language", {
+            method: "POST",
+            headers: apiHeaders(true),
+            body: JSON.stringify({ language: newLang }),
+          });
+        } catch (_) {}
+      }
+    }
+
+    function renderSecretButtons() {
+      document.querySelectorAll(".toggle-eye").forEach(btn => {
+        const inp = btn.parentElement.querySelector("input");
+        btn.textContent = inp.type === "password" ? tr("btn_show") : tr("btn_hide");
+      });
+    }
+
+    function renderConnectionState() {
+      const pill = document.getElementById("connStatusPill");
+      const pillText = document.getElementById("connStatusText");
+      if (state.isConfigured) {
+        pill.className = "status-pill ok";
+        pillText.textContent = tr("status_ready", { email: state.email });
+      } else {
+        pill.className = "status-pill missing";
+        pillText.textContent = tr("status_missing");
+      }
+
+      const pwdBadge = document.getElementById("pwdSavedBadge");
+      const pwdInput = document.getElementById("cfgPassword");
+      pwdBadge.textContent = state.hasPassword ? tr("badge_saved") : tr("badge_required");
+      pwdBadge.classList.toggle("saved", state.hasPassword);
+      pwdInput.placeholder = state.hasPassword ? tr("pwd_placeholder_saved") : tr("pwd_placeholder_new");
+
+      const keyBadge = document.getElementById("keySavedBadge");
+      const keyInput = document.getElementById("cfgApiKey");
+      keyBadge.textContent = state.hasApiKey ? state.maskedApiKey : tr("badge_required");
+      keyBadge.classList.toggle("saved", state.hasApiKey);
+      keyInput.placeholder = state.hasApiKey ? tr("key_placeholder_saved") : tr("key_placeholder_new");
+    }
+
+    function renderSavedPriceBadge() {
+      const badge = document.getElementById("savedPriceBadge");
+      if (state.savedPrice !== null) {
+        badge.textContent = tr("price_saved_badge", { price: formatNumber(state.savedPrice, 2) });
+        badge.classList.add("saved");
+      } else {
+        badge.textContent = tr("price_no_default");
+        badge.classList.remove("saved");
+      }
+    }
+
+    /* Theme */
+    function syncThemeButton() {
+      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+      const btn = document.getElementById("themeToggleBtn");
+      if (btn) btn.textContent = isDark ? tr("theme_light") : tr("theme_dark");
+    }
+
+    function toggleTheme() {
+      const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", next);
+      localStorage.setItem("theme", next);
+      syncThemeButton();
     }
 
     /* Date Presets */
@@ -1076,17 +1218,16 @@
       document.querySelectorAll("#presetChips .chip").forEach(c => c.classList.remove("active"));
     }
 
-    /* Independent Price Logic */
+    /* Independent Price */
     function onPriceInput() {
       const cents = getCurrentPriceCents();
-      const eurosPerKwh = cents / 100;
-      document.getElementById("euroEquivalent").textContent = `= ${formatDeNumber(eurosPerKwh, 4)} €/kWh`;
+      document.getElementById("euroEquivalent").textContent = `= ${formatNumber(cents / 100, 4)} €/kWh`;
 
       const hint = document.getElementById("priceDirtyHint");
       if (state.savedPrice !== null && Math.abs(cents - state.savedPrice) > 0.0001) {
-        hint.textContent = "Abweichend vom gespeicherten Standard";
+        hint.textContent = tr("price_hint_dirty");
       } else {
-        hint.textContent = "Wird direkt für Vorschau & Export genutzt";
+        hint.textContent = tr("price_hint_default");
       }
 
       if (state.sessions.length > 0) {
@@ -1101,42 +1242,42 @@
       try {
         const res = await fetch("/api/config/price", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: apiHeaders(true),
           body: JSON.stringify({ price_kwh: raw }),
         });
         const data = await res.json();
         if (!res.ok || !data.ok) {
-          showToast(data.error || "Fehler beim Speichern des Preises.", "err");
+          showToast(data.error || tr("err_invalid_price"), "err");
           return;
         }
         state.savedPrice = data.price_kwh;
-        const badge = document.getElementById("savedPriceBadge");
-        badge.textContent = `Standard: ${formatDeNumber(data.price_kwh, 2)} ct`;
-        badge.classList.add("saved");
+        renderSavedPriceBadge();
         onPriceInput();
-        showToast("Strompreis unabhängig gespeichert.", "ok");
-      } catch (err) {
-        showToast("Netzwerkfehler beim Speichern.", "err");
+        showToast(tr("msg_price_saved_toast"), "ok");
+      } catch (_) {
+        showToast(tr("msg_network_error"), "err");
       } finally {
         btn.disabled = false;
       }
     }
 
-    /* Metadata: ChargePoints & RFIDs */
+    /* Metadata */
     async function loadMetadata(silent = false) {
       if (!state.isConfigured) {
         if (!silent) openConnModal();
         return;
       }
       const btn = document.getElementById("syncMetaBtn");
-      const oldText = btn.textContent;
       btn.disabled = true;
-      btn.textContent = "⏳ Lade...";
+      btn.textContent = tr("btn_loading");
       try {
-        const res = await fetch("/api/metadata", { method: "POST" });
+        const res = await fetch("/api/metadata", {
+          method: "POST",
+          headers: apiHeaders(false),
+        });
         const data = await res.json();
         if (!res.ok) {
-          if (!silent) showToast(data.error || "Metadaten konnten nicht geladen werden.", "err");
+          if (!silent) showToast(data.error || tr("msg_network_error"), "err");
           return;
         }
 
@@ -1147,13 +1288,13 @@
         renderRfidChips();
 
         if (!silent) {
-          showToast(`${state.chargepoints.length} Station(en), ${state.rfidTags.length} RFID-Tag(s) geladen.`, "ok");
+          showToast(tr("msg_meta_loaded", { cps: state.chargepoints.length, tags: state.rfidTags.length }), "ok");
         }
-      } catch (err) {
-        if (!silent) showToast("Verbindungsfehler beim Laden der Stationen.", "err");
+      } catch (_) {
+        if (!silent) showToast(tr("msg_network_error"), "err");
       } finally {
         btn.disabled = false;
-        btn.textContent = oldText;
+        btn.textContent = tr("btn_sync_meta");
       }
     }
 
@@ -1180,12 +1321,18 @@
       const cp = state.chargepoints.find(c => String(c.id) === String(cpId));
       const connSelect = document.getElementById("connectorSelect");
       const prev = connSelect.value || "all";
-      connSelect.innerHTML = '<option value="all">Alle Anschlüsse</option>';
+      connSelect.innerHTML = "";
+
+      const allOpt = document.createElement("option");
+      allOpt.value = "all";
+      allOpt.textContent = tr("all_connectors");
+      connSelect.appendChild(allOpt);
+
       const connectors = (cp && cp.connectors && cp.connectors.length) ? cp.connectors : [1];
       connectors.forEach(cid => {
         const opt = document.createElement("option");
         opt.value = String(cid);
-        opt.textContent = `Anschluss ${cid}`;
+        opt.textContent = tr("connector_n", { id: cid });
         connSelect.appendChild(opt);
       });
       if ([...connSelect.options].some(o => o.value === prev)) {
@@ -1206,7 +1353,7 @@
       allChip.type = "button";
       allChip.className = "chip";
       allChip.dataset.rfid = "";
-      allChip.textContent = "Alle Tags";
+      allChip.textContent = tr("chip_all_tags");
       allChip.onclick = () => selectRfidChip("");
       wrap.appendChild(allChip);
 
@@ -1243,6 +1390,7 @@
         charge_point_id: document.getElementById("cpSelect").value || null,
         connector_id: document.getElementById("connectorSelect").value || "all",
         price_kwh: document.getElementById("priceInput").value.trim(),
+        lang: state.lang,
       };
     }
 
@@ -1250,37 +1398,38 @@
     async function loadSessionsPreview() {
       if (!state.isConfigured) {
         openConnModal();
-        showToast("Bitte zuerst die API-Verbindung einrichten.", "err");
+        showToast(tr("msg_configure_first"), "err");
         return;
       }
       const payload = buildQueryPayload();
       if (!payload.start_date || !payload.end_date) {
-        showToast("Bitte Start- und Enddatum auswählen.", "err");
+        showToast(tr("msg_select_dates"), "err");
         return;
       }
 
       const btn = document.getElementById("previewBtn");
       btn.disabled = true;
-      btn.textContent = "⏳ Lade...";
+      btn.textContent = tr("btn_loading");
       try {
         const res = await fetch("/api/sessions", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: apiHeaders(true),
           body: JSON.stringify(payload),
         });
         const data = await res.json();
         if (!res.ok) {
-          showToast(data.error || "Fehler beim Abrufen der Ladevorgänge.", "err");
+          showToast(data.error || tr("msg_network_error"), "err");
           return;
         }
         state.sessions = data.sessions || [];
+        state.hasQueriedSessions = true;
         renderSessionsTable();
-        showToast(`${state.sessions.length} Ladevorgänge geladen.`, "ok");
-      } catch (err) {
-        showToast("Netzwerkfehler beim Abrufen der Ladevorgänge.", "err");
+        showToast(tr("msg_sessions_loaded", { count: state.sessions.length }), "ok");
+      } catch (_) {
+        showToast(tr("msg_network_error"), "err");
       } finally {
         btn.disabled = false;
-        btn.textContent = "🔍 Vorschau";
+        btn.textContent = tr("btn_preview");
       }
     }
 
@@ -1290,12 +1439,12 @@
 
       if (!state.sessions.length) {
         document.getElementById("kpiCount").textContent = "0";
-        document.getElementById("kpiKwh").textContent = "0,000 kWh";
-        document.getElementById("kpiCost").textContent = "0,00 €";
+        document.getElementById("kpiKwh").textContent = `${formatNumber(0, 3)} kWh`;
+        document.getElementById("kpiCost").textContent = `${formatNumber(0, 2)} €`;
         container.innerHTML = `
           <div class="empty-state">
-            <strong>Keine Ladevorgänge im gewählten Zeitraum gefunden</strong>
-            <p>Prüfe den gewählten Zeitraum, Anschluss oder RFID-Filter.</p>
+            <strong>${escapeHtml(tr("empty_no_results_title"))}</strong>
+            <p>${escapeHtml(tr("empty_no_results_desc"))}</p>
           </div>
         `;
         return;
@@ -1307,36 +1456,38 @@
         const kwh = Number(s.kwh || 0);
         totalKwh += kwh;
         const costEur = (kwh * priceCents) / 100;
+        const endDisplay = s.end_time ? formatIsoDateTime(s.end_time) : escapeHtml(tr("status_active_session"));
         rowsHtml += `
           <tr>
             <td>${idx + 1}</td>
-            <td>${formatIsoToDe(s.start_time)}</td>
-            <td>${s.end_time ? formatIsoToDe(s.end_time) : "Aktiv"}</td>
-            <td>#${s.connector_id}</td>
+            <td>${escapeHtml(formatIsoDateTime(s.start_time))}</td>
+            <td>${endDisplay}</td>
+            <td>#${escapeHtml(s.connector_id)}</td>
             <td><span class="rfid-mono">${escapeHtml(s.rfid)}</span></td>
-            <td class="num">${formatDeNumber(kwh, 3)} kWh</td>
-            <td class="num"><strong>${formatDeNumber(costEur, 2)} €</strong></td>
+            <td class="num">${formatNumber(kwh, 3)} kWh</td>
+            <td class="num"><strong>${formatNumber(costEur, 2)} €</strong></td>
           </tr>
         `;
       });
 
       const totalCost = (totalKwh * priceCents) / 100;
       document.getElementById("kpiCount").textContent = String(state.sessions.length);
-      document.getElementById("kpiKwh").textContent = `${formatDeNumber(totalKwh, 3)} kWh`;
-      document.getElementById("kpiCost").textContent = `${formatDeNumber(totalCost, 2)} €`;
+      document.getElementById("kpiKwh").textContent = `${formatNumber(totalKwh, 3)} kWh`;
+      document.getElementById("kpiCost").textContent = `${formatNumber(totalCost, 2)} €`;
 
+      const costColHeader = escapeHtml(tr("col_cost_with_rate", { rate: formatNumber(priceCents, 2) }));
       container.innerHTML = `
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>Nr.</th>
-                <th>Start</th>
-                <th>Ende</th>
-                <th>Anschl.</th>
-                <th>RFID-Tag</th>
-                <th class="num">Verbrauch</th>
-                <th class="num">Kosten (${formatDeNumber(priceCents, 2)} ct)</th>
+                <th>${escapeHtml(tr("col_no"))}</th>
+                <th>${escapeHtml(tr("col_start"))}</th>
+                <th>${escapeHtml(tr("col_end"))}</th>
+                <th>${escapeHtml(tr("col_conn_short"))}</th>
+                <th>${escapeHtml(tr("col_rfid"))}</th>
+                <th class="num">${escapeHtml(tr("col_consumption"))}</th>
+                <th class="num">${costColHeader}</th>
               </tr>
             </thead>
             <tbody>${rowsHtml}</tbody>
@@ -1349,27 +1500,27 @@
     async function downloadExcel() {
       if (!state.isConfigured) {
         openConnModal();
-        showToast("Bitte zuerst die API-Verbindung einrichten.", "err");
+        showToast(tr("msg_configure_first"), "err");
         return;
       }
       const payload = buildQueryPayload();
       if (!payload.start_date || !payload.end_date) {
-        showToast("Bitte Start- und Enddatum auswählen.", "err");
+        showToast(tr("msg_select_dates"), "err");
         return;
       }
 
       const btn = document.getElementById("exportBtn");
       btn.disabled = true;
-      btn.textContent = "⏳ Erstelle Excel...";
+      btn.textContent = tr("btn_exporting");
       try {
         const res = await fetch("/api/export", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: apiHeaders(true),
           body: JSON.stringify(payload),
         });
 
         if (!res.ok) {
-          let errMsg = "Export fehlgeschlagen.";
+          let errMsg = tr("msg_network_error");
           try {
             const errJson = await res.json();
             errMsg = errJson.error || errMsg;
@@ -1379,7 +1530,7 @@
         }
 
         const blob = await res.blob();
-        let filename = `ladevorgaenge_${payload.start_date}_bis_${payload.end_date}.xlsx`;
+        let filename = `${tr("xlsx_filename_prefix")}_${payload.start_date}_${payload.end_date}.xlsx`;
         const disposition = res.headers.get("Content-Disposition") || "";
         const match = disposition.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i);
         if (match && match[1]) {
@@ -1394,19 +1545,20 @@
         a.click();
         a.remove();
         window.URL.revokeObjectURL(url);
-        showToast("Excel-Datei erfolgreich heruntergeladen.", "ok");
-      } catch (err) {
-        showToast("Netzwerkfehler beim Excel-Export.", "err");
+        showToast(tr("msg_excel_downloaded"), "ok");
+      } catch (_) {
+        showToast(tr("msg_network_error"), "err");
       } finally {
         btn.disabled = false;
-        btn.textContent = "📥 Excel (.xlsx)";
+        btn.textContent = tr("btn_export");
       }
     }
 
-    /* Connection Modal Logic */
+    /* Connection Modal */
     function openConnModal() {
       document.getElementById("connAlert").className = "alert";
       document.getElementById("connModalBackdrop").classList.add("open");
+      setTimeout(() => document.getElementById("cfgEmail").focus(), 40);
     }
 
     function closeConnModal() {
@@ -1417,7 +1569,7 @@
       const inp = document.getElementById(inputId);
       const isPwd = inp.type === "password";
       inp.type = isPwd ? "text" : "password";
-      btn.textContent = isPwd ? "Verbergen" : "Zeigen";
+      btn.textContent = isPwd ? tr("btn_hide") : tr("btn_show");
     }
 
     function setModalAlert(msg, type) {
@@ -1429,13 +1581,13 @@
     async function testConnection() {
       const btn = document.getElementById("testConnBtn");
       btn.disabled = true;
-      btn.textContent = "⏳ Teste...";
-      setModalAlert("Verbindung zur Charge Amps API wird geprüft...", "ok");
+      btn.textContent = tr("btn_testing");
+      setModalAlert(tr("msg_testing_conn"), "ok");
 
       try {
         const res = await fetch("/api/config/test", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: apiHeaders(true),
           body: JSON.stringify({
             email: document.getElementById("cfgEmail").value.trim(),
             password: document.getElementById("cfgPassword").value,
@@ -1445,19 +1597,16 @@
         });
         const data = await res.json();
         if (!res.ok || !data.ok) {
-          setModalAlert(data.error || "Verbindungstest fehlgeschlagen.", "err");
+          setModalAlert(data.error || tr("msg_network_error"), "err");
           return;
         }
         const names = (data.chargepoints || []).map(cp => cp.name || cp.id).join(", ");
-        setModalAlert(
-          `${data.message}${names ? " (" + names + ")" : ""}`,
-          "ok"
-        );
-      } catch (err) {
-        setModalAlert("Netzwerkfehler beim Verbindungstest.", "err");
+        setModalAlert(`${data.message}${names ? " (" + names + ")" : ""}`, "ok");
+      } catch (_) {
+        setModalAlert(tr("msg_network_error"), "err");
       } finally {
         btn.disabled = false;
-        btn.textContent = "🔌 Verbindung testen";
+        btn.textContent = tr("btn_test_conn");
       }
     }
 
@@ -1468,7 +1617,7 @@
       try {
         const res = await fetch("/api/config/connection", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: apiHeaders(true),
           body: JSON.stringify({
             email: document.getElementById("cfgEmail").value.trim(),
             password: document.getElementById("cfgPassword").value,
@@ -1478,79 +1627,56 @@
         });
         const data = await res.json();
         if (!res.ok || !data.ok) {
-          setModalAlert(data.error || "Speichern fehlgeschlagen.", "err");
+          setModalAlert(data.error || tr("msg_network_error"), "err");
           return;
         }
 
         const conn = data.connection;
         state.isConfigured = conn.is_configured;
+        state.hasPassword = conn.has_password;
+        state.hasApiKey = conn.has_api_key;
+        state.maskedApiKey = conn.masked_api_key;
+        state.email = conn.email;
 
-        // Clear sensitive inputs and update badges
         document.getElementById("cfgPassword").value = "";
         document.getElementById("cfgApiKey").value = "";
-        if (conn.has_password) {
-          document.getElementById("cfgPassword").placeholder = "•••••••• (leer lassen zum Behalten)";
-          const pb = document.getElementById("pwdSavedBadge");
-          pb.textContent = "Gespeichert";
-          pb.classList.add("saved");
-        }
-        if (conn.has_api_key) {
-          document.getElementById("cfgApiKey").placeholder = "Neuen API-Key eingeben oder leer lassen";
-          const kb = document.getElementById("keySavedBadge");
-          kb.textContent = conn.masked_api_key;
-          kb.classList.add("saved");
-        }
-
-        const pill = document.getElementById("connStatusPill");
-        const pillText = document.getElementById("connStatusText");
-        if (conn.is_configured) {
-          pill.className = "status-pill ok";
-          pillText.textContent = `API bereit (${conn.email})`;
-        } else {
-          pill.className = "status-pill missing";
-          pillText.textContent = "API nicht konfiguriert";
-        }
+        renderConnectionState();
 
         closeConnModal();
-        showToast("Verbindungsdaten gespeichert.", "ok");
+        showToast(data.message, "ok");
         if (conn.is_configured) {
           loadMetadata(true);
         }
-      } catch (err) {
-        setModalAlert("Netzwerkfehler beim Speichern.", "err");
+      } catch (_) {
+        setModalAlert(tr("msg_network_error"), "err");
       } finally {
         btn.disabled = false;
       }
     }
 
     function escapeHtml(str) {
-      return String(str || "")
+      return String(str ?? "")
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
     }
 
-    function syncThemeButton() {
-      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
-      const btn = document.getElementById("themeToggleBtn");
-      if (btn) {
-        btn.textContent = isDark ? "☀️ Light" : "🌙 Dark";
-      }
-    }
-
-    function toggleTheme() {
-      const current = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
-      const next = current === "dark" ? "light" : "dark";
-      document.documentElement.setAttribute("data-theme", next);
-      localStorage.setItem("theme", next);
-      syncThemeButton();
-    }
+    document.addEventListener("keydown", e => {
+      if (e.key === "Escape") closeConnModal();
+    });
 
     document.addEventListener("DOMContentLoaded", () => {
-      syncThemeButton();
+      const storedLang = localStorage.getItem("lang");
+      if (storedLang && I18N[storedLang] && storedLang !== state.lang) {
+        changeLanguage(storedLang, false);
+      } else {
+        syncThemeButton();
+        renderSavedPriceBadge();
+        onPriceInput();
+        onChargePointChange();
+      }
       applyDatePreset("lastMonth", document.querySelector("#presetChips .chip.active"));
-      onPriceInput();
       if (state.isConfigured) {
         loadMetadata(true);
       }
