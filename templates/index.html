@@ -1,188 +1,1560 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="de">
 <head>
   <meta charset="UTF-8">
-  <title>ChargeAMPs Extractor</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Charge Amps Extractor</title>
   <link rel="icon" type="image/png" href="/static/logo.png">
+  <script>
+    (function () {
+      const saved = localStorage.getItem("theme");
+      const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+    })();
+  </script>
   <style>
+    :root {
+      color-scheme: light;
+      --bg: #f4f7f9;
+      --surface: #ffffff;
+      --surface-subtle: #f8fafc;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --border-hover: #94a3b8;
+      --text: #0f172a;
+      --text-muted: #64748b;
+      --primary: #0f766e;
+      --primary-hover: #115e59;
+      --primary-soft: #f0fdfa;
+      --primary-soft-hover: #ccfbf1;
+      --primary-border: #99f6e4;
+      --success: #15803d;
+      --success-bg: #dcfce7;
+      --success-border: #bbf7d0;
+      --warn: #b45309;
+      --warn-bg: #fef3c7;
+      --warn-border: #fde68a;
+      --danger: #b91c1c;
+      --danger-bg: #fee2e2;
+      --danger-border: #fecaca;
+      --row-hover: #f8fafc;
+      --toast-bg: #0f172a;
+      --radius: 12px;
+      --radius-sm: 8px;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+      --shadow-lg: 0 16px 36px rgba(15, 23, 42, 0.14);
+    }
+
+    [data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-subtle: #1e293b;
+      --border: #1f2937;
+      --border-strong: #334155;
+      --border-hover: #475569;
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --primary: #14b8a6;
+      --primary-hover: #0d9488;
+      --primary-soft: rgba(20, 184, 166, 0.14);
+      --primary-soft-hover: rgba(20, 184, 166, 0.24);
+      --primary-border: rgba(45, 212, 191, 0.32);
+      --success: #4ade80;
+      --success-bg: rgba(34, 197, 94, 0.14);
+      --success-border: rgba(74, 222, 128, 0.28);
+      --warn: #fbbf24;
+      --warn-bg: rgba(245, 158, 11, 0.14);
+      --warn-border: rgba(251, 191, 36, 0.28);
+      --danger: #f87171;
+      --danger-bg: rgba(239, 68, 68, 0.16);
+      --danger-border: rgba(248, 113, 113, 0.3);
+      --row-hover: rgba(255, 255, 255, 0.03);
+      --toast-bg: #1e293b;
+      --shadow: 0 1px 3px rgba(0, 0, 0, 0.35), 0 1px 2px rgba(0, 0, 0, 0.25);
+      --shadow-lg: 0 18px 40px rgba(0, 0, 0, 0.55);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
     body {
       margin: 0;
-      padding: 0;
-      font-family: Arial, sans-serif;
-      background: url("/static/webbannergrey.svg") no-repeat center center fixed;
-      background-size: cover;
-      color: #333;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+      background-color: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      font-variant-numeric: tabular-nums;
     }
 
-    .overlay {
-        background-color: transparent; /* beige transparent */
-      min-height: 100vh;
-      padding: 2em;
+    /* Topbar */
+    .topbar {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 20;
     }
 
-    .container {
-      max-width: 500px;
+    .topbar-inner {
+      max-width: 1120px;
       margin: 0 auto;
-      background-color: #e0e0e0; /* light grey */
-      padding: 2em;
-      border-radius: 10px;
-      box-shadow: 0 0 10px rgba(50, 50, 50, 0.1);
+      padding: 0.85rem 1.5rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      flex-wrap: wrap;
     }
 
-    .logo {
-      display: block;
-      margin: 0 auto 1em;
-      max-width: 150px;
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
     }
 
-    .banner {
-      width: 100%;
-      max-height: 180px;
-      object-fit: cover;
-      border-radius: 10px;
-      margin-bottom: 1em;
+    .brand img {
+      height: 34px;
+      width: auto;
+      border-radius: 6px;
+    }
+
+    .brand-title {
+      font-size: 1.05rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      margin: 0;
+    }
+
+    .brand-sub {
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      margin: 0;
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.35rem 0.75rem;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      border: 1px solid transparent;
+    }
+
+    .status-pill.ok {
+      background: var(--success-bg);
+      color: var(--success);
+      border-color: var(--success-border);
+    }
+
+    .status-pill.missing {
+      background: var(--warn-bg);
+      color: var(--warn);
+      border-color: var(--warn-border);
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    /* Layout */
+    .main {
+      max-width: 1120px;
+      margin: 1.5rem auto 3rem;
+      padding: 0 1.5rem;
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      gap: 1.25rem;
+      align-items: start;
+    }
+
+    @media (max-width: 900px) {
+      .main {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .stack {
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 1.25rem;
+    }
+
+    .card-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 1rem;
+    }
+
+    .card-title {
+      font-size: 0.98rem;
+      font-weight: 700;
+      margin: 0;
+      display: flex;
+      align-items: center;
+      gap: 0.45rem;
+    }
+
+    .card-desc {
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      margin: 0.2rem 0 0;
+    }
+
+    /* Form Controls */
+    .field {
+      margin-bottom: 0.95rem;
+    }
+
+    .field:last-child {
+      margin-bottom: 0;
+    }
+
+    .label-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      margin-bottom: 0.35rem;
     }
 
     label {
-      display: block;
-      margin-top: 1em;
-      margin-bottom: 0.3em;
-      font-weight: bold;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .hint-badge {
+      font-size: 0.74rem;
+      padding: 0.12rem 0.5rem;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      color: var(--text-muted);
+      border: 1px solid var(--border);
+      font-weight: 500;
+    }
+
+    .hint-badge.saved {
+      background: var(--primary-soft);
+      color: var(--primary);
+      border-color: var(--primary-border);
     }
 
     input[type="text"],
-    input[type="date"] {
+    input[type="email"],
+    input[type="password"],
+    input[type="date"],
+    input[type="number"],
+    select {
       width: 100%;
-      padding: 0.6em;
-      border: 1px solid #aaa;
-      border-radius: 5px;
-      font-size: 1em;
+      padding: 0.58rem 0.75rem;
+      font-size: 0.9rem;
+      font-family: inherit;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      transition: border-color 0.15s, box-shadow 0.15s;
     }
 
-    button {
-      margin-top: 2em;
-      width: 100%;
-      padding: 0.8em;
-      font-size: 1.1em;
-      background-color: #bfae9d;
-      border: none;
-      color: white;
-      border-radius: 5px;
+    input:focus,
+    select:focus {
+      outline: none;
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.14);
+    }
+
+    .input-group {
+      display: flex;
+      gap: 0.5rem;
+      align-items: stretch;
+    }
+
+    .input-affix {
+      position: relative;
+      flex: 1;
+    }
+
+    .input-affix input {
+      padding-right: 4.2rem;
+    }
+
+    .affix-unit {
+      position: absolute;
+      right: 0.75rem;
+      top: 50%;
+      transform: translateY(-50%);
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: var(--text-muted);
+      pointer-events: none;
+    }
+
+    .date-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.65rem;
+    }
+
+    /* Chips */
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+      margin-bottom: 0.75rem;
+    }
+
+    .chip {
+      padding: 0.28rem 0.62rem;
+      font-size: 0.76rem;
+      font-weight: 500;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      color: var(--text);
       cursor: pointer;
+      transition: all 0.12s;
     }
 
-    button:hover {
-      background-color: #a79584;
+    .chip:hover {
+      border-color: var(--primary);
+      color: var(--primary);
+      background: var(--primary-soft);
     }
 
-    .small-button {
-      padding: 0.4em 0.6em;
-      font-size: 0.9em;
-      background-color: #bfae9d;
-      border: none;
-      color: white;
-      border-radius: 5px;
+    .chip.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.45rem;
+      padding: 0.6rem 0.95rem;
+      font-size: 0.88rem;
+      font-weight: 600;
+      font-family: inherit;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
       cursor: pointer;
-      margin-left: 0.5em;
+      transition: all 0.15s;
       white-space: nowrap;
-      max-width: 100px;
-      flex-shrink: 0;
+      text-decoration: none;
     }
 
-    .small-button:hover {
-      background-color: #a79584;
+    .btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      color: #fff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--primary-hover);
+    }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--text);
+      border-color: var(--border-strong);
+    }
+
+    .btn-secondary:hover:not(:disabled) {
+      background: var(--surface-subtle);
+      border-color: var(--border-hover);
+    }
+
+    .btn-soft {
+      background: var(--primary-soft);
+      color: var(--primary);
+      border-color: var(--primary-border);
+    }
+
+    .btn-soft:hover:not(:disabled) {
+      background: var(--primary-soft-hover);
+    }
+
+    .btn-sm {
+      padding: 0.42rem 0.7rem;
+      font-size: 0.8rem;
+    }
+
+    .action-row {
+      display: grid;
+      grid-template-columns: 1fr 1.25fr;
+      gap: 0.6rem;
+      margin-top: 1.1rem;
+    }
+
+    /* Price Helper */
+    .price-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 0.45rem;
+      font-size: 0.78rem;
+      color: var(--text-muted);
+    }
+
+    /* KPIs & Table */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 0.85rem;
+      margin-bottom: 1.1rem;
+    }
+
+    @media (max-width: 600px) {
+      .kpi-grid {
+        grid-template-columns: 1fr;
+      }
+      .action-row {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .kpi-box {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 0.85rem 1rem;
+    }
+
+    .kpi-box.highlight {
+      background: var(--primary-soft);
+      border-color: var(--primary-border);
+    }
+
+    .kpi-label {
+      font-size: 0.76rem;
+      font-weight: 600;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    .kpi-value {
+      font-size: 1.35rem;
+      font-weight: 700;
+      margin-top: 0.2rem;
+      color: var(--text);
+    }
+
+    .kpi-box.highlight .kpi-value {
+      color: var(--primary);
+    }
+
+    .table-wrap {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      overflow-x: auto;
+      max-height: 520px;
+      overflow-y: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.85rem;
+    }
+
+    thead th {
+      position: sticky;
+      top: 0;
+      background: var(--surface-subtle);
+      color: var(--text-muted);
+      font-weight: 600;
+      text-align: left;
+      padding: 0.65rem 0.85rem;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    thead th.num,
+    tbody td.num {
+      text-align: right;
+    }
+
+    tbody td {
+      padding: 0.62rem 0.85rem;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    tbody tr:last-child td {
+      border-bottom: none;
+    }
+
+    tbody tr:hover {
+      background: var(--row-hover);
+    }
+
+    .rfid-mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.8rem;
+      background: var(--surface-subtle);
+      padding: 0.15rem 0.45rem;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 2.75rem 1.25rem;
+      color: var(--text-muted);
+    }
+
+    .empty-state p {
+      margin: 0.35rem 0 0;
+      font-size: 0.86rem;
+    }
+
+    /* Modal / Drawer for Connection Config */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.45);
+      backdrop-filter: blur(2px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 1rem;
+      z-index: 50;
+    }
+
+    .modal-backdrop.open {
+      display: flex;
+    }
+
+    .modal {
+      background: var(--surface);
+      width: 100%;
+      max-width: 480px;
+      border-radius: var(--radius);
+      box-shadow: var(--shadow-lg);
+      border: 1px solid var(--border);
+      overflow: hidden;
+      animation: modalIn 0.16s ease-out;
+    }
+
+    @keyframes modalIn {
+      from { opacity: 0; transform: translateY(8px) scale(0.99); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+
+    .modal-header {
+      padding: 1.1rem 1.35rem;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .modal-header h2 {
+      margin: 0;
+      font-size: 1.02rem;
+    }
+
+    .modal-body {
+      padding: 1.25rem 1.35rem;
+    }
+
+    .modal-footer {
+      padding: 0.95rem 1.35rem;
+      background: var(--surface-subtle);
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.6rem;
+    }
+
+    .icon-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      cursor: pointer;
+      padding: 0.3rem;
+      border-radius: 6px;
+      font-size: 1.1rem;
+      line-height: 1;
+    }
+
+    .icon-btn:hover {
+      background: var(--surface-subtle);
+      color: var(--text);
+    }
+
+    .secret-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .secret-wrap input {
+      padding-right: 2.6rem;
+    }
+
+    .toggle-eye {
+      position: absolute;
+      right: 0.45rem;
+      background: none;
+      border: none;
+      color: var(--text-muted);
+      cursor: pointer;
+      font-size: 0.76rem;
+      font-weight: 600;
+      padding: 0.25rem 0.4rem;
+      border-radius: 4px;
+    }
+
+    .toggle-eye:hover {
+      color: var(--text);
+      background: var(--surface-subtle);
+    }
+
+    .alert {
+      padding: 0.65rem 0.85rem;
+      border-radius: var(--radius-sm);
+      font-size: 0.82rem;
+      margin-bottom: 0.95rem;
+      display: none;
+    }
+
+    .alert.show {
+      display: block;
+    }
+
+    .alert.ok {
+      background: var(--success-bg);
+      color: var(--success);
+      border: 1px solid var(--success-border);
+    }
+
+    .alert.err {
+      background: var(--danger-bg);
+      color: var(--danger);
+      border: 1px solid var(--danger-border);
+    }
+
+    .info-note {
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 0.6rem 0.75rem;
+      margin-top: 0.75rem;
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      bottom: 1.25rem;
+      right: 1.25rem;
+      padding: 0.7rem 1rem;
+      border-radius: var(--radius-sm);
+      background: var(--toast-bg);
+      border: 1px solid var(--border-strong);
+      color: #fff;
+      font-size: 0.85rem;
+      font-weight: 500;
+      box-shadow: var(--shadow-lg);
+      opacity: 0;
+      transform: translateY(10px);
+      pointer-events: none;
+      transition: all 0.2s;
+      z-index: 80;
+      max-width: 360px;
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    .toast.err {
+      background: var(--danger);
+    }
+
+    .toast.ok {
+      background: var(--primary);
     }
   </style>
 </head>
-<script>
-  function getRfidTags() {
-    fetch("/get_rfid_tags", { method: "POST" })
-      .then(response => response.json())
-      .then(data => {
-        const selector = document.getElementById("rfid_selector");
-        selector.innerHTML = "";
-
-        if (data.tags && data.tags.length > 0) {
-          data.tags.forEach(tag => {
-            const option = document.createElement("option");
-            option.value = tag;
-            option.text = tag;
-            selector.appendChild(option);
-          });
-
-          selector.style.display = "block";
-
-          // Beim ersten Klick setzen
-          selector.addEventListener("change", function () {
-            document.getElementById("rfid").value = this.value;
-          });
-        } else {
-          selector.style.display = "none";
-        }
-      })
-      .catch(error => {
-        alert("Error retrieving RFID tags");
-        console.error(error);
-      });
-  }
-  // Event listener for form submission
-  document.addEventListener("DOMContentLoaded", function () {
-    const form = document.querySelector("form");
-    form.addEventListener("submit", function () {
-      // Wait for 1 second before resetting the form
-      setTimeout(() => {
-        this.reset();
-
-        // Hide the RFID selector and clear its options
-        const rfidSelector = document.getElementById("rfid_selector");
-        if (rfidSelector) {
-          rfidSelector.style.display = "none";
-          rfidSelector.innerHTML = "";
-        }
-      }, 1000); // 1000 milliseconds = 1 second
-    });
-
-    // Hide calendar picker after selecting a date
-    const startDateInput = document.getElementById("start_date");
-    const endDateInput = document.getElementById("end_date");
-
-    startDateInput.addEventListener("change", function () {
-      this.blur();
-    });
-
-    endDateInput.addEventListener("change", function () {
-      this.blur();
-    });
-  });
-
-</script>
 <body>
-  <div class="overlay">
-    <img src="/static/banner.png" alt="Banner" class="banner">
+  <!-- Header -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <img src="/static/logo.png" alt="Logo" onerror="this.style.display='none'">
+        <div>
+          <h1 class="brand-title">Charge Amps Extractor</h1>
+          <p class="brand-sub">Ladevorgänge auswerten &amp; als Excel exportieren</p>
+        </div>
+      </div>
 
-    <div class="container">
-      <form method="POST">
-        <label for="rfid">RFID Tag</label>
-        <div style="display: flex; gap: 0.5em; align-items: center;">
-          <input type="text" id="rfid" name="rfid" required style="flex: 1;">
-          <button type="button" class="small-button" onclick="getRfidTags()">Get RFID Tags</button>
+      <div class="topbar-actions">
+        <span id="connStatusPill" class="status-pill {{ 'ok' if connection.is_configured else 'missing' }}">
+          <span class="dot"></span>
+          <span id="connStatusText">
+            {% if connection.is_configured %}
+              API bereit ({{ connection.email }})
+            {% else %}
+              API nicht konfiguriert
+            {% endif %}
+          </span>
+        </span>
+        <button type="button" id="themeToggleBtn" class="btn btn-secondary btn-sm" onclick="toggleTheme()" title="Darstellung wechseln">
+          🌙 Dark
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="openConnModal()">
+          ⚙️ Verbindung &amp; API
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <main class="main">
+    <!-- Left Column: Independent Price + Export Filters -->
+    <div class="stack">
+      <!-- 1. Independent Electricity Price Card -->
+      <section class="card" aria-labelledby="priceHeading">
+        <div class="card-header">
+          <div>
+            <h2 id="priceHeading" class="card-title">💶 Strompreis (Tarif)</h2>
+            <p class="card-desc">Unabhängig von API-Token &amp; Zugangsdaten speicherbar</p>
+          </div>
+          <span id="savedPriceBadge" class="hint-badge {{ 'saved' if price_kwh is not none else '' }}">
+            {% if price_kwh is not none %}
+              Standard: {{ "%.2f"|format(price_kwh)|replace(".", ",") }} ct
+            {% else %}
+              Kein Standard
+            {% endif %}
+          </span>
         </div>
 
-        <!-- Dropdown zum Anzeigen der geladenen Tags -->
-        <select id="rfid_selector" style="display: none; margin-top: 0.5em; width: 100%; padding: 0.5em;"></select>
+        <div class="input-group">
+          <div class="input-affix">
+            <input
+              type="text"
+              inputmode="decimal"
+              id="priceInput"
+              placeholder="z.B. 27,43"
+              value="{{ ('%.4f'|format(price_kwh)).rstrip('0').rstrip('.')|replace('.', ',') if price_kwh is not none else '30' }}"
+              oninput="onPriceInput()"
+            >
+            <span class="affix-unit">ct/kWh</span>
+          </div>
+          <button type="button" id="savePriceBtn" class="btn btn-soft btn-sm" onclick="saveDefaultPrice()">
+            Als Standard speichern
+          </button>
+        </div>
 
-        <label for="start_date">Start Date</label>
-        <input type="date" id="start_date" name="start_date" required>
+        <div class="price-meta">
+          <span id="euroEquivalent">= 0,3000 €/kWh</span>
+          <span id="priceDirtyHint">Wird direkt für Vorschau &amp; Export genutzt</span>
+        </div>
+      </section>
 
-        <label for="end_date">End Date</label>
-        <input type="date" id="end_date" name="end_date" required>
+      <!-- 2. Query & Export Filter Card -->
+      <section class="card" aria-labelledby="filterHeading">
+        <div class="card-header">
+          <div>
+            <h2 id="filterHeading" class="card-title">⚡ Abfrage &amp; Zeitraum</h2>
+            <p class="card-desc">Zeitraum, Station und RFID-Tag auswählen</p>
+          </div>
+          <button type="button" id="syncMetaBtn" class="btn btn-secondary btn-sm" onclick="loadMetadata()">
+            🔄 Station &amp; RFIDs laden
+          </button>
+        </div>
 
-        <button type="submit">Start</button>
+        <!-- Quick Date Presets -->
+        <div class="field">
+          <div class="label-row">
+            <label>Schnellauswahl Zeitraum</label>
+          </div>
+          <div class="chips" id="presetChips">
+            <button type="button" class="chip" onclick="applyDatePreset('thisMonth', this)">Aktueller Monat</button>
+            <button type="button" class="chip active" onclick="applyDatePreset('lastMonth', this)">Letzter Monat</button>
+            <button type="button" class="chip" onclick="applyDatePreset('lastQuarter', this)">Letztes Quartal</button>
+            <button type="button" class="chip" onclick="applyDatePreset('thisYear', this)">Dieses Jahr</button>
+          </div>
+          <div class="date-grid">
+            <div>
+              <label for="startDate" style="display:block; margin-bottom:0.25rem; font-size:0.76rem; color:var(--text-muted);">Von</label>
+              <input type="date" id="startDate" required onchange="clearActivePreset()">
+            </div>
+            <div>
+              <label for="endDate" style="display:block; margin-bottom:0.25rem; font-size:0.76rem; color:var(--text-muted);">Bis (einschl.)</label>
+              <input type="date" id="endDate" required onchange="clearActivePreset()">
+            </div>
+          </div>
+        </div>
+
+        <!-- ChargePoint & Connector -->
+        <div class="date-grid field" id="cpRow" style="display: none;">
+          <div>
+            <label for="cpSelect" style="display:block; margin-bottom:0.3rem;">Ladestation</label>
+            <select id="cpSelect" onchange="onChargePointChange()"></select>
+          </div>
+          <div>
+            <label for="connectorSelect" style="display:block; margin-bottom:0.3rem;">Anschluss</label>
+            <select id="connectorSelect">
+              <option value="all">Alle Anschlüsse</option>
+              <option value="1">Anschluss 1</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- RFID Filter -->
+        <div class="field">
+          <div class="label-row">
+            <label for="rfidInput">RFID-Tag</label>
+            <span style="font-size:0.74rem; color:var(--text-muted);">Leer lassen = alle Tags</span>
+          </div>
+          <input
+            type="text"
+            id="rfidInput"
+            placeholder="Alle RFID-Tags (oder Tag eingeben / wählen)"
+            oninput="syncRfidChips()"
+          >
+          <div id="rfidChipsWrap" class="chips" style="margin-top: 0.5rem; margin-bottom: 0; display: none;"></div>
+        </div>
+
+        <div class="action-row">
+          <button type="button" id="previewBtn" class="btn btn-secondary" onclick="loadSessionsPreview()">
+            🔍 Vorschau
+          </button>
+          <button type="button" id="exportBtn" class="btn btn-primary" onclick="downloadExcel()">
+            📥 Excel (.xlsx)
+          </button>
+        </div>
+      </section>
+    </div>
+
+    <!-- Right Column: Live Summary & Preview Table -->
+    <section class="card" aria-labelledby="previewHeading">
+      <div class="card-header">
+        <div>
+          <h2 id="previewHeading" class="card-title">📊 Ladevorgänge &amp; Kostenübersicht</h2>
+          <p class="card-desc" id="previewSubtitle">Änderungen am Strompreis aktualisieren die Kosten sofort live.</p>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-box">
+          <div class="kpi-label">Ladevorgänge</div>
+          <div class="kpi-value" id="kpiCount">–</div>
+        </div>
+        <div class="kpi-box">
+          <div class="kpi-label">Gesamtverbrauch</div>
+          <div class="kpi-value" id="kpiKwh">–</div>
+        </div>
+        <div class="kpi-box highlight">
+          <div class="kpi-label">Gesamtkosten</div>
+          <div class="kpi-value" id="kpiCost">–</div>
+        </div>
+      </div>
+
+      <div id="tableContainer">
+        <div class="empty-state">
+          <strong>Noch keine Ladevorgänge geladen</strong>
+          <p>Wähle links Zeitraum &amp; optional einen RFID-Tag und klicke auf <b>Vorschau</b> oder direkt auf <b>Excel (.xlsx)</b>.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Connection & API Settings Modal -->
+  <div id="connModalBackdrop" class="modal-backdrop" onclick="if(event.target===this) closeConnModal()">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="connModalTitle">
+      <div class="modal-header">
+        <h2 id="connModalTitle">🔐 Verbindung &amp; API-Token</h2>
+        <button type="button" class="icon-btn" onclick="closeConnModal()" aria-label="Schließen">✕</button>
+      </div>
+
+      <form id="connForm" onsubmit="saveConnection(event)">
+        <div class="modal-body">
+          <div id="connAlert" class="alert"></div>
+
+          <div class="field">
+            <div class="label-row">
+              <label for="cfgEmail">Charge Amps E-Mail</label>
+            </div>
+            <input
+              type="email"
+              id="cfgEmail"
+              value="{{ connection.email }}"
+              placeholder="name@beispiel.de"
+              required
+            >
+          </div>
+
+          <div class="field">
+            <div class="label-row">
+              <label for="cfgPassword">Passwort</label>
+              <span id="pwdSavedBadge" class="hint-badge {{ 'saved' if connection.has_password else '' }}">
+                {{ 'Gespeichert' if connection.has_password else 'Erforderlich' }}
+              </span>
+            </div>
+            <div class="secret-wrap">
+              <input
+                type="password"
+                id="cfgPassword"
+                placeholder="{{ '•••••••• (leer lassen zum Behalten)' if connection.has_password else 'Passwort eingeben' }}"
+              >
+              <button type="button" class="toggle-eye" onclick="toggleSecret('cfgPassword', this)">Zeigen</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="label-row">
+              <label for="cfgApiKey">API-Key / Token</label>
+              <span id="keySavedBadge" class="hint-badge {{ 'saved' if connection.has_api_key else '' }}">
+                {{ connection.masked_api_key if connection.has_api_key else 'Erforderlich' }}
+              </span>
+            </div>
+            <div class="secret-wrap">
+              <input
+                type="password"
+                id="cfgApiKey"
+                placeholder="{{ 'Neuen API-Key eingeben oder leer lassen' if connection.has_api_key else 'Charge Amps API-Key eingeben' }}"
+              >
+              <button type="button" class="toggle-eye" onclick="toggleSecret('cfgApiKey', this)">Zeigen</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="label-row">
+              <label for="cfgBaseUrl">API Base URL</label>
+              <button
+                type="button"
+                class="chip"
+                style="padding: 0.1rem 0.45rem; font-size: 0.72rem;"
+                onclick="document.getElementById('cfgBaseUrl').value='{{ default_base_url }}'"
+              >
+                Standard URL
+              </button>
+            </div>
+            <input
+              type="text"
+              id="cfgBaseUrl"
+              value="{{ connection.base_url }}"
+              placeholder="{{ default_base_url }}"
+              required
+            >
+          </div>
+
+          <div class="info-note">
+            💡 Gespeicherte Passwörter und API-Keys werden verschlüsselt abgelegt. Dein konfigurierter Strompreis bleibt beim Ändern der Verbindung unangetastet.
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" id="testConnBtn" class="btn btn-secondary" onclick="testConnection()">
+            🔌 Verbindung testen
+          </button>
+          <button type="submit" id="saveConnBtn" class="btn btn-primary">
+            Speichern
+          </button>
+        </div>
       </form>
-      <p style="text-align: center; margin-top: 1em;">
-        <a href="/config" style="color: #333; text-decoration: underline;">Configure Connection Settings</a>
-      </p>
     </div>
   </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const state = {
+      savedPrice: {{ price_kwh if price_kwh is not none else 'null' }},
+      isConfigured: {{ 'true' if connection.is_configured else 'false' }},
+      chargepoints: [],
+      rfidTags: [],
+      sessions: [],
+    };
+
+    function formatDateInput(d) {
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, "0");
+      const day = String(d.getDate()).padStart(2, "0");
+      return `${y}-${m}-${day}`;
+    }
+
+    function formatDeNumber(val, decimals = 2) {
+      return Number(val || 0).toLocaleString("de-DE", {
+        minimumFractionDigits: decimals,
+        maximumFractionDigits: decimals,
+      });
+    }
+
+    function formatIsoToDe(isoStr) {
+      if (!isoStr) return "–";
+      const d = new Date(isoStr);
+      if (isNaN(d.getTime())) return isoStr;
+      return d.toLocaleString("de-DE", {
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    }
+
+    function getCurrentPriceCents() {
+      const raw = document.getElementById("priceInput").value.trim().replace(",", ".");
+      const parsed = parseFloat(raw);
+      return isNaN(parsed) || parsed < 0 ? 0 : parsed;
+    }
+
+    function showToast(msg, type = "ok") {
+      const t = document.getElementById("toast");
+      t.textContent = msg;
+      t.className = `toast show ${type}`;
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => {
+        t.classList.remove("show");
+      }, 3400);
+    }
+
+    /* Date Presets */
+    function applyDatePreset(preset, btnEl) {
+      const now = new Date();
+      let start, end;
+      if (preset === "thisMonth") {
+        start = new Date(now.getFullYear(), now.getMonth(), 1);
+        end = now;
+      } else if (preset === "lastMonth") {
+        start = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+        end = new Date(now.getFullYear(), now.getMonth(), 0);
+      } else if (preset === "lastQuarter") {
+        const currentQuarter = Math.floor(now.getMonth() / 3);
+        start = new Date(now.getFullYear(), (currentQuarter - 1) * 3, 1);
+        end = new Date(now.getFullYear(), currentQuarter * 3, 0);
+      } else if (preset === "thisYear") {
+        start = new Date(now.getFullYear(), 0, 1);
+        end = now;
+      }
+      document.getElementById("startDate").value = formatDateInput(start);
+      document.getElementById("endDate").value = formatDateInput(end);
+
+      document.querySelectorAll("#presetChips .chip").forEach(c => c.classList.remove("active"));
+      if (btnEl) btnEl.classList.add("active");
+    }
+
+    function clearActivePreset() {
+      document.querySelectorAll("#presetChips .chip").forEach(c => c.classList.remove("active"));
+    }
+
+    /* Independent Price Logic */
+    function onPriceInput() {
+      const cents = getCurrentPriceCents();
+      const eurosPerKwh = cents / 100;
+      document.getElementById("euroEquivalent").textContent = `= ${formatDeNumber(eurosPerKwh, 4)} €/kWh`;
+
+      const hint = document.getElementById("priceDirtyHint");
+      if (state.savedPrice !== null && Math.abs(cents - state.savedPrice) > 0.0001) {
+        hint.textContent = "Abweichend vom gespeicherten Standard";
+      } else {
+        hint.textContent = "Wird direkt für Vorschau & Export genutzt";
+      }
+
+      if (state.sessions.length > 0) {
+        renderSessionsTable();
+      }
+    }
+
+    async function saveDefaultPrice() {
+      const raw = document.getElementById("priceInput").value.trim();
+      const btn = document.getElementById("savePriceBtn");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/config/price", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ price_kwh: raw }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.error || "Fehler beim Speichern des Preises.", "err");
+          return;
+        }
+        state.savedPrice = data.price_kwh;
+        const badge = document.getElementById("savedPriceBadge");
+        badge.textContent = `Standard: ${formatDeNumber(data.price_kwh, 2)} ct`;
+        badge.classList.add("saved");
+        onPriceInput();
+        showToast("Strompreis unabhängig gespeichert.", "ok");
+      } catch (err) {
+        showToast("Netzwerkfehler beim Speichern.", "err");
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    /* Metadata: ChargePoints & RFIDs */
+    async function loadMetadata(silent = false) {
+      if (!state.isConfigured) {
+        if (!silent) openConnModal();
+        return;
+      }
+      const btn = document.getElementById("syncMetaBtn");
+      const oldText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "⏳ Lade...";
+      try {
+        const res = await fetch("/api/metadata", { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) {
+          if (!silent) showToast(data.error || "Metadaten konnten nicht geladen werden.", "err");
+          return;
+        }
+
+        state.chargepoints = data.chargepoints || [];
+        state.rfidTags = data.tags || [];
+
+        renderChargePointSelectors();
+        renderRfidChips();
+
+        if (!silent) {
+          showToast(`${state.chargepoints.length} Station(en), ${state.rfidTags.length} RFID-Tag(s) geladen.`, "ok");
+        }
+      } catch (err) {
+        if (!silent) showToast("Verbindungsfehler beim Laden der Stationen.", "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = oldText;
+      }
+    }
+
+    function renderChargePointSelectors() {
+      const row = document.getElementById("cpRow");
+      const cpSelect = document.getElementById("cpSelect");
+      if (!state.chargepoints.length) {
+        row.style.display = "none";
+        return;
+      }
+      row.style.display = "grid";
+      cpSelect.innerHTML = "";
+      state.chargepoints.forEach(cp => {
+        const opt = document.createElement("option");
+        opt.value = cp.id;
+        opt.textContent = cp.name ? `${cp.name} (${cp.id})` : cp.id;
+        cpSelect.appendChild(opt);
+      });
+      onChargePointChange();
+    }
+
+    function onChargePointChange() {
+      const cpId = document.getElementById("cpSelect").value;
+      const cp = state.chargepoints.find(c => String(c.id) === String(cpId));
+      const connSelect = document.getElementById("connectorSelect");
+      const prev = connSelect.value || "all";
+      connSelect.innerHTML = '<option value="all">Alle Anschlüsse</option>';
+      const connectors = (cp && cp.connectors && cp.connectors.length) ? cp.connectors : [1];
+      connectors.forEach(cid => {
+        const opt = document.createElement("option");
+        opt.value = String(cid);
+        opt.textContent = `Anschluss ${cid}`;
+        connSelect.appendChild(opt);
+      });
+      if ([...connSelect.options].some(o => o.value === prev)) {
+        connSelect.value = prev;
+      }
+    }
+
+    function renderRfidChips() {
+      const wrap = document.getElementById("rfidChipsWrap");
+      wrap.innerHTML = "";
+      if (!state.rfidTags.length) {
+        wrap.style.display = "none";
+        return;
+      }
+      wrap.style.display = "flex";
+
+      const allChip = document.createElement("button");
+      allChip.type = "button";
+      allChip.className = "chip";
+      allChip.dataset.rfid = "";
+      allChip.textContent = "Alle Tags";
+      allChip.onclick = () => selectRfidChip("");
+      wrap.appendChild(allChip);
+
+      state.rfidTags.forEach(tag => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "chip";
+        btn.dataset.rfid = tag;
+        btn.textContent = tag;
+        btn.onclick = () => selectRfidChip(tag);
+        wrap.appendChild(btn);
+      });
+      syncRfidChips();
+    }
+
+    function selectRfidChip(tag) {
+      document.getElementById("rfidInput").value = tag;
+      syncRfidChips();
+    }
+
+    function syncRfidChips() {
+      const current = document.getElementById("rfidInput").value.trim().toLowerCase();
+      document.querySelectorAll("#rfidChipsWrap .chip").forEach(chip => {
+        const chipVal = (chip.dataset.rfid || "").toLowerCase();
+        chip.classList.toggle("active", chipVal === current);
+      });
+    }
+
+    function buildQueryPayload() {
+      return {
+        start_date: document.getElementById("startDate").value,
+        end_date: document.getElementById("endDate").value,
+        rfid: document.getElementById("rfidInput").value.trim(),
+        charge_point_id: document.getElementById("cpSelect").value || null,
+        connector_id: document.getElementById("connectorSelect").value || "all",
+        price_kwh: document.getElementById("priceInput").value.trim(),
+      };
+    }
+
+    /* Live Preview */
+    async function loadSessionsPreview() {
+      if (!state.isConfigured) {
+        openConnModal();
+        showToast("Bitte zuerst die API-Verbindung einrichten.", "err");
+        return;
+      }
+      const payload = buildQueryPayload();
+      if (!payload.start_date || !payload.end_date) {
+        showToast("Bitte Start- und Enddatum auswählen.", "err");
+        return;
+      }
+
+      const btn = document.getElementById("previewBtn");
+      btn.disabled = true;
+      btn.textContent = "⏳ Lade...";
+      try {
+        const res = await fetch("/api/sessions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.error || "Fehler beim Abrufen der Ladevorgänge.", "err");
+          return;
+        }
+        state.sessions = data.sessions || [];
+        renderSessionsTable();
+        showToast(`${state.sessions.length} Ladevorgänge geladen.`, "ok");
+      } catch (err) {
+        showToast("Netzwerkfehler beim Abrufen der Ladevorgänge.", "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "🔍 Vorschau";
+      }
+    }
+
+    function renderSessionsTable() {
+      const container = document.getElementById("tableContainer");
+      const priceCents = getCurrentPriceCents();
+
+      if (!state.sessions.length) {
+        document.getElementById("kpiCount").textContent = "0";
+        document.getElementById("kpiKwh").textContent = "0,000 kWh";
+        document.getElementById("kpiCost").textContent = "0,00 €";
+        container.innerHTML = `
+          <div class="empty-state">
+            <strong>Keine Ladevorgänge im gewählten Zeitraum gefunden</strong>
+            <p>Prüfe den gewählten Zeitraum, Anschluss oder RFID-Filter.</p>
+          </div>
+        `;
+        return;
+      }
+
+      let totalKwh = 0;
+      let rowsHtml = "";
+      state.sessions.forEach((s, idx) => {
+        const kwh = Number(s.kwh || 0);
+        totalKwh += kwh;
+        const costEur = (kwh * priceCents) / 100;
+        rowsHtml += `
+          <tr>
+            <td>${idx + 1}</td>
+            <td>${formatIsoToDe(s.start_time)}</td>
+            <td>${s.end_time ? formatIsoToDe(s.end_time) : "Aktiv"}</td>
+            <td>#${s.connector_id}</td>
+            <td><span class="rfid-mono">${escapeHtml(s.rfid)}</span></td>
+            <td class="num">${formatDeNumber(kwh, 3)} kWh</td>
+            <td class="num"><strong>${formatDeNumber(costEur, 2)} €</strong></td>
+          </tr>
+        `;
+      });
+
+      const totalCost = (totalKwh * priceCents) / 100;
+      document.getElementById("kpiCount").textContent = String(state.sessions.length);
+      document.getElementById("kpiKwh").textContent = `${formatDeNumber(totalKwh, 3)} kWh`;
+      document.getElementById("kpiCost").textContent = `${formatDeNumber(totalCost, 2)} €`;
+
+      container.innerHTML = `
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Nr.</th>
+                <th>Start</th>
+                <th>Ende</th>
+                <th>Anschl.</th>
+                <th>RFID-Tag</th>
+                <th class="num">Verbrauch</th>
+                <th class="num">Kosten (${formatDeNumber(priceCents, 2)} ct)</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    /* Excel Export */
+    async function downloadExcel() {
+      if (!state.isConfigured) {
+        openConnModal();
+        showToast("Bitte zuerst die API-Verbindung einrichten.", "err");
+        return;
+      }
+      const payload = buildQueryPayload();
+      if (!payload.start_date || !payload.end_date) {
+        showToast("Bitte Start- und Enddatum auswählen.", "err");
+        return;
+      }
+
+      const btn = document.getElementById("exportBtn");
+      btn.disabled = true;
+      btn.textContent = "⏳ Erstelle Excel...";
+      try {
+        const res = await fetch("/api/export", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+
+        if (!res.ok) {
+          let errMsg = "Export fehlgeschlagen.";
+          try {
+            const errJson = await res.json();
+            errMsg = errJson.error || errMsg;
+          } catch (_) {}
+          showToast(errMsg, "err");
+          return;
+        }
+
+        const blob = await res.blob();
+        let filename = `ladevorgaenge_${payload.start_date}_bis_${payload.end_date}.xlsx`;
+        const disposition = res.headers.get("Content-Disposition") || "";
+        const match = disposition.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i);
+        if (match && match[1]) {
+          filename = decodeURIComponent(match[1]);
+        }
+
+        const url = window.URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.URL.revokeObjectURL(url);
+        showToast("Excel-Datei erfolgreich heruntergeladen.", "ok");
+      } catch (err) {
+        showToast("Netzwerkfehler beim Excel-Export.", "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "📥 Excel (.xlsx)";
+      }
+    }
+
+    /* Connection Modal Logic */
+    function openConnModal() {
+      document.getElementById("connAlert").className = "alert";
+      document.getElementById("connModalBackdrop").classList.add("open");
+    }
+
+    function closeConnModal() {
+      document.getElementById("connModalBackdrop").classList.remove("open");
+    }
+
+    function toggleSecret(inputId, btn) {
+      const inp = document.getElementById(inputId);
+      const isPwd = inp.type === "password";
+      inp.type = isPwd ? "text" : "password";
+      btn.textContent = isPwd ? "Verbergen" : "Zeigen";
+    }
+
+    function setModalAlert(msg, type) {
+      const el = document.getElementById("connAlert");
+      el.textContent = msg;
+      el.className = `alert show ${type}`;
+    }
+
+    async function testConnection() {
+      const btn = document.getElementById("testConnBtn");
+      btn.disabled = true;
+      btn.textContent = "⏳ Teste...";
+      setModalAlert("Verbindung zur Charge Amps API wird geprüft...", "ok");
+
+      try {
+        const res = await fetch("/api/config/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: document.getElementById("cfgEmail").value.trim(),
+            password: document.getElementById("cfgPassword").value,
+            api_key: document.getElementById("cfgApiKey").value.trim(),
+            base_url: document.getElementById("cfgBaseUrl").value.trim(),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          setModalAlert(data.error || "Verbindungstest fehlgeschlagen.", "err");
+          return;
+        }
+        const names = (data.chargepoints || []).map(cp => cp.name || cp.id).join(", ");
+        setModalAlert(
+          `${data.message}${names ? " (" + names + ")" : ""}`,
+          "ok"
+        );
+      } catch (err) {
+        setModalAlert("Netzwerkfehler beim Verbindungstest.", "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "🔌 Verbindung testen";
+      }
+    }
+
+    async function saveConnection(e) {
+      e.preventDefault();
+      const btn = document.getElementById("saveConnBtn");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/config/connection", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: document.getElementById("cfgEmail").value.trim(),
+            password: document.getElementById("cfgPassword").value,
+            api_key: document.getElementById("cfgApiKey").value.trim(),
+            base_url: document.getElementById("cfgBaseUrl").value.trim(),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          setModalAlert(data.error || "Speichern fehlgeschlagen.", "err");
+          return;
+        }
+
+        const conn = data.connection;
+        state.isConfigured = conn.is_configured;
+
+        // Clear sensitive inputs and update badges
+        document.getElementById("cfgPassword").value = "";
+        document.getElementById("cfgApiKey").value = "";
+        if (conn.has_password) {
+          document.getElementById("cfgPassword").placeholder = "•••••••• (leer lassen zum Behalten)";
+          const pb = document.getElementById("pwdSavedBadge");
+          pb.textContent = "Gespeichert";
+          pb.classList.add("saved");
+        }
+        if (conn.has_api_key) {
+          document.getElementById("cfgApiKey").placeholder = "Neuen API-Key eingeben oder leer lassen";
+          const kb = document.getElementById("keySavedBadge");
+          kb.textContent = conn.masked_api_key;
+          kb.classList.add("saved");
+        }
+
+        const pill = document.getElementById("connStatusPill");
+        const pillText = document.getElementById("connStatusText");
+        if (conn.is_configured) {
+          pill.className = "status-pill ok";
+          pillText.textContent = `API bereit (${conn.email})`;
+        } else {
+          pill.className = "status-pill missing";
+          pillText.textContent = "API nicht konfiguriert";
+        }
+
+        closeConnModal();
+        showToast("Verbindungsdaten gespeichert.", "ok");
+        if (conn.is_configured) {
+          loadMetadata(true);
+        }
+      } catch (err) {
+        setModalAlert("Netzwerkfehler beim Speichern.", "err");
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function syncThemeButton() {
+      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+      const btn = document.getElementById("themeToggleBtn");
+      if (btn) {
+        btn.textContent = isDark ? "☀️ Light" : "🌙 Dark";
+      }
+    }
+
+    function toggleTheme() {
+      const current = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+      const next = current === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", next);
+      localStorage.setItem("theme", next);
+      syncThemeButton();
+    }
+
+    document.addEventListener("DOMContentLoaded", () => {
+      syncThemeButton();
+      applyDatePreset("lastMonth", document.querySelector("#presetChips .chip.active"));
+      onPriceInput();
+      if (state.isConfigured) {
+        loadMetadata(true);
+      }
+    });
+  </script>
 </body>
 </html>

@@ -1,4 +1,4 @@
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 import os
 from dotenv import load_dotenv
 
@@ -29,65 +29,100 @@ def datetime_field():
     )
 
 
-# Key generieren
-def generate_key():
+def resolve_config_paths() -> tuple[str, str]:
+    """Resolve paths for (.env, cfg.ini) across Docker (/data) and local runs."""
+    project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    env_path = os.getenv("ENV_PATH")
+
+    if not env_path:
+        if os.path.isdir("/data") and os.access("/data", os.W_OK):
+            env_path = "/data/.env"
+        else:
+            env_path = os.path.join(project_root, ".env")
+
+    cfg_path = os.getenv("CFG_PATH")
+    if not cfg_path:
+        cfg_path = os.path.join(os.path.dirname(os.path.abspath(env_path)), "cfg.ini")
+
+    return env_path, cfg_path
+
+
+def generate_key() -> bytes:
     """Generates a Fernet key for encryption/decryption."""
     return Fernet.generate_key()
 
 
-# encrypt E-Mail
-
-
-def encrypt(email: str, key: bytes) -> str:
-    """Encrypts an email address using the provided key.
-    Args:
-        email (str): The email address to encrypt.
-        key (bytes): The key used for encryption.
-    Returns:
-        str: The encrypted email address.
-    """
+def encrypt(value: str, key: bytes) -> str:
+    """Encrypts a string using the provided Fernet key."""
     fernet = Fernet(key)
-    return fernet.encrypt(email.encode()).decode()
+    return fernet.encrypt(value.encode()).decode()
 
 
-# decrypt E-Mail
 def decrypt(token: str, key: bytes) -> str:
-    """Decrypts an encrypted email address using the provided key.
-    Args:
-        token (str): The encrypted email address to decrypt.
-        key (bytes): The key used for decryption.
-    Returns:
-        str: The decrypted email address.
-    """
+    """Decrypts an encrypted string using the provided Fernet key."""
     fernet = Fernet(key)
     return fernet.decrypt(token.encode()).decode()
 
 
-def get_or_create_encryption_key():
+def decrypt_or_plain(value: str | None, key: bytes) -> str:
+    """Safely decrypts a Fernet token, falling back to plaintext or empty string for None/legacy values."""
+    if value is None:
+        return ""
+    cleaned = value.strip()
+    if not cleaned or cleaned == "None":
+        return ""
+    try:
+        return decrypt(cleaned, key)
+    except (InvalidToken, ValueError, TypeError):
+        return cleaned
+
+
+def parse_price_value(raw_value: str | float | int | None) -> float | None:
+    """Parse a price value (supports comma and dot decimals). Returns None if empty/None."""
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, (int, float)):
+        return float(raw_value)
+    cleaned = str(raw_value).strip()
+    if not cleaned or cleaned == "None":
+        return None
+    normalized = cleaned.replace(",", ".")
+    return float(normalized)
+
+
+def get_or_create_encryption_key(env_path: str | None = None) -> bytes:
     """
-    Get or create an encryption key for email encryption.
-    If the key already exists in the .env file, it will be returned.
+    Get or create an encryption key for credential encryption.
+    If the key already exists in the environment or .env file, it will be returned.
     If not, a new key will be generated and saved to the .env file.
     """
-    env_path = os.getenv("ENV_PATH",
-                         os.path.join(os.path.dirname(__file__), '..', '.env'))
-    load_dotenv(dotenv_path=env_path)
+    resolved_env_path = env_path or resolve_config_paths()[0]
+    load_dotenv(dotenv_path=resolved_env_path)
     key = os.getenv("EMAIL_ENCRYPTION_KEY")
+
+    if not key and os.path.exists(resolved_env_path):
+        with open(resolved_env_path, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("EMAIL_ENCRYPTION_KEY="):
+                    candidate = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    if candidate:
+                        key = candidate
+                        break
 
     if key:
         return key.encode() if isinstance(key, str) else key
 
-    # Generate new key
     key = Fernet.generate_key().decode()
+    env_dir = os.path.dirname(os.path.abspath(resolved_env_path))
+    if env_dir:
+        os.makedirs(env_dir, exist_ok=True)
 
-    # Read existing .env content
-    if os.path.exists(env_path):
-        with open(env_path, "r") as f:
+    if os.path.exists(resolved_env_path):
+        with open(resolved_env_path, "r", encoding="utf-8") as f:
             lines = f.readlines()
     else:
         lines = []
 
-    # Replace or append the key in the lines
     key_written = False
     for i, line in enumerate(lines):
         if line.startswith("EMAIL_ENCRYPTION_KEY="):
@@ -95,11 +130,12 @@ def get_or_create_encryption_key():
             key_written = True
             break
     if not key_written:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
         lines.append(f"EMAIL_ENCRYPTION_KEY={key}\n")
 
-    # Write updated lines to .env
-    with open(env_path, "w") as f:
+    with open(resolved_env_path, "w", encoding="utf-8") as f:
         f.writelines(lines)
 
-    print("🔐 New EMAIL_ENCRYPTION_KEY generated and saved to .env")
-    return key.encode() if isinstance(key, str) else key
+    os.environ["EMAIL_ENCRYPTION_KEY"] = key
+    return key.encode()

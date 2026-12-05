@@ -1,0 +1,16 @@
+.git
+.github
+.vscode
+__pycache__
+*.py[cod]
+.DS_Store
+.env
+venv
+.venv
+env
+charge-amps
+data
+config
+output
+mycfg.ini
+*.log

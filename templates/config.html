@@ -1,81 +1,451 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="de">
 <head>
   <meta charset="UTF-8">
-  <title>Create Config File</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Konfiguration – Charge Amps Extractor</title>
+  <link rel="icon" type="image/png" href="/static/logo.png">
+  <script>
+    (function () {
+      const saved = localStorage.getItem("theme");
+      const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
+    })();
+  </script>
   <style>
-    body {
-      font-family: Arial, sans-serif;
-      padding: 2em;
-      background-color: #f2f2f2;
+    :root {
+      color-scheme: light;
+      --bg: #f4f7f9;
+      --surface: #ffffff;
+      --surface-subtle: #f8fafc;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-muted: #64748b;
+      --primary: #0f766e;
+      --primary-hover: #115e59;
+      --primary-soft: #f0fdfa;
+      --primary-border: #99f6e4;
+      --success: #15803d;
+      --success-bg: #dcfce7;
+      --success-border: #bbf7d0;
+      --danger: #b91c1c;
+      --danger-bg: #fee2e2;
+      --danger-border: #fecaca;
+      --radius: 12px;
+      --radius-sm: 8px;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
     }
 
-    .container {
-      max-width: 400px;
+    [data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-subtle: #1e293b;
+      --border: #1f2937;
+      --border-strong: #334155;
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --primary: #14b8a6;
+      --primary-hover: #0d9488;
+      --primary-soft: rgba(20, 184, 166, 0.14);
+      --primary-border: rgba(45, 212, 191, 0.32);
+      --success: #4ade80;
+      --success-bg: rgba(34, 197, 94, 0.14);
+      --success-border: rgba(74, 222, 128, 0.28);
+      --danger: #f87171;
+      --danger-bg: rgba(239, 68, 68, 0.16);
+      --danger-border: rgba(248, 113, 113, 0.3);
+      --shadow: 0 1px 3px rgba(0, 0, 0, 0.35), 0 1px 2px rgba(0, 0, 0, 0.25);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+
+    .topbar {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      max-width: 960px;
       margin: 0 auto;
-      background-color: white;
-      padding: 2em;
-      border-radius: 10px;
-      box-shadow: 0 0 10px rgba(0,0,0,0.1);
+      padding: 0.85rem 1.5rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.7rem;
+      text-decoration: none;
+      color: inherit;
+    }
+
+    .brand img { height: 32px; border-radius: 6px; }
+    .brand h1 { margin: 0; font-size: 1.02rem; }
+
+    .container {
+      max-width: 960px;
+      margin: 1.75rem auto 3rem;
+      padding: 0 1.5rem;
+      display: grid;
+      grid-template-columns: 1.3fr 0.9fr;
+      gap: 1.25rem;
+      align-items: start;
+    }
+
+    @media (max-width: 820px) {
+      .container { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 1.35rem;
+    }
+
+    .card h2 {
+      margin: 0 0 0.25rem;
+      font-size: 1rem;
+    }
+
+    .card p.sub {
+      margin: 0 0 1.15rem;
+      font-size: 0.82rem;
+      color: var(--text-muted);
+    }
+
+    .field { margin-bottom: 0.95rem; }
+
+    .label-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 0.35rem;
     }
 
     label {
-      display: block;
-      margin-top: 1em;
+      font-size: 0.82rem;
+      font-weight: 600;
     }
 
-    input[type="text"], input[type="password"] {
-      width: 100%;
-      padding: 0.6em;
-      margin-top: 0.3em;
+    .badge {
+      font-size: 0.73rem;
+      padding: 0.12rem 0.5rem;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
     }
 
-    button {
-      margin-top: 2em;
+    .badge.saved {
+      background: var(--primary-soft);
+      border-color: var(--primary-border);
+      color: var(--primary);
+    }
+
+    input {
       width: 100%;
-      padding: 0.8em;
-      background-color: #4CAF50;
-      color: white;
+      padding: 0.58rem 0.75rem;
+      font-size: 0.9rem;
+      font-family: inherit;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+    }
+
+    input:focus {
+      outline: none;
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.14);
+    }
+
+    .secret-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .secret-wrap input { padding-right: 4.5rem; }
+
+    .toggle-eye {
+      position: absolute;
+      right: 0.45rem;
+      background: none;
       border: none;
-      border-radius: 5px;
+      color: var(--text-muted);
       cursor: pointer;
+      font-size: 0.76rem;
+      font-weight: 600;
+      padding: 0.25rem 0.4rem;
     }
 
-    button:hover {
-      background-color: #45a049;
+    .btn-row {
+      display: flex;
+      gap: 0.6rem;
+      justify-content: flex-end;
+      margin-top: 1.15rem;
     }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.4rem;
+      padding: 0.6rem 0.95rem;
+      font-size: 0.86rem;
+      font-weight: 600;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      cursor: pointer;
+      text-decoration: none;
+    }
+
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover { background: var(--primary-hover); }
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--text);
+      border-color: var(--border-strong);
+    }
+    .btn-secondary:hover { background: var(--surface-subtle); }
+
+    .alert {
+      padding: 0.65rem 0.85rem;
+      border-radius: var(--radius-sm);
+      font-size: 0.82rem;
+      margin-bottom: 1rem;
+      display: none;
+    }
+    .alert.show { display: block; }
+    .alert.ok { background: var(--success-bg); color: var(--success); border: 1px solid var(--success-border); }
+    .alert.err { background: var(--danger-bg); color: var(--danger); border: 1px solid var(--danger-border); }
   </style>
 </head>
 <body>
-  <div class="container">
-    {% if success %}
-      <h2>Configuration Saved</h2>
-      <p>Your configuration file was generated successfully.</p>
-    {% else %}
-      <h2>Create Configuration File</h2>
-      <form method="POST" action="/generate_cfg">
-        <label for="email">Email</label>
-        <input type="text" id="email" name="email" required>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="/" class="brand">
+        <img src="/static/logo.png" alt="Logo" onerror="this.style.display='none'">
+        <h1>Charge Amps – Einstellungen</h1>
+      </a>
+      <div style="display:flex; gap:0.6rem; align-items:center;">
+        <button type="button" id="themeToggleBtn" class="btn btn-secondary" onclick="toggleTheme()">🌙 Dark</button>
+        <a href="/" class="btn btn-secondary">← Zurück zum Dashboard</a>
+      </div>
+    </div>
+  </header>
 
-        <label for="password">Password</label>
-        <input type="password" id="password" name="password" required>
+  <main class="container">
+    <!-- Card 1: Connection & API Token -->
+    <section class="card">
+      <h2>🔐 Verbindung &amp; API-Token</h2>
+      <p class="sub">Zugangsdaten für die Charge Amps Cloud API (unabhängig vom Strompreis).</p>
 
-        <label for="api_key">API Key</label>
-        <input type="text" id="api_key" name="api_key" required>
+      <div id="connMsg" class="alert {{ 'show ok' if success else '' }}">
+        {% if success %}Einstellungen wurden erfolgreich gespeichert.{% endif %}
+      </div>
 
-        <label for="base_url">Base URL</label>
-        <input type="text" id="base_url" name="base_url" placeholder="https://eapi.charge.space" required>
+      <form onsubmit="saveConn(event)">
+        <div class="field">
+          <div class="label-row">
+            <label for="email">E-Mail-Adresse</label>
+          </div>
+          <input type="email" id="email" value="{{ connection.email }}" required placeholder="name@beispiel.de">
+        </div>
 
-        <label for="price_kwh">Price per kWh (in cents)</label>
-        <input type="text" id="price_kwh" name="price_kwh" placeholder="e.g. 30" required>
+        <div class="field">
+          <div class="label-row">
+            <label for="password">Passwort</label>
+            <span id="pwdBadge" class="badge {{ 'saved' if connection.has_password else '' }}">
+              {{ 'Gespeichert' if connection.has_password else 'Erforderlich' }}
+            </span>
+          </div>
+          <div class="secret-wrap">
+            <input
+              type="password"
+              id="password"
+              placeholder="{{ '•••••••• (leer lassen zum Behalten)' if connection.has_password else 'Passwort eingeben' }}"
+            >
+            <button type="button" class="toggle-eye" onclick="toggleVis('password', this)">Zeigen</button>
+          </div>
+        </div>
 
-        <button type="submit">Generate cfg.ini</button>
+        <div class="field">
+          <div class="label-row">
+            <label for="api_key">API-Key / Token</label>
+            <span id="keyBadge" class="badge {{ 'saved' if connection.has_api_key else '' }}">
+              {{ connection.masked_api_key if connection.has_api_key else 'Erforderlich' }}
+            </span>
+          </div>
+          <div class="secret-wrap">
+            <input
+              type="password"
+              id="api_key"
+              placeholder="{{ 'Neuen API-Key eingeben oder leer lassen' if connection.has_api_key else 'API-Key eingeben' }}"
+            >
+            <button type="button" class="toggle-eye" onclick="toggleVis('api_key', this)">Zeigen</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="label-row">
+            <label for="base_url">API Base URL</label>
+          </div>
+          <input type="text" id="base_url" value="{{ connection.base_url }}" required placeholder="{{ default_base_url }}">
+        </div>
+
+        <div class="btn-row">
+          <button type="button" id="testBtn" class="btn btn-secondary" onclick="testConn()">🔌 Verbindung testen</button>
+          <button type="submit" id="saveConnBtn" class="btn btn-primary">Verbindung speichern</button>
+        </div>
       </form>
-    {% endif %}
+    </section>
 
-    <form action="/" method="get" style="margin-top: 1em;">
-      <button type="submit" style="background-color: #007BFF;">Back to Home</button>
-    </form>
-  </div>
+    <!-- Card 2: Independent Price Config -->
+    <section class="card">
+      <h2>💶 Strompreis (Standardtarif)</h2>
+      <p class="sub">Kann jederzeit separat angepasst werden, ohne API-Daten neu einzugeben.</p>
+
+      <div id="priceMsg" class="alert"></div>
+
+      <form onsubmit="savePrice(event)">
+        <div class="field">
+          <div class="label-row">
+            <label for="price_kwh">Preis pro kWh (in Cent)</label>
+            <span id="euroHint" class="badge saved">ct/kWh</span>
+          </div>
+          <input
+            type="text"
+            inputmode="decimal"
+            id="price_kwh"
+            value="{{ ('%.4f'|format(price_kwh)).rstrip('0').rstrip('.')|replace('.', ',') if price_kwh is not none else '' }}"
+            placeholder="z.B. 27,43"
+            oninput="updateEuro()"
+            required
+          >
+        </div>
+
+        <div class="btn-row">
+          <button type="submit" class="btn btn-primary" style="width: 100%;">Strompreis separat speichern</button>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <script>
+    function toggleVis(id, btn) {
+      const el = document.getElementById(id);
+      const isPwd = el.type === "password";
+      el.type = isPwd ? "text" : "password";
+      btn.textContent = isPwd ? "Verbergen" : "Zeigen";
+    }
+
+    function showMsg(id, text, type) {
+      const el = document.getElementById(id);
+      el.textContent = text;
+      el.className = `alert show ${type}`;
+    }
+
+    function updateEuro() {
+      const val = parseFloat(document.getElementById("price_kwh").value.replace(",", "."));
+      const hint = document.getElementById("euroHint");
+      if (!isNaN(val) && val >= 0) {
+        hint.textContent = `= ${(val / 100).toLocaleString("de-DE", { minimumFractionDigits: 4, maximumFractionDigits: 4 })} €/kWh`;
+      } else {
+        hint.textContent = "ct/kWh";
+      }
+    }
+
+    async function testConn() {
+      const btn = document.getElementById("testBtn");
+      btn.disabled = true;
+      showMsg("connMsg", "Prüfe Verbindung...", "ok");
+      try {
+        const res = await fetch("/api/config/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: document.getElementById("email").value.trim(),
+            password: document.getElementById("password").value,
+            api_key: document.getElementById("api_key").value.trim(),
+            base_url: document.getElementById("base_url").value.trim(),
+          }),
+        });
+        const data = await res.json();
+        showMsg("connMsg", data.ok ? data.message : (data.error || "Test fehlgeschlagen"), data.ok ? "ok" : "err");
+      } catch (_) {
+        showMsg("connMsg", "Netzwerkfehler beim Test.", "err");
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function saveConn(e) {
+      e.preventDefault();
+      const res = await fetch("/api/config/connection", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: document.getElementById("email").value.trim(),
+          password: document.getElementById("password").value,
+          api_key: document.getElementById("api_key").value.trim(),
+          base_url: document.getElementById("base_url").value.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        showMsg("connMsg", data.error || "Fehler beim Speichern.", "err");
+        return;
+      }
+      document.getElementById("password").value = "";
+      document.getElementById("api_key").value = "";
+      document.getElementById("pwdBadge").textContent = "Gespeichert";
+      document.getElementById("pwdBadge").classList.add("saved");
+      document.getElementById("keyBadge").textContent = data.connection.masked_api_key;
+      document.getElementById("keyBadge").classList.add("saved");
+      showMsg("connMsg", data.message, "ok");
+    }
+
+    async function savePrice(e) {
+      e.preventDefault();
+      const res = await fetch("/api/config/price", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ price_kwh: document.getElementById("price_kwh").value.trim() }),
+      });
+      const data = await res.json();
+      showMsg("priceMsg", data.ok ? data.message : (data.error || "Fehler beim Speichern."), data.ok ? "ok" : "err");
+    }
+
+    function syncThemeButton() {
+      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+      const btn = document.getElementById("themeToggleBtn");
+      if (btn) btn.textContent = isDark ? "☀️ Light" : "🌙 Dark";
+    }
+
+    function toggleTheme() {
+      const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", next);
+      localStorage.setItem("theme", next);
+      syncThemeButton();
+    }
+
+    syncThemeButton();
+    updateEuro();
+  </script>
 </body>
 </html>

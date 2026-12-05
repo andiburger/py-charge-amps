@@ -1,9 +1,9 @@
 """
 Python client class for charge amps.
-This module holds the connection to the cloud backend and refreshes the connection when needed.
+This module holds the connection to the cloud backend and
+refreshes the connection when needed.
 """
-from aiohttp import ClientResponse, ClientSession
-from aiohttp.web import HTTPException
+from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout
 
 import logging
 import time
@@ -13,9 +13,9 @@ from datetime import datetime
 from urllib.parse import urljoin
 
 from chargeampsdata import (
-    UserStatus, ChargePointConnector, ChargePoint, ChargingSession,
+    UserStatus, ChargePoint, ChargingSession,
     ChargePointSettings, ChargePointConnectorSettings, ChargePointPartner,
-    ChargePointStatus, ChargePointMeasurement, ChargePointConnectorStatus,
+    ChargePointStatus,
     ChargePointScheduleOverrideStatus, ChargePointSchedule, ChargeAmpsUser,
     StartAuth, ChargePointAuth, ChargePointIds)
 
@@ -52,17 +52,20 @@ class User:
               "\nlastname: " + self._lastName + "\nuserstatus: " +
               self._userStatus.name)
 
-    def update_user_info(self, user_info: dict) -> bool:
+    def update_user_info(self, user_info: dict | None) -> bool:
         """Update user information
         :param user_info: dictionary with user information
         :return: True if user information is updated successfully, False otherwise
         """
-        self._userid = user_info["id"]
-        self._firstName = user_info["firstName"]
-        self._lastName = user_info["lastName"]
-        self._mobile = user_info["mobile"]
-        self._rfidTags = user_info["rfidTags"]
-        self._userStatus = UserStatus[user_info["userStatus"]]
+        if not user_info:
+            return False
+        self._userid = user_info.get("id")
+        self._firstName = user_info.get("firstName")
+        self._lastName = user_info.get("lastName")
+        self._mobile = user_info.get("mobile")
+        self._rfidTags = user_info.get("rfidTags") or []
+        status_key = user_info.get("userStatus", "Undef")
+        self._userStatus = UserStatus.__members__.get(status_key, UserStatus.Undef)
         return True
 
 
@@ -82,6 +85,13 @@ class Client:
         self._user = User(username=email, password=password, apiKey=apiKey)
         self._session = Session(api_url, self._user)
         return None
+
+    async def __aenter__(self):
+        await self.init_session()
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.close_session()
 
     async def init_session(self) -> None:
         """Initialize session"""
@@ -265,17 +275,23 @@ class Session:
 
     async def shutdown(self) -> None:
         """Close the session and release resources."""
-        await self._csession.close()
+        if self._csession is not None and not self._csession.closed:
+            await self._csession.close()
 
     async def init_session(self) -> None:
         """Initialize session"""
-        self._csession = ClientSession(raise_for_status=True)
-        await self._get_token()
+        timeout = ClientTimeout(total=25)
+        self._csession = ClientSession(raise_for_status=True, timeout=timeout)
+        try:
+            await self._get_token()
+        except Exception:
+            await self.shutdown()
+            raise
         return None
 
-    def get_user_info(self) -> dict:
+    def get_user_info(self) -> dict | None:
         """Get user information"""
-        if self.__lastresponse["user"]:
+        if self.__lastresponse and "user" in self.__lastresponse:
             return self.__lastresponse["user"]
         return None
 
@@ -305,7 +321,7 @@ class Session:
                     },
                 )
                 self._logger.debug("Refresh successful")
-            except HTTPException:
+            except ClientError:
                 self._logger.warning("Token refresh failed")
                 self._token = None
                 self._refreshToken = None
@@ -325,7 +341,7 @@ class Session:
                     },
                 )
                 self._logger.debug("Login successful")
-            except HTTPException as exc:
+            except ClientError as exc:
                 self._logger.error("Login failed")
                 self._token = None
                 self._refreshToken = None
@@ -410,10 +426,15 @@ class Session:
         """Get all registered RFID tags for a specific charge point.
         :param charge_point_id: ID of the charge point
         :return: list of RFID tags"""
-        charging_sessions = await self.get_chargingsessions(charge_point_id)
         rfid_tags = []
+        if self._user._rfidTags:
+            for tag_entry in self._user._rfidTags:
+                tag_val = tag_entry.get("rfid") if isinstance(tag_entry, dict) else getattr(tag_entry, "rfid", None)
+                if tag_val and tag_val != UNUSED_RFID_SLOT and tag_val not in rfid_tags:
+                    rfid_tags.append(tag_val)
+        charging_sessions = await self.get_chargingsessions(charge_point_id)
         for c_session in charging_sessions:
-            if c_session.rfid not in rfid_tags and c_session.rfid != UNUSED_RFID_SLOT:
+            if c_session.rfid and c_session.rfid not in rfid_tags and c_session.rfid != UNUSED_RFID_SLOT:
                 rfid_tags.append(c_session.rfid)
         return rfid_tags
 
@@ -576,7 +597,7 @@ class Session:
         response = await self._get(request_uri)
         payload = await response.json()
         res = []
-        for session in await response.json():
+        for session in payload:
             res.append(ChargePointSchedule.from_dict(session))
         return res
 
@@ -678,8 +699,8 @@ class Session:
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/schedules"
         await self._put(request_uri, json=payload)
 
-    async def register(self, charge_point_id: str,
-                       chrg_point_auth: ChargePointAuth) -> None:
+    async def unregister(self, charge_point_id: str,
+                         chrg_point_auth: ChargePointAuth) -> None:
         """Unregister chargepoint from user
         :param charge_point_id: ID of the charge point
         :param chrg_point_auth: ChargePointAuth object

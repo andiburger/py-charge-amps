@@ -165,3 +165,7 @@ cython_debug/
 # application specific
 mycfg.ini
 ~$*.xlsx
+data/
+config/
+charge-amps/
+.vscode/
