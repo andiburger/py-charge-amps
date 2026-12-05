@@ -2,9 +2,13 @@
 <html lang="{{ current_lang }}">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#0f766e">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <title>{{ t['app_title'] }}</title>
   <link rel="icon" type="image/png" href="/static/logo.png">
+  <link rel="apple-touch-icon" href="/static/logo.png">
   <script>
     (function () {
       const savedTheme = localStorage.getItem("theme");
@@ -77,15 +81,28 @@
 
     * {
       box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html {
+      -webkit-text-size-adjust: 100%;
     }
 
     body {
       margin: 0;
+      padding-left: env(safe-area-inset-left);
+      padding-right: env(safe-area-inset-right);
+      padding-bottom: env(safe-area-inset-bottom);
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
       background-color: var(--bg);
       color: var(--text);
       line-height: 1.5;
       font-variant-numeric: tabular-nums;
+      overflow-x: hidden;
+    }
+
+    button, select, input, a {
+      touch-action: manipulation;
     }
 
     .topbar {
@@ -157,6 +174,14 @@
       font-size: 0.8rem;
       font-weight: 600;
       border: 1px solid transparent;
+      max-width: 100%;
+    }
+
+    #connStatusText {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 240px;
     }
 
     .status-pill.ok {
@@ -277,6 +302,8 @@
     input[type="number"],
     select {
       width: 100%;
+      min-width: 0;
+      max-width: 100%;
       padding: 0.58rem 0.75rem;
       font-size: 0.9rem;
       font-family: inherit;
@@ -285,6 +312,11 @@
       border: 1px solid var(--border-strong);
       border-radius: var(--radius-sm);
       transition: border-color 0.15s, box-shadow 0.15s;
+    }
+
+    select option {
+      background-color: var(--surface);
+      color: var(--text);
     }
 
     input:focus,
@@ -579,6 +611,9 @@
       background: var(--surface);
       width: 100%;
       max-width: 480px;
+      max-height: calc(100dvh - 2rem);
+      display: flex;
+      flex-direction: column;
       border-radius: var(--radius);
       box-shadow: var(--shadow-lg);
       border: 1px solid var(--border);
@@ -597,6 +632,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      flex-shrink: 0;
     }
 
     .modal-header h2 {
@@ -604,8 +640,18 @@
       font-size: 1.02rem;
     }
 
+    #connForm {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      flex: 1;
+    }
+
     .modal-body {
       padding: 1.25rem 1.35rem;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      flex: 1;
     }
 
     .modal-footer {
@@ -616,6 +662,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 0.6rem;
+      flex-shrink: 0;
     }
 
     .icon-btn {
@@ -728,6 +775,224 @@
     .toast.ok {
       background: var(--primary);
     }
+
+    /* Smartphone & Touch Optimizations */
+    @media (max-width: 640px) {
+      .topbar-inner {
+        padding: 0.65rem 0.95rem;
+        gap: 0.55rem;
+      }
+
+      .brand img {
+        height: 28px;
+      }
+
+      .brand-title {
+        font-size: 0.96rem;
+      }
+
+      .brand-sub {
+        display: none;
+      }
+
+      .topbar-actions {
+        width: 100%;
+        justify-content: space-between;
+        gap: 0.4rem;
+      }
+
+      .status-pill {
+        padding: 0.28rem 0.6rem;
+        font-size: 0.75rem;
+        flex: 1;
+        min-width: 0;
+      }
+
+      #connStatusText {
+        max-width: 100%;
+      }
+
+      .main {
+        margin: 0.85rem auto 2rem;
+        padding: 0 0.85rem;
+        gap: 0.9rem;
+      }
+
+      .stack {
+        gap: 0.9rem;
+      }
+
+      .card {
+        padding: 1rem;
+      }
+
+      .card-header {
+        flex-wrap: wrap;
+        gap: 0.5rem;
+      }
+
+      /* Prevent iOS Safari auto-zoom on focus (requires >= 16px) & comfortable 44px touch targets */
+      input[type="text"],
+      input[type="email"],
+      input[type="password"],
+      input[type="date"],
+      input[type="number"],
+      select {
+        font-size: 16px !important;
+        min-height: 44px;
+        padding: 0.55rem 0.7rem;
+      }
+
+      .lang-select {
+        font-size: 0.82rem !important;
+        min-height: 36px;
+        padding: 0.3rem 0.5rem !important;
+      }
+
+      .btn {
+        min-height: 44px;
+      }
+
+      .btn-sm {
+        min-height: 38px;
+      }
+
+      .topbar-actions .btn-sm {
+        min-height: 36px;
+        padding: 0.35rem 0.58rem;
+        font-size: 0.78rem;
+      }
+
+      .chip {
+        padding: 0.4rem 0.72rem;
+        font-size: 0.8rem;
+      }
+
+      .input-group {
+        flex-direction: column;
+      }
+
+      .date-grid {
+        grid-template-columns: 1fr;
+        gap: 0.55rem;
+      }
+
+      .action-row {
+        grid-template-columns: 1fr 1fr;
+      }
+
+      /* Compact 2 + 1 KPI layout on smartphones */
+      .kpi-grid {
+        grid-template-columns: 1fr 1fr;
+        gap: 0.6rem;
+      }
+
+      .kpi-box {
+        padding: 0.7rem 0.8rem;
+      }
+
+      .kpi-box.highlight {
+        grid-column: 1 / -1;
+      }
+
+      .kpi-value {
+        font-size: 1.18rem;
+      }
+
+      /* Transform wide 7-col table into stacked mobile session cards */
+      .table-wrap {
+        border: none;
+        max-height: none;
+        overflow: visible;
+      }
+
+      table, thead, tbody, th, td, tr {
+        display: block;
+      }
+
+      thead {
+        display: none;
+      }
+
+      tbody tr {
+        background: var(--surface-subtle);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        padding: 0.65rem 0.8rem;
+        margin-bottom: 0.6rem;
+      }
+
+      tbody tr:last-child {
+        margin-bottom: 0;
+      }
+
+      tbody td {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        padding: 0.28rem 0;
+        border-bottom: 1px solid var(--border);
+        text-align: right !important;
+        white-space: normal;
+        word-break: break-word;
+      }
+
+      tbody td:last-child {
+        border-bottom: none;
+        padding-top: 0.42rem;
+      }
+
+      tbody td::before {
+        content: attr(data-label);
+        font-size: 0.76rem;
+        font-weight: 600;
+        color: var(--text-muted);
+        text-align: left;
+        flex-shrink: 0;
+      }
+
+      /* Native bottom-sheet modal on phones */
+      .modal-backdrop {
+        align-items: flex-end;
+        padding: 0;
+      }
+
+      .modal {
+        max-width: 100%;
+        max-height: 92dvh;
+        border-radius: 16px 16px 0 0;
+        border-bottom: none;
+      }
+
+      .modal-header,
+      .modal-body {
+        padding-left: 1.05rem;
+        padding-right: 1.05rem;
+      }
+
+      .modal-footer {
+        padding: 0.85rem 1.05rem calc(0.85rem + env(safe-area-inset-bottom));
+      }
+
+      .modal-footer .btn {
+        flex: 1;
+      }
+
+      .toast {
+        left: 0.85rem;
+        right: 0.85rem;
+        bottom: calc(0.85rem + env(safe-area-inset-bottom));
+        max-width: none;
+        text-align: center;
+      }
+    }
+
+    @media (max-width: 380px) {
+      .action-row {
+        grid-template-columns: 1fr;
+      }
+    }
   </style>
 </head>
 <body>
@@ -754,9 +1019,9 @@
         </span>
 
         <select id="langSelect" class="lang-select" aria-label="Language" onchange="changeLanguage(this.value)">
-          <option value="de" {{ 'selected' if current_lang == 'de' else '' }}>🇩🇪 DE</option>
-          <option value="en" {{ 'selected' if current_lang == 'en' else '' }}>🇬🇧 EN</option>
-          <option value="sv" {{ 'selected' if current_lang == 'sv' else '' }}>🇸🇪 SV</option>
+          <option value="de" {{ 'selected' if current_lang == 'de' else '' }}>🌐 DE</option>
+          <option value="en" {{ 'selected' if current_lang == 'en' else '' }}>🌐 EN</option>
+          <option value="sv" {{ 'selected' if current_lang == 'sv' else '' }}>🌐 SV</option>
         </select>
 
         <button type="button" id="themeToggleBtn" class="btn btn-secondary btn-sm" onclick="toggleTheme()">
@@ -1544,6 +1809,7 @@
         return;
       }
 
+      const costColHeader = escapeHtml(tr("col_cost_with_rate", { rate: formatNumber(priceCents, 2) }));
       let totalKwh = 0;
       let rowsHtml = "";
       state.sessions.forEach((s, idx) => {
@@ -1553,13 +1819,13 @@
         const endDisplay = s.end_time ? formatIsoDateTime(s.end_time) : escapeHtml(tr("status_active_session"));
         rowsHtml += `
           <tr>
-            <td>${idx + 1}</td>
-            <td>${escapeHtml(formatIsoDateTime(s.start_time))}</td>
-            <td>${endDisplay}</td>
-            <td>#${escapeHtml(s.connector_id)}</td>
-            <td><span class="rfid-mono">${escapeHtml(formatRfidDisplay(s.rfid))}</span></td>
-            <td class="num">${formatNumber(kwh, 3)} kWh</td>
-            <td class="num"><strong>${formatNumber(costEur, 2)} €</strong></td>
+            <td data-label="${escapeHtml(tr("col_no"))}">${idx + 1}</td>
+            <td data-label="${escapeHtml(tr("col_start"))}">${escapeHtml(formatIsoDateTime(s.start_time))}</td>
+            <td data-label="${escapeHtml(tr("col_end"))}">${endDisplay}</td>
+            <td data-label="${escapeHtml(tr("col_conn_short"))}">#${escapeHtml(s.connector_id)}</td>
+            <td data-label="${escapeHtml(tr("col_rfid"))}"><span class="rfid-mono">${escapeHtml(formatRfidDisplay(s.rfid))}</span></td>
+            <td class="num" data-label="${escapeHtml(tr("col_consumption"))}">${formatNumber(kwh, 3)} kWh</td>
+            <td class="num" data-label="${costColHeader}"><strong>${formatNumber(costEur, 2)} €</strong></td>
           </tr>
         `;
       });
@@ -1568,8 +1834,6 @@
       document.getElementById("kpiCount").textContent = String(state.sessions.length);
       document.getElementById("kpiKwh").textContent = `${formatNumber(totalKwh, 3)} kWh`;
       document.getElementById("kpiCost").textContent = `${formatNumber(totalCost, 2)} €`;
-
-      const costColHeader = escapeHtml(tr("col_cost_with_rate", { rate: formatNumber(priceCents, 2) }));
       container.innerHTML = `
         <div class="table-wrap">
           <table>

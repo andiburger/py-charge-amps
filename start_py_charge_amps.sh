@@ -1,4 +1,5 @@
 #!/bin/bash
+set -e
 
 # === Configuration ===
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -23,11 +24,29 @@ fi
 # === Ensure data directory exists ===
 mkdir -p "$DATA_DIR"
 
+export ENV_PATH="$ENV_FILE"
+export CFG_PATH="$CONFIG_FILE"
+export HOST="${HOST:-0.0.0.0}"
+
+# Auto-select port 5050 if 5000 is already occupied (e.g. macOS AirPlay Receiver)
+if [ -z "${PORT:-}" ]; then
+    if python -c "import socket, sys; s = socket.socket(); sys.exit(0 if s.connect_ex(('127.0.0.1', 5000)) == 0 else 1)" 2>/dev/null; then
+        echo "⚠️  Port 5000 is occupied (e.g. macOS AirPlay); switching to port 5050."
+        export PORT=5050
+    else
+        export PORT=5000
+    fi
+fi
+
 # === Info to user ===
-echo "✅ Launching app..."
+echo "✅ Launching app on http://${HOST}:${PORT} ..."
 echo " - .env path: $ENV_FILE"
 echo " - cfg.ini path: $CONFIG_FILE"
 
-# === Start the app ===
-export ENV_PATH="$ENV_FILE"
-python "$APP_FILE"
+# === Start with production ASGI/WSGI server (Hypercorn) when available ===
+cd "$PROJECT_DIR"
+if command -v hypercorn >/dev/null 2>&1; then
+    exec hypercorn app:app --bind "${HOST}:${PORT}" --access-logfile - --error-logfile -
+else
+    exec python "$APP_FILE"
+fi

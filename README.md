@@ -13,7 +13,8 @@ A modern Flask web application for querying, previewing, and exporting EV chargi
   - Fernet-encrypted credentials stored atomically with `0600` file permissions
   - Full TLS certificate verification (`ca-certificates`), SSRF-safe HTTPS Base URL validation, HTTP security headers (`CSP`, `X-Frame-Options`, `no-store`), and spreadsheet formula-injection protection
 - **Built-in Connection Test:** Verify your Charge Amps API credentials directly from the UI and inspect discovered charge points and connectors.
-- **Modern Dashboard with Dark Mode:**
+- **Modern Mobile-Ready Dashboard with Dark Mode:**
+  - Smartphone-optimized responsive layout (mobile session cards, bottom-sheet settings modal, `44px` touch targets, iOS/Android safe-area & home-screen web-app support)
   - Automatic and toggleable **Dark / Light Mode**
   - **1-Click Date Range Presets** (*Current Month*, *Last Month*, *Last Quarter*, *This Year*)
   - Clickable **RFID Tag Chips** with customizable **RFID Aliases / Friendly Names** (e.g. `9C8BE8DF` → *Company Car*) plus ChargePoint and connector filtering
@@ -24,6 +25,7 @@ A modern Flask web application for querying, previewing, and exporting EV chargi
   - **UTF-8 CSV (`.csv`):** Spreadsheet-ready export with UTF-8 BOM
 - **Production-Ready Container:**
   - Built-in `/healthz` endpoint and Docker `HEALTHCHECK`
+  - Structured stdout logging (`LOG_LEVEL=INFO|DEBUG`) with automatic secret/token/email redaction and Hypercorn access logs
   - Optional HTTP Basic Auth UI protection via `APP_USERNAME` / `APP_PASSWORD`
   - Multi-arch images (`linux/amd64`, `linux/arm64`) published to GitHub Container Registry (`ghcr.io`)
 
@@ -46,6 +48,7 @@ A modern Flask web application for querying, previewing, and exporting EV chargi
          - ENV_PATH=/data/.env
          - CFG_PATH=/data/cfg.ini
          - TZ=Europe/Berlin
+         - LOG_LEVEL=INFO
          # Optional: protect the web UI with HTTP Basic Auth
          # - APP_USERNAME=admin
          # - APP_PASSWORD=change-me
@@ -115,6 +118,15 @@ hypercorn app:app --bind 0.0.0.0:5000
 1. **Set Electricity Price:** Enter your price in `ct/kWh` (e.g., `27.43` or `27,43`) directly on the main dashboard. Click **Save as Default** to persist it independently of your API credentials, or type a one-off price for a single export.
 2. **Configure API Connection:** Click **⚙️ Connection & API** in the top bar, enter your Charge Amps `Email`, `Password`, `API Key`, and `Base URL` (`https://eapi.charge.space`), optionally click **🔌 Test Connection**, and save.
 3. **Preview & Export:** Select a date range, optionally filter by station/connector or click an RFID chip, and click **🔍 Preview** to inspect sessions live or **📥 Excel (.xlsx)** to download the spreadsheet.
+
+---
+
+## Logging & Troubleshooting
+
+Logs are written to `stdout` (including Hypercorn access logs inside Docker) so `docker logs py-charge-amps` shows startup info, upstream API status codes, session counts, and export timings out of the box.
+
+- Set `LOG_LEVEL=DEBUG` (default: `INFO`) for verbose troubleshooting (session opening, token refresh flow, Basic Auth challenges).
+- Passwords, API keys, JWTs, `Bearer` headers, and email addresses are automatically redacted (`***`) before any log line or exception traceback is emitted.
 
 ---
 

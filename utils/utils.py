@@ -13,6 +13,9 @@ from dataclasses_json import config
 from dotenv import load_dotenv
 from marshmallow import fields
 
+from utils.logging_setup import get_logger
+
+log = get_logger("utils")
 MAX_PRICE_CENTS = 100_000.0
 
 
@@ -110,6 +113,7 @@ def decrypt_or_plain(value: str | None, key: bytes) -> str:
     try:
         return decrypt(cleaned, key)
     except (InvalidToken, ValueError, TypeError):
+        log.debug("Value is not a valid Fernet token; treating it as plaintext/legacy")
         return cleaned
 
 
@@ -218,6 +222,11 @@ def get_or_create_encryption_key(env_path: str | None = None) -> bytes:
         return key.encode() if isinstance(key, str) else key
 
     key = Fernet.generate_key().decode()
+    log.warning(
+        "No encryption key found in %s; generating a new one. "
+        "Credentials encrypted with a previous key cannot be decrypted and must be re-entered.",
+        resolved_env_path,
+    )
 
     if os.path.exists(resolved_env_path):
         with open(resolved_env_path, "r", encoding="utf-8") as f:

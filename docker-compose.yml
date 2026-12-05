@@ -12,6 +12,8 @@ services:
       - ENV_PATH=/data/.env
       - CFG_PATH=/data/cfg.ini
       - TZ=Europe/Berlin
+      # Log verbosity: DEBUG, INFO (default), WARNING, ERROR
+      - LOG_LEVEL=INFO
       # Optional: protect the web UI with HTTP Basic Auth
       # - APP_USERNAME=admin
       # - APP_PASSWORD=change-me
@@ -22,3 +24,8 @@ services:
       retries: 3
       start_period: 10s
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

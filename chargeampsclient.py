@@ -5,7 +5,6 @@ refreshes the connection when needed.
 """
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout
 
-import logging
 import os
 import time
 import jwt
@@ -19,6 +18,7 @@ from chargeampsdata import (
     ChargePointStatus,
     ChargePointScheduleOverrideStatus, ChargePointSchedule, ChargeAmpsUser,
     StartAuth, ChargePointAuth, ChargePointIds)
+from utils.logging_setup import get_logger
 
 API_BASE_URL = "https://eapi.charge.space"
 API_VERSION = "v5"
@@ -93,8 +93,7 @@ class Client:
         :param apiKey: API key of the user
         :param api_url: API URL of the charge amps backend
         :param verify_ssl: Whether to verify TLS certificates (defaults to True)"""
-        self._logger = logging.getLogger(__name__).getChild(
-            self.__class__.__name__)
+        self._logger = get_logger("client")
         self._user = User(username=email, password=password, apiKey=apiKey)
         self._session = Session(api_url, self._user, verify_ssl=verify_ssl)
         return None
@@ -275,8 +274,7 @@ class Session:
         :param api_url: API URL of the charge amps backend
         :param user: User object for authentication
         :param verify_ssl: Whether to verify TLS certificates (defaults to True)"""
-        self._logger = logging.getLogger(__name__).getChild(
-            self.__class__.__name__)
+        self._logger = get_logger("session")
         self._token = None
         self._refreshToken = None
         self._headers = {}
@@ -302,9 +300,13 @@ class Session:
         """Initialize session"""
         timeout = ClientTimeout(total=25)
         self._csession = ClientSession(raise_for_status=True, timeout=timeout)
+        self._logger.debug("Opening session to %s (tls_verify=%s)", self._base_url, self._ssl)
         try:
             await self._get_token()
-        except Exception:
+        except Exception as exc:
+            self._logger.warning(
+                "Session init failed against %s: %s", self._base_url, type(exc).__name__
+            )
             await self.shutdown()
             raise
         return None
@@ -341,8 +343,8 @@ class Session:
                     },
                 )
                 self._logger.debug("Refresh successful")
-            except ClientError:
-                self._logger.warning("Token refresh failed")
+            except ClientError as exc:
+                self._logger.warning("Token refresh failed: %s", type(exc).__name__)
                 self._token = None
                 self._refreshToken = None
         else:
@@ -362,7 +364,11 @@ class Session:
                 )
                 self._logger.debug("Login successful")
             except ClientError as exc:
-                self._logger.error("Login failed")
+                self._logger.error(
+                    "Login failed: %s (HTTP %s)",
+                    type(exc).__name__,
+                    getattr(exc, "status", "n/a"),
+                )
                 self._token = None
                 self._refreshToken = None
                 self._token_expire = 0

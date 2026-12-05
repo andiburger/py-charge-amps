@@ -2,9 +2,18 @@ from datetime import datetime
 import hmac
 import os
 import re
+import time
 from aiohttp import ClientError, ClientResponseError
 from dotenv import load_dotenv
-from flask import Flask, Response, jsonify, render_template, request, send_file
+from flask import (
+    Flask,
+    Response,
+    has_request_context,
+    jsonify,
+    render_template,
+    request,
+    send_file,
+)
 
 from chargeampscfgparser import ChargeAmpsCfgParser, DEFAULT_BASE_URL
 from chargeampsclient import Client, UNUSED_RFID_SLOT
@@ -16,6 +25,7 @@ from utils.i18n import (
     normalize_language,
     translate,
 )
+from utils.logging_setup import get_logger, setup_logging
 from utils.utils import (
     get_or_create_encryption_key,
     parse_price_value,
@@ -27,6 +37,17 @@ from xlsxresultwriter import XlsxResult
 
 ENV_PATH, CFG_PATH = resolve_config_paths()
 load_dotenv(ENV_PATH)
+
+setup_logging()
+log = get_logger("app")
+APP_VERSION = os.getenv("APP_VERSION", "dev")
+log.info(
+    "Starting py-charge-amps version=%s env_file=%s cfg_file=%s auth=%s",
+    APP_VERSION,
+    ENV_PATH,
+    CFG_PATH,
+    "enabled" if os.getenv("APP_PASSWORD") else "disabled",
+)
 
 app = Flask(__name__)
 app.config["TEMPLATES_AUTO_RELOAD"] = True
@@ -75,6 +96,12 @@ def _enforce_optional_basic_auth() -> Response | None:
         if user_ok and pass_ok:
             return None
 
+    if auth is not None:
+        log.warning(
+            "Basic auth rejected: ip=%s path=%s", request.remote_addr, request.path
+        )
+    else:
+        log.debug("Basic auth challenge: ip=%s path=%s", request.remote_addr, request.path)
     return Response(
         translate("err_auth_required", DEFAULT_LANGUAGE),
         401,
@@ -116,15 +143,20 @@ def _safe_connection_payload(conn: dict) -> dict:
 
 
 def _format_api_error(exc: Exception, lang: str) -> tuple[str, int]:
+    where = request.path if has_request_context() else "-"
     if isinstance(exc, ClientResponseError):
+        log.warning(
+            "Upstream API error on %s: HTTP %s (%s)", where, exc.status, type(exc).__name__
+        )
         if exc.status in (401, 403):
             return translate("err_auth_failed", lang, status=exc.status), 401
         if exc.status == 404:
             return translate("err_endpoint_not_found", lang), 400
         return translate("err_upstream_api", lang, status=exc.status), 502
     if isinstance(exc, ClientError):
+        log.warning("Upstream connection error on %s: %s: %s", where, type(exc).__name__, exc)
         return translate("err_upstream_connect", lang), 502
-    app.logger.exception("Unhandled error in request")
+    log.exception("Unhandled error on %s", where)
     return translate("err_unexpected", lang), 500
 
 
@@ -298,6 +330,7 @@ def api_save_rfid_alias():
     raw_alias = data.get("alias", "")
     try:
         aliases = cfg.save_rfid_alias(raw_rfid, raw_alias)
+        log.info("RFID alias updated (total aliases=%d)", len(aliases))
         return jsonify({
             "ok": True,
             "rfid_aliases": aliases,
@@ -312,6 +345,7 @@ def api_save_language():
     data = request.get_json(silent=True) or request.form or {}
     raw_lang = data.get("language") or data.get("lang")
     saved_lang = _get_cfg().save_language(raw_lang)
+    log.info("Language preference saved: %s", saved_lang)
     return jsonify({"ok": True, "language": saved_lang})
 
 
@@ -323,6 +357,7 @@ def api_save_price():
     raw_price = data.get("price_kwh")
     try:
         saved = cfg.save_price_kwh(raw_price)
+        log.info("Electricity price saved: %.4f ct/kWh", saved)
         return jsonify({
             "ok": True,
             "price_kwh": saved,
@@ -355,7 +390,8 @@ def api_save_connection():
 
     try:
         validated_url = validate_base_url(raw_base_url)
-    except ValueError:
+    except ValueError as exc:
+        log.info("Base URL rejected on %s: %s", request.path, exc)
         return jsonify({"ok": False, "error": translate("err_invalid_base_url", lang)}), 400
 
     updated = cfg.save_connection_config(
@@ -364,6 +400,11 @@ def api_save_connection():
         api_key=api_key,
         base_url=validated_url,
         key=key,
+    )
+    log.info(
+        "Connection settings saved: base_url=%s configured=%s",
+        updated["base_url"],
+        updated["is_configured"],
     )
     return jsonify({
         "ok": True,
@@ -393,12 +434,14 @@ async def api_test_connection():
 
     try:
         validated_url = validate_base_url(raw_base_url)
-    except ValueError:
+    except ValueError as exc:
+        log.info("Base URL rejected on %s: %s", request.path, exc)
         return jsonify({"ok": False, "error": translate("err_invalid_base_url", lang)}), 400
 
     try:
         async with Client(email, password, api_key, validated_url) as client:
             charge_points = await client.get_chargepoints()
+            log.info("Connection test ok: base_url=%s chargepoints=%d", validated_url, len(charge_points))
             cp_list = [
                 {
                     "id": cp.id,
@@ -519,6 +562,12 @@ async def api_sessions():
                 "start_time": s.start_time.isoformat() if s.start_time else None,
                 "end_time": s.end_time.isoformat() if s.end_time else None,
             })
+        log.info(
+            "Sessions loaded: count=%d total_kwh=%.3f chargepoint=%s",
+            len(items),
+            total_kwh,
+            cp.id,
+        )
         return jsonify({
             "ok": True,
             "chargepoint": {"id": cp.id, "name": cp.name},
@@ -536,6 +585,7 @@ async def api_sessions():
 
 
 async def _run_export(fmt: str):
+    started = time.monotonic()
     data = request.get_json(silent=True) or request.form or {}
     cfg = _get_cfg()
     lang = _resolve_request_lang(cfg, data)
@@ -571,6 +621,13 @@ async def _run_export(fmt: str):
             connector_id=data.get("connector_id"),
         )
         aliases = cfg.get_rfid_aliases()
+        log.info(
+            "Export: format=%s sessions=%d price=%.4f ct/kWh fetch_ms=%d",
+            fmt,
+            len(sessions),
+            price_kwh,
+            int((time.monotonic() - started) * 1000),
+        )
         prefix = translate("xlsx_filename_prefix", lang)
         all_token = translate("xlsx_filename_all", lang)
         to_token = translate("xlsx_filename_to", lang)
@@ -676,7 +733,8 @@ def generate_cfg():
 
     try:
         validated_url = validate_base_url(raw_url)
-    except ValueError:
+    except ValueError as exc:
+        log.info("Base URL rejected on %s: %s", request.path, exc)
         return jsonify({"error": translate("err_invalid_base_url", lang)}), 400
 
     if price_raw:
@@ -710,6 +768,15 @@ def generate_cfg():
 
 
 if __name__ == "__main__":
+    import socket
+
     host = os.getenv("HOST", "127.0.0.1")
     port = int(os.getenv("PORT", "5000"))
+    if "PORT" not in os.environ:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            if sock.connect_ex((host if host != "0.0.0.0" else "127.0.0.1", port)) == 0 or (
+                host == "0.0.0.0" and sock.connect_ex(("localhost", port)) == 0
+            ):
+                log.warning("Port %d is already in use (e.g. macOS AirPlay); switching to 5050", port)
+                port = 5050
     app.run(host=host, port=port, debug=False)

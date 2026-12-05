@@ -2,8 +2,10 @@ import base64
 import configparser
 from datetime import datetime, timezone
 import io
+import logging
 import os
 import stat
+import sys
 import tempfile
 import time
 import unittest
@@ -38,6 +40,13 @@ from chargeampsdata import (
 )
 from utils.cfg_file_generator import prompt_cfg_interactive
 from utils.i18n import SUPPORTED_LANGUAGES, TRANSLATIONS, normalize_language, translate
+from utils.logging_setup import (
+    RedactingFilter,
+    get_logger,
+    redact,
+    resolve_level,
+    setup_logging,
+)
 from utils.utils import (
     atomic_write_text,
     datetime_decoder,
@@ -1115,6 +1124,71 @@ class TestFlaskAppSecurityI18nAndRoutes(unittest.TestCase):
             ).status_code,
             404,
         )
+
+
+class TestLoggingAndRedaction(unittest.TestCase):
+
+    def test_resolve_level_variants(self):
+        self.assertEqual(resolve_level("debug"), logging.DEBUG)
+        self.assertEqual(resolve_level("WARNING"), logging.WARNING)
+        self.assertEqual(resolve_level("10"), 10)
+        self.assertEqual(resolve_level("not_a_real_level"), logging.INFO)
+        with patch.dict(os.environ, {"LOG_LEVEL": "ERROR"}):
+            self.assertEqual(resolve_level(None), logging.ERROR)
+
+    def test_redact_masks_credentials_tokens_and_emails(self):
+        self.assertEqual(redact(""), "")
+        sample_jwt = _make_jwt(600)
+        raw = (
+            f'login email=alice@example.com password="My$ecret123" '
+            f"api_key=tok_987654 Authorization: Bearer {sample_jwt} "
+            f"raw_jwt={sample_jwt} bearer standalone: Bearer abc.def.ghi"
+        )
+        cleaned = redact(raw)
+        self.assertNotIn("alice@example.com", cleaned)
+        self.assertNotIn("My$ecret123", cleaned)
+        self.assertNotIn("tok_987654", cleaned)
+        self.assertNotIn(sample_jwt, cleaned)
+        self.assertNotIn("abc.def.ghi", cleaned)
+        self.assertIn("***", cleaned)
+
+    def test_setup_logging_filter_exception_and_malformed_args(self):
+        buf = io.StringIO()
+        root_log = setup_logging(level="DEBUG", stream=buf)
+        # Idempotent re-call switches stream without duplicating handlers
+        buf2 = io.StringIO()
+        setup_logging(level="DEBUG", stream=buf2)
+        child = get_logger("unit_test")
+
+        child.debug("Connecting user=%s apiKey=%s", "bob@example.org", "super_api_key_99")
+        try:
+            raise RuntimeError("boom password=topsecret token=eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjF9.sig")
+        except RuntimeError:
+            child.exception("Failed for alice@corp.de")
+
+        # Malformed %-format record must not crash RedactingFilter
+        bad_record = logging.LogRecord(
+            name="chargeamps.bad",
+            level=logging.WARNING,
+            pathname=__file__,
+            lineno=1,
+            msg="broken %s %s format password=oops",
+            args=("only_one",),
+            exc_info=None,
+        )
+        self.assertTrue(RedactingFilter().filter(bad_record))
+        self.assertNotIn("oops", bad_record.msg)
+
+        output = buf2.getvalue()
+        self.assertNotIn("bob@example.org", output)
+        self.assertNotIn("super_api_key_99", output)
+        self.assertNotIn("topsecret", output)
+        self.assertNotIn("alice@corp.de", output)
+        self.assertIn("***", output)
+
+        # Restore stdout stream on shared logger
+        setup_logging(level="INFO", stream=sys.stdout)
+        self.assertIsNotNone(root_log)
 
 
 if __name__ == "__main__":

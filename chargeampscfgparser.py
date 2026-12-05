@@ -3,6 +3,7 @@ from io import StringIO
 import os
 import re
 from utils.i18n import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES, normalize_language
+from utils.logging_setup import get_logger
 from utils.utils import (
     atomic_write_text,
     decrypt_or_plain,
@@ -13,6 +14,7 @@ from utils.utils import (
 )
 
 DEFAULT_BASE_URL = "https://eapi.charge.space"
+log = get_logger("config")
 RFID_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
@@ -28,8 +30,13 @@ class ChargeAmpsCfgParser:
         if os.path.exists(self._cfg_path):
             try:
                 self.__config.read(self._cfg_path, encoding="utf-8")
-            except configparser.Error:
+            except configparser.Error as exc:
                 # Recover cleanly if cfg.ini was manually corrupted
+                log.warning(
+                    "Config file %s is unreadable (%s); falling back to defaults",
+                    self._cfg_path,
+                    type(exc).__name__,
+                )
                 self.__config = configparser.RawConfigParser()
                 self.__config.optionxform = str
 
