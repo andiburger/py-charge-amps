@@ -244,7 +244,7 @@ def verify_webauthn_assertion(
         raise ValueError("User presence flag not set.")
 
     new_sign_count = struct.unpack(">I", auth_data[33:37])[0]
-    if stored_sign_count > 0 and new_sign_count <= stored_sign_count:
+    if stored_sign_count > 0 and new_sign_count > 0 and new_sign_count <= stored_sign_count:
         raise ValueError("Signature counter anomaly detected.")
 
     signature_bytes = b64url_decode(signature_b64)
@@ -276,6 +276,11 @@ def hash_password(password: str) -> str:
         "sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS
     )
     return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${b64url_encode(salt)}${b64url_encode(digest)}"
+
+
+def password_version(stored_hash: str | None) -> str:
+    """Derive a short non-reversible session version token bound to the current password hash."""
+    return hashlib.sha256((stored_hash or "").encode("utf-8")).hexdigest()[:12]
 
 
 def verify_password(password: str, stored_hash: str) -> bool:

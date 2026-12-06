@@ -9,7 +9,7 @@ import os
 import time
 import jwt
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urljoin
 
 from chargeampsdata import (
@@ -256,12 +256,15 @@ class Client:
         :return: ChargeAmpsUser object"""
         return await self._session.get_user(user_id=user_id)
 
-    async def get_registered_rfid_tags(self, charge_point_id: str) -> list:
+    async def get_registered_rfid_tags(
+        self, charge_point_id: str, lookback_days: int = 365
+    ) -> list:
         """Get all registered RFID tags for a specific charge point.
         :param charge_point_id: ID of the charge point
+        :param lookback_days: Max history window (days) scanned for ad-hoc RFID tags
         :return: list of RFID tags"""
         return await self._session.get_registered_rfid_tags(
-            charge_point_id=charge_point_id)
+            charge_point_id=charge_point_id, lookback_days=lookback_days)
 
 
 class Session:
@@ -448,9 +451,12 @@ class Session:
             res.append(ChargePoint.from_dict(chargepoint))
         return res
 
-    async def get_registered_rfid_tags(self, charge_point_id: str) -> list:
+    async def get_registered_rfid_tags(
+        self, charge_point_id: str, lookback_days: int = 365
+    ) -> list:
         """Get all registered RFID tags for a specific charge point.
         :param charge_point_id: ID of the charge point
+        :param lookback_days: Max history window (days) scanned for ad-hoc RFID tags
         :return: list of RFID tags"""
         rfid_tags = []
         if self._user._rfidTags:
@@ -458,7 +464,11 @@ class Session:
                 tag_val = tag_entry.get("rfid") if isinstance(tag_entry, dict) else getattr(tag_entry, "rfid", None)
                 if tag_val and tag_val != UNUSED_RFID_SLOT and tag_val not in rfid_tags:
                     rfid_tags.append(tag_val)
-        charging_sessions = await self.get_chargingsessions(charge_point_id)
+        end_dt = datetime.now(timezone.utc)
+        start_dt = end_dt - timedelta(days=max(1, lookback_days))
+        charging_sessions = await self.get_chargingsessions(
+            charge_point_id, start_time=start_dt, end_time=end_dt
+        )
         for c_session in charging_sessions:
             if c_session.rfid and c_session.rfid not in rfid_tags and c_session.rfid != UNUSED_RFID_SLOT:
                 rfid_tags.append(c_session.rfid)

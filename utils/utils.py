@@ -1,11 +1,12 @@
 from dataclasses import field
-from datetime import datetime
+from datetime import datetime, timezone
 import ipaddress
 import math
 import os
 import re
 import tempfile
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ciso8601 import parse_datetime
 from cryptography.fernet import Fernet, InvalidToken
@@ -36,6 +37,26 @@ def datetime_field():
             mm_field=fields.DateTime(format="iso"),
         ),
     )
+
+
+def get_app_timezone():
+    """Return configured `TZ` timezone (e.g. `Europe/Berlin`), falling back to system local timezone."""
+    tz_name = (os.getenv("TZ") or "").strip()
+    if tz_name:
+        try:
+            return ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, KeyError, ValueError):
+            log.warning("Unknown TZ=%r; falling back to system local timezone", tz_name)
+    return datetime.now().astimezone().tzinfo or timezone.utc
+
+
+def to_local_naive(dt: datetime | None) -> datetime | None:
+    """Convert timezone-aware datetime (e.g. UTC from Charge Amps API) to local naive wall-clock time."""
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(get_app_timezone()).replace(tzinfo=None)
+    return dt
 
 
 def resolve_config_paths() -> tuple[str, str]:

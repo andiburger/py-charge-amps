@@ -6,7 +6,7 @@ from io import BytesIO, StringIO
 
 from chargeampsdata import ChargingSession
 from utils.i18n import normalize_language, translate
-from utils.utils import parse_price_value
+from utils.utils import get_app_timezone, parse_price_value, to_local_naive
 from xlsxresultwriter import _sanitize_spreadsheet_text, format_rfid_with_alias
 
 
@@ -45,16 +45,10 @@ class CsvResult:
             kwh = float(s.total_consumption_kwh or 0.0)
             total_kwh += kwh
             cost_eur = (kwh * price_cents) / 100.0
-            start_str = (
-                s.start_time.replace(tzinfo=None).strftime("%Y-%m-%d %H:%M")
-                if s.start_time
-                else "-"
-            )
-            end_str = (
-                s.end_time.replace(tzinfo=None).strftime("%Y-%m-%d %H:%M")
-                if s.end_time
-                else active_label
-            )
+            local_start = to_local_naive(s.start_time)
+            local_end = to_local_naive(s.end_time)
+            start_str = local_start.strftime("%Y-%m-%d %H:%M") if local_start else "-"
+            end_str = local_end.strftime("%Y-%m-%d %H:%M") if local_end else active_label
             display_rfid = _sanitize_spreadsheet_text(
                 format_rfid_with_alias(s.rfid, rfid_aliases)
             )
@@ -206,7 +200,7 @@ class PdfResult:
         draw_text(m + 14, y - 22, translate("pdf_title", lang_code), font="F2", size=15, rgb=(1, 1, 1))
         draw_text(m + 14, y - 37, "Charge Amps Extractor", font="F1", size=9, rgb=(0.82, 0.98, 0.95))
 
-        gen_str = f"{translate('pdf_generated', lang_code)}: {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+        gen_str = f"{translate('pdf_generated', lang_code)}: {datetime.now(get_app_timezone()).strftime('%Y-%m-%d %H:%M')}"
         draw_text(self.PAGE_W - m - 165, y - 22, gen_str, font="F1", size=8.5, rgb=(0.9, 0.99, 0.97))
         if period_start and period_end:
             p_str = f"{period_start.strftime('%Y-%m-%d')} – {period_end.strftime('%Y-%m-%d')}"
@@ -279,8 +273,10 @@ class PdfResult:
 
                 kwh = float(sess.total_consumption_kwh or 0.0)
                 cost = (kwh * price_cents) / 100.0
-                start_s = sess.start_time.replace(tzinfo=None).strftime("%Y-%m-%d %H:%M") if sess.start_time else "-"
-                end_s = sess.end_time.replace(tzinfo=None).strftime("%Y-%m-%d %H:%M") if sess.end_time else active_label
+                local_start = to_local_naive(sess.start_time)
+                local_end = to_local_naive(sess.end_time)
+                start_s = local_start.strftime("%Y-%m-%d %H:%M") if local_start else "-"
+                end_s = local_end.strftime("%Y-%m-%d %H:%M") if local_end else active_label
                 rfid_s = format_rfid_with_alias(sess.rfid, rfid_aliases)[:28]
 
                 vals = [

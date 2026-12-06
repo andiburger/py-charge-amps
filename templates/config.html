@@ -537,6 +537,7 @@
           }),
         });
         const data = await res.json();
+        if (res.status === 401 && data && data.auth_required) { window.location.href = "/login"; return; }
         showMsg("connMsg", data.ok ? data.message : (data.error || tr("msg_network_error")), data.ok ? "ok" : "err");
       } catch (_) {
         showMsg("connMsg", tr("msg_network_error"), "err");
@@ -558,6 +559,7 @@
         }),
       });
       const data = await res.json();
+      if (res.status === 401 && data && data.auth_required) { window.location.href = "/login"; return; }
       if (!res.ok || !data.ok) {
         showMsg("connMsg", data.error || tr("msg_network_error"), "err");
         return;
@@ -582,6 +584,7 @@
         body: JSON.stringify({ price_kwh: document.getElementById("price_kwh").value.trim() }),
       });
       const data = await res.json();
+      if (res.status === 401 && data && data.auth_required) { window.location.href = "/login"; return; }
       showMsg("priceMsg", data.ok ? data.message : (data.error || tr("err_invalid_price")), data.ok ? "ok" : "err");
     }
 

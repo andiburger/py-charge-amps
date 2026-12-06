@@ -2,7 +2,7 @@ from io import BytesIO
 import xlsxwriter
 from chargeampsdata import ChargingSession
 from utils.i18n import normalize_language, translate
-from utils.utils import parse_price_value
+from utils.utils import parse_price_value, to_local_naive
 
 
 def _sanitize_spreadsheet_text(value: str | None) -> str:
@@ -140,13 +140,13 @@ class XlsxResult:
         for idx, csession in enumerate(charge_sessions, start=1):
             worksheet.write_number(row, 0, idx, cell_format)
             if csession.start_time:
-                naive_start = csession.start_time.replace(tzinfo=None)
+                naive_start = to_local_naive(csession.start_time)
                 worksheet.write_datetime(row, 1, naive_start, date_format)
             else:
                 worksheet.write_string(row, 1, "-", cell_format)
 
             if csession.end_time:
-                naive_end = csession.end_time.replace(tzinfo=None)
+                naive_end = to_local_naive(csession.end_time)
                 worksheet.write_datetime(row, 2, naive_end, date_format)
             else:
                 worksheet.write_string(row, 2, active_label, cell_format)

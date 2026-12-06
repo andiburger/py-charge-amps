@@ -4,6 +4,7 @@ import os
 import re
 import secrets
 import time
+from urllib.parse import urlparse
 from aiohttp import ClientError, ClientResponseError
 from dotenv import load_dotenv
 from flask import (
@@ -18,6 +19,7 @@ from flask import (
     send_file,
     session,
 )
+from flask.sessions import SecureCookieSessionInterface
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from chargeampscfgparser import ChargeAmpsCfgParser, DEFAULT_BASE_URL
@@ -28,6 +30,7 @@ from utils.auth import (
     UserStore,
     b64url_encode,
     get_or_create_flask_secret_key,
+    password_version,
     resolve_users_path,
     verify_password,
     verify_webauthn_assertion,
@@ -42,6 +45,7 @@ from utils.i18n import (
 )
 from utils.logging_setup import get_logger, setup_logging
 from utils.utils import (
+    get_app_timezone,
     get_or_create_encryption_key,
     parse_price_value,
     resolve_config_paths,
@@ -57,19 +61,30 @@ setup_logging()
 log = get_logger("app")
 APP_VERSION = os.getenv("APP_VERSION", "dev")
 log.info(
-    "Starting py-charge-amps version=%s env_file=%s cfg_file=%s auth=%s",
+    "Starting py-charge-amps version=%s env_file=%s cfg_file=%s user_auth=enabled basic_auth=%s",
     APP_VERSION,
     ENV_PATH,
     CFG_PATH,
     "enabled" if os.getenv("APP_PASSWORD") else "disabled",
 )
 
+class _HttpsAwareSessionInterface(SecureCookieSessionInterface):
+    """Automatically mark session cookies `Secure` whenever the request arrives over HTTPS."""
+
+    def get_cookie_secure(self, app: Flask) -> bool:
+        return bool(super().get_cookie_secure(app) or (has_request_context() and request.is_secure))
+
+
 app = Flask(__name__)
+app.session_interface = _HttpsAwareSessionInterface()
 app.secret_key = get_or_create_flask_secret_key(ENV_PATH)
 app.config["TEMPLATES_AUTO_RELOAD"] = True
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024  # 64 KiB max request payload
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_SECURE"] = bool(
+    os.getenv("TLS_CERT_FILE") and os.getenv("TLS_KEY_FILE")
+)
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
 
 if os.getenv("TRUST_PROXY", "").lower() in ("1", "true", "yes"):
@@ -134,10 +149,47 @@ def _resolve_request_lang(cfg: ChargeAmpsCfgParser | None = None, payload: dict 
     return normalize_language(best_match or DEFAULT_LANGUAGE)
 
 
+def _establish_user_session(store: UserStore, user_id: str) -> None:
+    """Bind authenticated session to user ID and current password hash version."""
+    raw = store.get_by_id(user_id)
+    session.clear()
+    session["user_id"] = user_id
+    if raw:
+        session["pwd_ver"] = password_version(raw.get("password_hash"))
+    session.permanent = True
+
+
+def _check_same_origin_csrf() -> bool:
+    """Verify Origin/Referer on state-changing requests when provided by the browser."""
+    if request.method not in ("POST", "PUT", "DELETE", "PATCH"):
+        return True
+    expected_origins = {f"{request.scheme}://{request.host}"}
+    explicit_origin = os.getenv("WEBAUTHN_ORIGIN")
+    if explicit_origin:
+        expected_origins.add(explicit_origin.rstrip("/"))
+
+    origin = (request.headers.get("Origin") or "").strip()
+    if origin and origin != "null":
+        return origin.rstrip("/") in expected_origins
+    if origin == "null":
+        return False
+
+    referer = (request.headers.get("Referer") or "").strip()
+    if referer:
+        parsed = urlparse(referer)
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}" in expected_origins
+    return True
+
+
 @app.before_request
 def _enforce_authentication() -> Response | None:
     if request.path == "/healthz" or request.path.startswith("/static/"):
         return None
+
+    if not _check_same_origin_csrf():
+        log.warning("CSRF origin check failed: ip=%s path=%s", request.remote_addr, request.path)
+        return jsonify({"ok": False, "error": "Cross-origin request rejected."}), 403
 
     # Optional extra HTTP Basic Auth wall if APP_PASSWORD is set
     expected_password = os.getenv("APP_PASSWORD", "")
@@ -185,8 +237,14 @@ def _enforce_authentication() -> Response | None:
 
     session_uid = session.get("user_id")
     raw_user = store.get_by_id(session_uid) if session_uid else None
+    if raw_user is not None:
+        expected_ver = password_version(raw_user.get("password_hash"))
+        sess_ver = session.get("pwd_ver")
+        if sess_ver is not None and not hmac.compare_digest(str(sess_ver), expected_ver):
+            raw_user = None
     if raw_user is None:
         session.pop("user_id", None)
+        session.pop("pwd_ver", None)
         g.current_user = None
         if request.path == "/setup":
             return redirect("/login")
@@ -195,7 +253,10 @@ def _enforce_authentication() -> Response | None:
         if request.path in PUBLIC_AUTH_PATHS:
             return None
         if is_api:
-            return jsonify({"ok": False, "error": translate("err_auth_required", lang)}), 401
+            return (
+                jsonify({"ok": False, "error": translate("err_auth_required", lang), "auth_required": True}),
+                401,
+            )
         return redirect("/login")
 
     g.current_user = UserStore._to_safe_user(raw_user)
@@ -237,7 +298,16 @@ def healthz():
     return jsonify({"status": "ok"}), 200
 
 
-def _safe_connection_payload(conn: dict) -> dict:
+def _safe_connection_payload(conn: dict, include_admin_details: bool = True) -> dict:
+    if not include_admin_details:
+        return {
+            "email": "",
+            "base_url": DEFAULT_BASE_URL,
+            "has_password": False,
+            "has_api_key": False,
+            "masked_api_key": "",
+            "is_configured": conn["is_configured"],
+        }
     return {
         "email": conn["email"],
         "base_url": conn["base_url"],
@@ -269,12 +339,13 @@ def _format_api_error(exc: Exception, lang: str) -> tuple[str, int]:
 def _parse_date_range(start_str: str | None, end_str: str | None, lang: str) -> tuple[datetime, datetime]:
     if not start_str or not end_str:
         raise ValueError(translate("err_date_format", lang))
+    local_tz = get_app_timezone()
     try:
         start_dt = datetime.strptime(start_str.strip(), "%Y-%m-%d").replace(
-            hour=0, minute=0, second=0, microsecond=0
+            hour=0, minute=0, second=0, microsecond=0, tzinfo=local_tz
         )
         end_dt = datetime.strptime(end_str.strip(), "%Y-%m-%d").replace(
-            hour=23, minute=59, second=59, microsecond=999999
+            hour=23, minute=59, second=59, microsecond=999999, tzinfo=local_tz
         )
     except ValueError as exc:
         raise ValueError(translate("err_date_format", lang)) from exc
@@ -397,10 +468,11 @@ async def index():
             msg, status = _format_api_error(exc, lang)
             return jsonify({"error": msg}), status
 
+    is_admin = bool(g.current_user and g.current_user.get("role") == "admin")
     return render_template(
         "index.html",
         current_user=g.current_user,
-        connection=_safe_connection_payload(conn),
+        connection=_safe_connection_payload(conn, include_admin_details=is_admin),
         price_kwh=saved_price,
         rfid_aliases=cfg.get_rfid_aliases(),
         default_base_url=DEFAULT_BASE_URL,
@@ -455,9 +527,7 @@ def api_auth_setup():
             password=data.get("password", ""),
             role="admin",
         )
-        session.clear()
-        session["user_id"] = user["id"]
-        session.permanent = True
+        _establish_user_session(store, user["id"])
         log.info("Initial administrator account created: username=%s", user["username"])
         return jsonify({"ok": True, "user": user})
     except ValueError as exc:
@@ -485,9 +555,7 @@ def api_auth_login():
         return jsonify({"ok": False, "error": translate("err_invalid_credentials", lang)}), 401
 
     login_limiter.reset(client_ip)
-    session.clear()
-    session["user_id"] = user["id"]
-    session.permanent = True
+    _establish_user_session(store, user["id"])
     log.info("Password sign-in succeeded: user=%s role=%s", user["username"], user["role"])
     return jsonify({"ok": True, "user": user})
 
@@ -516,6 +584,9 @@ def api_auth_change_password():
 
     try:
         store.update_password(g.current_user["id"], data.get("new_password", ""))
+        updated_raw = store.get_by_id(g.current_user["id"])
+        if updated_raw:
+            session["pwd_ver"] = password_version(updated_raw.get("password_hash"))
         log.info("Password changed by user=%s", g.current_user["username"])
         return jsonify({"ok": True, "message": translate("ok_password_updated", lang)})
     except ValueError as exc:
@@ -555,7 +626,6 @@ def api_passkey_register_options():
             "timeout": 60000,
             "attestation": "none",
             "authenticatorSelection": {
-                "authenticatorAttachment": "platform",
                 "residentKey": "preferred",
                 "userVerification": "required",
             },
@@ -639,7 +709,6 @@ def api_passkey_login_options():
                 {
                     "type": "public-key",
                     "id": pk["credential_id"],
-                    "transports": ["internal"],
                 }
                 for pk in u.get("passkeys", [])
             ]
@@ -649,7 +718,6 @@ def api_passkey_login_options():
                 allow_creds.append({
                     "type": "public-key",
                     "id": pk["credential_id"],
-                    "transports": ["internal"],
                 })
 
     return jsonify({
@@ -700,9 +768,7 @@ def api_passkey_login_verify():
         store.update_passkey_sign_count(raw_user["id"], cred_id, updated_count)
         login_limiter.reset(client_ip)
         safe_user = UserStore._to_safe_user(raw_user)
-        session.clear()
-        session["user_id"] = safe_user["id"]
-        session.permanent = True
+        _establish_user_session(store, safe_user["id"])
         log.info("User signed in via passkey: username=%s", safe_user["username"])
         return jsonify({"ok": True, "user": safe_user})
     except ValueError as exc:

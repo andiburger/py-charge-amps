@@ -74,10 +74,12 @@ from utils.utils import (
     decrypt_or_plain,
     encrypt,
     generate_key,
+    get_app_timezone,
     get_or_create_encryption_key,
     parse_price_value,
     resolve_config_paths,
     sanitize_filename_token,
+    to_local_naive,
     validate_base_url,
 )
 from xlsxresultwriter import XlsxResult, _sanitize_spreadsheet_text, format_rfid_with_alias
@@ -748,6 +750,40 @@ class TestXlsxExport(unittest.TestCase):
         self.assertIn("Energy (kWh),Price (ct/kWh)", csv_en)
         with self.assertRaises(ValueError):
             CsvResult().gen_output_file([], -5, lang="en")
+
+    def test_timezone_conversion_midnight_month_boundary_in_exports(self):
+        # 2025-11-30 23:30 UTC is 2025-12-01 00:30 in Europe/Berlin (CET, UTC+1)
+        utc_midnight_sess = ChargingSession(
+            id=77,
+            charge_point_id="CP1",
+            connector_id=1,
+            user_id="U1",
+            rfid="9C8BE8DF",
+            rfidDec="1",
+            rfidDecReverse="1",
+            organisationId=None,
+            session_type="RFID",
+            total_consumption_kwh=12.0,
+            externalTransactionId=None,
+            externalId=None,
+            start_time=datetime(2025, 11, 30, 23, 30, tzinfo=timezone.utc),
+            end_time=datetime(2025, 12, 1, 1, 15, tzinfo=timezone.utc),
+        )
+        with patch.dict(os.environ, {"TZ": "Europe/Berlin"}):
+            local_dt = to_local_naive(utc_midnight_sess.start_time)
+            self.assertEqual((local_dt.year, local_dt.month, local_dt.day, local_dt.hour, local_dt.minute), (2025, 12, 1, 0, 30))
+            csv_text = CsvResult().gen_output_file([utc_midnight_sess], 30.0, lang="de").getvalue().decode("utf-8")
+            self.assertIn("2025-12-01 00:30", csv_text)
+            self.assertIn("2025-12-01 02:15", csv_text)
+            pdf_raw = PdfResult().gen_output_file([utc_midnight_sess], 30.0, lang="de").getvalue()
+            self.assertIn(b"2025-12-01 00:30", pdf_raw)
+
+        # Naive datetimes pass through untouched & invalid TZ falls back cleanly
+        naive_dt = datetime(2025, 6, 15, 14, 0)
+        self.assertEqual(to_local_naive(naive_dt), naive_dt)
+        self.assertIsNone(to_local_naive(None))
+        with patch.dict(os.environ, {"TZ": "Invalid/No_Such_Zone"}):
+            self.assertIsNotNone(get_app_timezone())
 
 
 class TestFlaskAppSecurityI18nAndRoutes(unittest.TestCase):
@@ -1491,6 +1527,97 @@ class TestUserManagementAndWebAuthnPasskeys(unittest.TestCase):
         )
         self.assertEqual(self.client.delete(f"/api/users/{driver_id}").status_code, 200)
         self.assertEqual(self.client.delete("/api/users/nonexistent").status_code, 404)
+
+    def test_csrf_user_isolation_session_invalidation_and_https_cookies(self):
+        # 1. Setup admin and configure secret connection credentials
+        self.client.post(
+            "/api/auth/setup",
+            json={"username": "admin", "password": "StrongPassword1!"},
+        )
+        self.client.post(
+            "/api/config/connection",
+            json={
+                "email": "secret-owner@charge.example",
+                "password": "ca-secret-password",
+                "api_key": "AB1234567890WXYZ",
+                "base_url": "https://eapi.charge.space",
+            },
+        )
+        r_create = self.client.post(
+            "/api/users",
+            json={"username": "viewer", "password": "ViewerPassword1!", "role": "user"},
+        )
+        viewer_id = r_create.get_json()["user"]["id"]
+
+        # 2. Cross-origin CSRF requests (`Origin` / `Referer` / `Origin: null`) are rejected with 403
+        self.assertEqual(
+            self.client.post(
+                "/api/config/price",
+                headers={"Origin": "https://attacker.example"},
+                json={"price_kwh": "99"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/config/price",
+                headers={"Origin": "null"},
+                json={"price_kwh": "99"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/config/price",
+                headers={"Referer": "https://attacker.example/csrf.html"},
+                json={"price_kwh": "99"},
+            ).status_code,
+            403,
+        )
+        # Same-origin `Origin` succeeds
+        self.assertEqual(
+            self.client.post(
+                "/api/config/price",
+                headers={"Origin": "http://localhost"},
+                json={"price_kwh": "29,5"},
+            ).status_code,
+            200,
+        )
+
+        # 3. Non-admin `viewer` HTML does NOT leak owner email, masked API key, or connection modal
+        viewer_client = flask_app.app.test_client()
+        r_https_login = viewer_client.post(
+            "/api/auth/login",
+            base_url="https://localhost",
+            json={"username": "viewer", "password": "ViewerPassword1!"},
+        )
+        self.assertEqual(r_https_login.status_code, 200)
+        self.assertIn("Strict-Transport-Security", r_https_login.headers)
+        self.assertTrue(
+            any("; Secure" in c for c in r_https_login.headers.getlist("Set-Cookie"))
+        )
+
+        html = viewer_client.get("/", base_url="https://localhost").get_data(as_text=True)
+        self.assertNotIn("secret-owner@charge.example", html)
+        self.assertNotIn("WXYZ", html)
+        self.assertNotIn('id="connModalBackdrop"', html)
+        sess_cookie = viewer_client.get_cookie("session")
+        self.assertIsNotNone(sess_cookie)
+        self.assertTrue(sess_cookie.secure)
+        self.assertTrue(sess_cookie.http_only)
+
+        # 4. Admin resets `viewer` password -> `viewer`'s existing HTTPS session is immediately invalidated!
+        self.assertEqual(viewer_client.get("/api/auth/me", base_url="https://localhost").status_code, 200)
+        self.assertEqual(
+            self.client.post(
+                f"/api/users/{viewer_id}/password",
+                json={"password": "ViewerNewPassword9!"},
+            ).status_code,
+            200,
+        )
+        r_revoked = viewer_client.get("/api/auth/me", base_url="https://localhost")
+        self.assertEqual(r_revoked.status_code, 401)
+        self.assertTrue(r_revoked.get_json()["auth_required"])
 
     def test_webauthn_passkey_es256_and_rs256_registration_and_login(self):
         # Create admin user

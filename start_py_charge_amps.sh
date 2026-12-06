@@ -46,7 +46,11 @@ fi
 
 SCHEME="http"
 TLS_ARGS=()
-if [ -n "${TLS_CERT_FILE:-}" ] && [ -n "${TLS_KEY_FILE:-}" ]; then
+if [ -n "${TLS_CERT_FILE:-}" ] || [ -n "${TLS_KEY_FILE:-}" ]; then
+    if [ ! -f "${TLS_CERT_FILE:-}" ] || [ ! -f "${TLS_KEY_FILE:-}" ]; then
+        echo "❌ TLS_CERT_FILE ('${TLS_CERT_FILE:-}') or TLS_KEY_FILE ('${TLS_KEY_FILE:-}') does not exist." >&2
+        exit 1
+    fi
     SCHEME="https"
     TLS_ARGS=(--certfile "$TLS_CERT_FILE" --keyfile "$TLS_KEY_FILE")
 fi

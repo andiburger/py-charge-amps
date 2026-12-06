@@ -1290,7 +1290,7 @@
           <span class="dot"></span>
           <span id="connStatusText">
             {% if connection.is_configured %}
-              {{ t['status_ready'].format(email=connection.email) }}
+              {{ t['status_ready'].format(email=connection.email) if connection.email else t['status_ready_user'] }}
             {% else %}
               {{ t['status_missing'] }}
             {% endif %}
@@ -1530,6 +1530,7 @@
     </section>
   </main>
 
+  {% if current_user.role == 'admin' %}
   <!-- Connection & API Settings Modal -->
   <div id="connModalBackdrop" class="modal-backdrop" onclick="if(event.target===this) closeConnModal()">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="connModalTitle">
@@ -1631,6 +1632,7 @@
       </form>
     </div>
   </div>
+  {% endif %}
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
@@ -1805,6 +1807,14 @@
       return h;
     }
 
+    function checkSessionExpired(res, data) {
+      if (res.status === 401 && data && (data.auth_required || data.setup_required)) {
+        window.location.href = data.setup_required ? "/setup" : "/login";
+        return true;
+      }
+      return false;
+    }
+
     function showToast(msg, type = "ok") {
       const t = document.getElementById("toast");
       t.textContent = msg;
@@ -1877,13 +1887,14 @@
       const pillText = document.getElementById("connStatusText");
       if (state.isConfigured) {
         pill.className = "status-pill ok";
-        pillText.textContent = tr("status_ready", { email: state.email });
+        pillText.textContent = state.email ? tr("status_ready", { email: state.email }) : tr("status_ready_user");
       } else {
         pill.className = "status-pill missing";
         pillText.textContent = tr("status_missing");
       }
 
       const pwdBadge = document.getElementById("pwdSavedBadge");
+      if (!pwdBadge) return;
       const pwdInput = document.getElementById("cfgPassword");
       pwdBadge.textContent = state.hasPassword ? tr("badge_saved") : tr("badge_required");
       pwdBadge.classList.toggle("saved", state.hasPassword);
@@ -2008,6 +2019,7 @@
           headers: apiHeaders(false),
         });
         const data = await res.json();
+        if (checkSessionExpired(res, data)) return;
         if (!res.ok) {
           if (!silent) showToast(data.error || tr("msg_network_error"), "err");
           return;
@@ -2281,6 +2293,7 @@
           body: JSON.stringify(payload),
         });
         const data = await res.json();
+        if (checkSessionExpired(res, data)) return;
         if (!res.ok) {
           showToast(data.error || tr("msg_network_error"), "err");
           return;
@@ -2315,7 +2328,13 @@
     function renderMonthlyOverview(container, totalKwh, priceCents, costColHeader) {
       const buckets = new Map();
       state.sessions.forEach(s => {
-        const ym = s.start_time ? String(s.start_time).slice(0, 7) : "–";
+        let ym = "–";
+        if (s.start_time) {
+          const parsed = new Date(s.start_time);
+          ym = !isNaN(parsed.getTime())
+            ? `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, "0")}`
+            : String(s.start_time).slice(0, 7);
+        }
         const cur = buckets.get(ym) || { ym, count: 0, kwh: 0 };
         cur.count += 1;
         cur.kwh += Number(s.kwh || 0);
@@ -2480,6 +2499,7 @@
           let errMsg = tr("msg_network_error");
           try {
             const errJson = await res.json();
+            if (checkSessionExpired(res, errJson)) return;
             errMsg = errJson.error || errMsg;
           } catch (_) {}
           showToast(errMsg, "err");
@@ -2513,13 +2533,16 @@
 
     /* Connection Modal */
     function openConnModal() {
+      const bd = document.getElementById("connModalBackdrop");
+      if (!bd) return;
       document.getElementById("connAlert").className = "alert";
-      document.getElementById("connModalBackdrop").classList.add("open");
+      bd.classList.add("open");
       setTimeout(() => document.getElementById("cfgEmail").focus(), 40);
     }
 
     function closeConnModal() {
-      document.getElementById("connModalBackdrop").classList.remove("open");
+      const bd = document.getElementById("connModalBackdrop");
+      if (bd) bd.classList.remove("open");
     }
 
     function toggleSecret(inputId, btn) {
@@ -2617,7 +2640,8 @@
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
     }
 
     document.addEventListener("keydown", e => {
@@ -2712,7 +2736,7 @@
             <strong>🔐 ${escapeHtml(pk.label)}</strong>
             <div style="font-size:0.73rem; color:var(--text-muted);">${escapeHtml(formatIsoDateTime(pk.created_at))}</div>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="removePasskey('${escapeHtml(pk.credential_id)}')">
+          <button type="button" class="btn btn-secondary btn-sm" data-cred-id="${escapeHtml(pk.credential_id)}" onclick="removePasskey(this.dataset.credId)">
             ${escapeHtml(tr("btn_delete"))}
           </button>
         </div>
@@ -2775,6 +2799,7 @@
     }
 
     async function removePasskey(credId) {
+      if (!window.confirm(tr("confirm_delete_passkey"))) return;
       try {
         const res = await fetch(`/api/auth/passkey/${encodeURIComponent(credId)}`, {
           method: "DELETE",
@@ -2834,6 +2859,8 @@
       if (!wrap) return;
       wrap.innerHTML = state.adminUsers.map(u => {
         const isSelf = u.id === state.currentUser.id;
+        const nextRole = u.role === "admin" ? "user" : "admin";
+        const roleBtnLabel = u.role === "admin" ? tr("btn_toggle_role_user") : tr("btn_toggle_role_admin");
         return `
           <div class="item-row">
             <div>
@@ -2842,11 +2869,14 @@
               ${u.passkey_count > 0 ? `<span class="hint-badge" style="margin-left:0.25rem;">🔐 ${u.passkey_count}</span>` : ""}
             </div>
             <div style="display:flex; gap:0.35rem; align-items:center; flex-wrap:wrap;">
-              <button type="button" class="btn btn-secondary btn-sm" onclick="adminPromptResetPwd('${escapeHtml(u.id)}', '${escapeHtml(u.username)}')">
+              <button type="button" class="btn btn-secondary btn-sm" data-uid="${escapeHtml(u.id)}" data-uname="${escapeHtml(u.username)}" onclick="adminPromptResetPwd(this.dataset.uid, this.dataset.uname)">
                 ${escapeHtml(tr("btn_reset_pwd"))}
               </button>
               ${!isSelf ? `
-                <button type="button" class="btn btn-secondary btn-sm" onclick="adminDeleteUser('${escapeHtml(u.id)}')">
+                <button type="button" class="btn btn-secondary btn-sm" data-uid="${escapeHtml(u.id)}" data-next-role="${nextRole}" onclick="adminToggleUserRole(this.dataset.uid, this.dataset.nextRole)">
+                  ${escapeHtml(roleBtnLabel)}
+                </button>
+                <button type="button" class="btn btn-secondary btn-sm" data-uid="${escapeHtml(u.id)}" data-uname="${escapeHtml(u.username)}" onclick="adminDeleteUser(this.dataset.uid, this.dataset.uname)">
                   ${escapeHtml(tr("btn_delete"))}
                 </button>
               ` : ""}
@@ -2895,7 +2925,28 @@
       setAcctAlert(data.ok ? data.message : (data.error || tr("msg_network_error")), data.ok ? "ok" : "err");
     }
 
-    async function adminDeleteUser(userId) {
+    async function adminToggleUserRole(userId, nextRole) {
+      try {
+        const res = await fetch(`/api/users/${encodeURIComponent(userId)}/role`, {
+          method: "POST",
+          headers: apiHeaders(true),
+          body: JSON.stringify({ role: nextRole }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          setAcctAlert(data.error || tr("msg_network_error"), "err");
+          return;
+        }
+        state.adminUsers = data.users || [];
+        renderAdminUsersList();
+        setAcctAlert(data.message, "ok");
+      } catch (_) {
+        setAcctAlert(tr("msg_network_error"), "err");
+      }
+    }
+
+    async function adminDeleteUser(userId, username) {
+      if (!window.confirm(tr("confirm_delete_user", { username: username || userId }))) return;
       const res = await fetch(`/api/users/${encodeURIComponent(userId)}`, {
         method: "DELETE",
         headers: apiHeaders(false),
