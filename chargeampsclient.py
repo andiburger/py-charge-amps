@@ -382,13 +382,20 @@ class Session:
             return
 
         response_payload = await response.json()
+        if not isinstance(response_payload, dict) or not response_payload.get("token"):
+            raise ClientError("Upstream login response did not contain a valid token.")
         self.__lastresponse = response_payload
 
         self._token = response_payload["token"]
-        self._refreshToken = response_payload["refreshToken"]
+        self._refreshToken = response_payload.get("refreshToken")
 
-        token_payload = jwt.decode(self._token,
-                                   options={"verify_signature": False})
+        try:
+            token_payload = jwt.decode(self._token,
+                                       options={"verify_signature": False})
+        except jwt.PyJWTError as exc:
+            self._token = None
+            self._refreshToken = None
+            raise ClientError("Upstream API returned a malformed JWT.") from exc
         self._token_expire = token_payload.get("exp", 0)
 
         self._headers["Authorization"] = f"Bearer {self._token}"

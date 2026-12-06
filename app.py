@@ -20,6 +20,7 @@ from flask import (
     session,
 )
 from flask.sessions import SecureCookieSessionInterface
+from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from chargeampscfgparser import ChargeAmpsCfgParser, DEFAULT_BASE_URL
@@ -121,6 +122,18 @@ def _get_cfg() -> ChargeAmpsCfgParser:
 
 def _get_user_store() -> UserStore:
     return UserStore(resolve_users_path())
+
+
+def _request_data() -> dict:
+    """Safely extract a dictionary payload from JSON object, form data, or query args."""
+    parsed = request.get_json(silent=True)
+    if isinstance(parsed, dict):
+        return parsed
+    if request.form:
+        return dict(request.form)
+    if request.args:
+        return dict(request.args)
+    return {}
 
 
 def _webauthn_rp_and_origin() -> tuple[str, str]:
@@ -279,10 +292,15 @@ def _enforce_authentication() -> Response | None:
 def _apply_security_headers(response: Response) -> Response:
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault(
+        "Permissions-Policy",
+        "camera=(), microphone=(), geolocation=(), payment=(), publickey-credentials-get=(self)",
+    )
+    response.headers.setdefault(
         "Content-Security-Policy",
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
     )
     if request.is_secure:
         response.headers.setdefault(
@@ -291,6 +309,13 @@ def _apply_security_headers(response: Response) -> Response:
     if not request.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@app.errorhandler(HTTPException)
+def _handle_http_exception(exc: HTTPException):
+    if request.path.startswith("/api/"):
+        return jsonify({"ok": False, "error": exc.description}), exc.code or 500
+    return exc
 
 
 @app.route("/healthz", methods=["GET"])
@@ -516,7 +541,7 @@ def show_login_page():
 @app.route("/api/auth/setup", methods=["POST"])
 def api_auth_setup():
     store = _get_user_store()
-    data = request.get_json(silent=True) or request.form or {}
+    data = _request_data()
     lang = _resolve_request_lang(payload=data)
     if store.has_users():
         return jsonify({"ok": False, "error": translate("err_forbidden_admin", lang)}), 403
@@ -536,7 +561,7 @@ def api_auth_setup():
 
 @app.route("/api/auth/login", methods=["POST"])
 def api_auth_login():
-    data = request.get_json(silent=True) or request.form or {}
+    data = _request_data()
     lang = _resolve_request_lang(payload=data)
     client_ip = request.remote_addr or "unknown"
 
@@ -573,7 +598,7 @@ def api_auth_me():
 
 @app.route("/api/auth/password", methods=["POST"])
 def api_auth_change_password():
-    data = request.get_json(silent=True) or request.form or {}
+    data = _request_data()
     lang = _resolve_request_lang(payload=data)
     store = _get_user_store()
     raw_user = store.get_by_id(g.current_user["id"])
@@ -636,7 +661,7 @@ def api_passkey_register_options():
 
 @app.route("/api/auth/passkey/register/verify", methods=["POST"])
 def api_passkey_register_verify():
-    data = request.get_json(silent=True) or {}
+    data = _request_data()
     lang = _resolve_request_lang(payload=data)
     reg_ctx = session.pop("webauthn_reg", None)
     if not reg_ctx or (time.time() - float(reg_ctx.get("ts", 0))) > 300:
@@ -689,7 +714,7 @@ def api_passkey_delete(credential_id: str):
 
 @app.route("/api/auth/passkey/login/options", methods=["POST"])
 def api_passkey_login_options():
-    data = request.get_json(silent=True) or {}
+    data = _request_data()
     store = _get_user_store()
     rp_id, origin = _webauthn_rp_and_origin()
     challenge = b64url_encode(secrets.token_bytes(32))
@@ -734,7 +759,7 @@ def api_passkey_login_options():
 
 @app.route("/api/auth/passkey/login/verify", methods=["POST"])
 def api_passkey_login_verify():
-    data = request.get_json(silent=True) or {}
+    data = _request_data()
     lang = _resolve_request_lang(payload=data)
     client_ip = request.remote_addr or "unknown"
 
@@ -786,7 +811,7 @@ def api_list_users():
 
 @app.route("/api/users", methods=["POST"])
 def api_create_user():
-    data = request.get_json(silent=True) or request.form or {}
+    data = _request_data()
     lang = _resolve_request_lang(payload=data)
     try:
         created = _get_user_store().create_user(
@@ -812,7 +837,7 @@ def api_create_user():
 
 @app.route("/api/users/<target_id>/password", methods=["POST"])
 def api_admin_reset_user_password(target_id: str):
-    data = request.get_json(silent=True) or request.form or {}
+    data = _request_data()
     lang = _resolve_request_lang(payload=data)
     try:
         _get_user_store().update_password(target_id, data.get("password", ""))
@@ -826,7 +851,7 @@ def api_admin_reset_user_password(target_id: str):
 
 @app.route("/api/users/<target_id>/role", methods=["POST"])
 def api_admin_update_user_role(target_id: str):
-    data = request.get_json(silent=True) or request.form or {}
+    data = _request_data()
     lang = _resolve_request_lang(payload=data)
     try:
         updated = _get_user_store().update_role(target_id, data.get("role", ""))
@@ -885,7 +910,7 @@ def api_get_config():
 
 @app.route("/api/config/rfid_alias", methods=["POST"])
 def api_save_rfid_alias():
-    data = request.get_json(silent=True) or request.form or {}
+    data = _request_data()
     cfg = _get_cfg()
     lang = _resolve_request_lang(cfg, data)
     raw_rfid = data.get("rfid", "")
@@ -904,7 +929,7 @@ def api_save_rfid_alias():
 
 @app.route("/api/config/language", methods=["POST"])
 def api_save_language():
-    data = request.get_json(silent=True) or request.form or {}
+    data = _request_data()
     raw_lang = normalize_language(data.get("language") or data.get("lang"))
     session["ui_lang"] = raw_lang
     if getattr(g, "current_user", None) and g.current_user.get("role") == "admin":
@@ -915,7 +940,7 @@ def api_save_language():
 
 @app.route("/api/config/price", methods=["POST"])
 def api_save_price():
-    data = request.get_json(silent=True) or request.form or {}
+    data = _request_data()
     cfg = _get_cfg()
     lang = _resolve_request_lang(cfg, data)
     raw_price = data.get("price_kwh")
@@ -933,7 +958,7 @@ def api_save_price():
 
 @app.route("/api/config/connection", methods=["POST"])
 def api_save_connection():
-    data = request.get_json(silent=True) or request.form or {}
+    data = _request_data()
     cfg = _get_cfg()
     lang = _resolve_request_lang(cfg, data)
     key = get_or_create_encryption_key()
@@ -979,7 +1004,7 @@ def api_save_connection():
 
 @app.route("/api/config/test", methods=["POST"])
 async def api_test_connection():
-    data = request.get_json(silent=True) or request.form or {}
+    data = _request_data()
     cfg = _get_cfg()
     lang = _resolve_request_lang(cfg, data)
     key = get_or_create_encryption_key()
@@ -1029,7 +1054,7 @@ async def api_test_connection():
 @app.route("/api/status", methods=["GET", "POST"])
 async def api_wallbox_status():
     """Fetch live status and real-time power measurements for owned chargepoints."""
-    data = request.get_json(silent=True) or request.args or {}
+    data = _request_data()
     cfg = _get_cfg()
     lang = _resolve_request_lang(cfg, data)
     key = get_or_create_encryption_key()
@@ -1157,7 +1182,7 @@ async def get_rfid_tags():
 @app.route("/api/sessions", methods=["POST"])
 async def api_sessions():
     """Fetch charging sessions as JSON for instant preview and dynamic price calculation."""
-    data = request.get_json(silent=True) or request.form or {}
+    data = _request_data()
     cfg = _get_cfg()
     lang = _resolve_request_lang(cfg, data)
     key = get_or_create_encryption_key()
@@ -1215,7 +1240,7 @@ async def api_sessions():
 
 async def _run_export(fmt: str):
     started = time.monotonic()
-    data = request.get_json(silent=True) or request.form or {}
+    data = _request_data()
     cfg = _get_cfg()
     lang = _resolve_request_lang(cfg, data)
     key = get_or_create_encryption_key()

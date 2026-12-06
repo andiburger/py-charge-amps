@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import xml.etree.ElementTree as ET
 import zipfile
 
-from aiohttp import ClientConnectionError, ClientResponseError, RequestInfo
+from aiohttp import ClientConnectionError, ClientError, ClientResponseError, RequestInfo
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 import jwt
@@ -458,6 +458,19 @@ class TestChargeAmpsClientAndSession(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ClientResponseError):
             await session._get_token()
         self.assertIsNone(session._token)
+
+        # 5. Malformed upstream token JSON or corrupted JWT raises clean ClientError
+        bad_json_resp = MagicMock()
+        bad_json_resp.json = AsyncMock(return_value={"unexpected": "payload"})
+        mock_csession.post = AsyncMock(return_value=bad_json_resp)
+        with self.assertRaises(ClientError):
+            await session._get_token()
+
+        bad_jwt_resp = MagicMock()
+        bad_jwt_resp.json = AsyncMock(return_value={"token": "not.a.valid_jwt", "refreshToken": "r"})
+        mock_csession.post = AsyncMock(return_value=bad_jwt_resp)
+        with self.assertRaises(ClientError):
+            await session._get_token()
 
         await session.shutdown()
         mock_csession.close.assert_awaited_once()
@@ -1381,6 +1394,26 @@ class TestUserManagementAndWebAuthnPasskeys(unittest.TestCase):
         decoded, _ = cbor_decode_item(_cbor_encode(sample))
         self.assertEqual(decoded, sample)
 
+        # CBOR adversarial fuzzing: truncated ints, deep nesting, oversized lengths must raise ValueError
+        for bad_cbor in (
+            b"",
+            b"\x18",
+            b"\x19\x01",
+            b"\x1a\x00\x01",
+            b"\x1b\x00\x01",
+            b"\x81" * 50,
+            b"\xa1" * 50,
+            b"\x99\x05\x00",
+        ):
+            with self.assertRaises(ValueError):
+                cbor_decode_item(bad_cbor)
+
+        # LoginRateLimiter bounded IP map eviction
+        tiny_limiter = flask_app.LoginRateLimiter(max_failures=3, window_seconds=60, max_ips=4)
+        for idx in range(10):
+            tiny_limiter.record_failure(f"10.0.0.{idx}")
+        self.assertLessEqual(len(tiny_limiter._failures), 4)
+
         # Corrupted users.json recovers safely
         with open(self.users_file, "w", encoding="utf-8") as f:
             f.write("{invalid json")
@@ -1619,6 +1652,38 @@ class TestUserManagementAndWebAuthnPasskeys(unittest.TestCase):
         self.assertEqual(r_revoked.status_code, 401)
         self.assertTrue(r_revoked.get_json()["auth_required"])
 
+        # 5. Standards & resilience: non-dict JSON, HTTP 404/413 JSON API errors, CSP form-action & Permissions-Policy
+        r_array_json = self.client.post(
+            "/api/config/price",
+            data="[1, 2, 3]",
+            content_type="application/json",
+        )
+        self.assertEqual(r_array_json.status_code, 400)
+        self.assertIn("form-action 'self'", r_array_json.headers.get("Content-Security-Policy", ""))
+        self.assertIn("publickey-credentials-get=(self)", r_array_json.headers.get("Permissions-Policy", ""))
+        self.assertEqual(r_array_json.headers.get("X-Permitted-Cross-Domain-Policies"), "none")
+
+        r_not_found_api = self.client.get("/api/nonexistent_endpoint")
+        self.assertEqual(r_not_found_api.status_code, 404)
+        self.assertFalse(r_not_found_api.get_json()["ok"])
+
+        r_too_large = self.client.post(
+            "/api/config/price",
+            data="x" * (70 * 1024),
+            content_type="application/json",
+        )
+        self.assertEqual(r_too_large.status_code, 413)
+        self.assertFalse(r_too_large.get_json()["ok"])
+
+        # Overly long password (>256 chars) rejected cleanly
+        self.assertEqual(
+            self.client.post(
+                "/api/users",
+                json={"username": "longpw", "password": "A" * 300, "role": "user"},
+            ).status_code,
+            400,
+        )
+
     def test_webauthn_passkey_es256_and_rs256_registration_and_login(self):
         # Create admin user
         self.client.post(
@@ -1774,7 +1839,28 @@ class TestUserManagementAndWebAuthnPasskeys(unittest.TestCase):
             rp_id,
         )
         cd_rsa_get = json.dumps({"type": "webauthn.get", "challenge": "c2", "origin": "https://x"}).encode()
-        ad_rsa_get = rp_hash + bytes([0x01]) + struct.pack(">I", 1)
+        # Missing UV bit (0x01 without 0x04) rejected when require_uv=True (W3C WebAuthn §7.2)
+        ad_rsa_no_uv = rp_hash + bytes([0x01]) + struct.pack(">I", 1)
+        sig_rsa_no_uv = rsa_priv.sign(
+            ad_rsa_no_uv + hashlib.sha256(cd_rsa_get).digest(),
+            padding.PKCS1v15(),
+            hashes.SHA256(),
+        )
+        with self.assertRaises(ValueError):
+            verify_webauthn_assertion(
+                b64url_encode(cd_rsa_get),
+                b64url_encode(ad_rsa_no_uv),
+                b64url_encode(sig_rsa_no_uv),
+                "c2",
+                "https://x",
+                rp_id,
+                reg_rsa["public_key_pem"],
+                -257,
+                0,
+            )
+
+        # Valid UP | UV (0x05) succeeds
+        ad_rsa_get = rp_hash + bytes([0x05]) + struct.pack(">I", 1)
         sig_rsa = rsa_priv.sign(
             ad_rsa_get + hashlib.sha256(cd_rsa_get).digest(),
             padding.PKCS1v15(),

@@ -2,6 +2,7 @@ import configparser
 from io import StringIO
 import os
 import re
+import threading
 from utils.i18n import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES, normalize_language
 from utils.logging_setup import get_logger
 from utils.utils import (
@@ -16,6 +17,7 @@ from utils.utils import (
 DEFAULT_BASE_URL = "https://eapi.charge.space"
 log = get_logger("config")
 RFID_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_CFG_LOCK = threading.RLock()
 
 
 class ChargeAmpsCfgParser:
@@ -51,9 +53,10 @@ class ChargeAmpsCfgParser:
             self.__config.add_section("GENERAL")
 
     def _write(self) -> None:
-        buf = StringIO()
-        self.__config.write(buf)
-        atomic_write_text(self._cfg_path, buf.getvalue(), mode=0o600)
+        with _CFG_LOCK:
+            buf = StringIO()
+            self.__config.write(buf)
+            atomic_write_text(self._cfg_path, buf.getvalue(), mode=0o600)
 
     def get_user_data(self) -> dict:
         """Backwards-compatible raw user data accessor."""

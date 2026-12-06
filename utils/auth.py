@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import struct
+import threading
 import time
 
 from cryptography.exceptions import InvalidSignature
@@ -26,8 +27,12 @@ log = get_logger("auth")
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{2,48}$")
 MIN_PASSWORD_LENGTH = 8
+MAX_PASSWORD_LENGTH = 256
 VALID_ROLES = ("admin", "user")
 PBKDF2_ITERATIONS = 600_000
+MAX_CBOR_DEPTH = 8
+MAX_CBOR_COLLECTION_LEN = 256
+_USERS_LOCK = threading.RLock()
 
 
 # ---------------------------------------------------------------------------
@@ -48,8 +53,10 @@ def b64url_decode(val: str) -> bytes:
 # Minimal RFC 8949 CBOR decoder (for WebAuthn attestationObject & COSE_Key)
 # ---------------------------------------------------------------------------
 
-def cbor_decode_item(buf: bytes, offset: int = 0):
+def cbor_decode_item(buf: bytes, offset: int = 0, depth: int = 0):
     """Decode one CBOR data item starting at `offset`, returning `(value, next_offset)`."""
+    if depth > MAX_CBOR_DEPTH:
+        raise ValueError("CBOR nesting depth exceeded.")
     if offset >= len(buf):
         raise ValueError("Unexpected end of CBOR buffer.")
 
@@ -62,12 +69,20 @@ def cbor_decode_item(buf: bytes, offset: int = 0):
         if info < 24:
             return info, p
         if info == 24:
+            if p + 1 > len(buf):
+                raise ValueError("Truncated CBOR uint8.")
             return buf[p], p + 1
         if info == 25:
+            if p + 2 > len(buf):
+                raise ValueError("Truncated CBOR uint16.")
             return struct.unpack(">H", buf[p : p + 2])[0], p + 2
         if info == 26:
+            if p + 4 > len(buf):
+                raise ValueError("Truncated CBOR uint32.")
             return struct.unpack(">I", buf[p : p + 4])[0], p + 4
         if info == 27:
+            if p + 8 > len(buf):
+                raise ValueError("Truncated CBOR uint64.")
             return struct.unpack(">Q", buf[p : p + 8])[0], p + 8
         raise ValueError(f"Unsupported CBOR additional info: {info}")
 
@@ -89,17 +104,21 @@ def cbor_decode_item(buf: bytes, offset: int = 0):
         return buf[pos : pos + length].decode("utf-8"), pos + length
     if major == 4:  # Array
         length, pos = read_uint(addl, pos)
+        if length > MAX_CBOR_COLLECTION_LEN or length > (len(buf) - pos):
+            raise ValueError("CBOR array length out of bounds.")
         arr = []
         for _ in range(length):
-            item, pos = cbor_decode_item(buf, pos)
+            item, pos = cbor_decode_item(buf, pos, depth + 1)
             arr.append(item)
         return arr, pos
     if major == 5:  # Map
         length, pos = read_uint(addl, pos)
+        if length > MAX_CBOR_COLLECTION_LEN or length > (len(buf) - pos):
+            raise ValueError("CBOR map length out of bounds.")
         mapping = {}
         for _ in range(length):
-            k, pos = cbor_decode_item(buf, pos)
-            v, pos = cbor_decode_item(buf, pos)
+            k, pos = cbor_decode_item(buf, pos, depth + 1)
+            v, pos = cbor_decode_item(buf, pos, depth + 1)
             mapping[k] = v
         return mapping, pos
     if major == 7:  # Simple / booleans / null
@@ -156,10 +175,13 @@ def verify_webauthn_registration(
     expected_challenge: str,
     expected_origin: str,
     expected_rp_id: str,
+    require_uv: bool = True,
 ) -> dict:
     """Verify WebAuthn `navigator.credentials.create` response and extract credential + public key."""
     client_data_bytes = b64url_decode(client_data_b64)
     client_data = json.loads(client_data_bytes.decode("utf-8"))
+    if not isinstance(client_data, dict):
+        raise ValueError("Malformed clientDataJSON object.")
 
     if client_data.get("type") != "webauthn.create":
         raise ValueError("Invalid WebAuthn ceremony type.")
@@ -183,9 +205,12 @@ def verify_webauthn_registration(
 
     flags = auth_data[32]
     user_present = bool(flags & 0x01)
+    user_verified = bool(flags & 0x04)
     attested_data_present = bool(flags & 0x40)
     if not user_present or not attested_data_present:
         raise ValueError("Authenticator did not assert user presence or credential data.")
+    if require_uv and not user_verified:
+        raise ValueError("User verification flag not set.")
 
     sign_count = struct.unpack(">I", auth_data[33:37])[0]
     # Attested credential data: 16-byte AAGUID + 2-byte credIdLen + credId + COSE_Key
@@ -218,10 +243,13 @@ def verify_webauthn_assertion(
     stored_public_key_pem: str,
     stored_alg: int,
     stored_sign_count: int,
+    require_uv: bool = True,
 ) -> int:
     """Verify WebAuthn `navigator.credentials.get` assertion and return updated `sign_count`."""
     client_data_bytes = b64url_decode(client_data_b64)
     client_data = json.loads(client_data_bytes.decode("utf-8"))
+    if not isinstance(client_data, dict):
+        raise ValueError("Malformed clientDataJSON object.")
 
     if client_data.get("type") != "webauthn.get":
         raise ValueError("Invalid WebAuthn assertion type.")
@@ -242,6 +270,8 @@ def verify_webauthn_assertion(
     flags = auth_data[32]
     if not (flags & 0x01):
         raise ValueError("User presence flag not set.")
+    if require_uv and not (flags & 0x04):
+        raise ValueError("User verification flag not set.")
 
     new_sign_count = struct.unpack(">I", auth_data[33:37])[0]
     if stored_sign_count > 0 and new_sign_count > 0 and new_sign_count <= stored_sign_count:
@@ -284,6 +314,8 @@ def password_version(stored_hash: str | None) -> str:
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
+    if not password or len(password) > MAX_PASSWORD_LENGTH:
+        return False
     try:
         scheme, iter_str, salt_b64, digest_b64 = stored_hash.split("$", 3)
         if scheme != "pbkdf2_sha256":
@@ -333,29 +365,48 @@ def get_or_create_flask_secret_key(env_path: str | None = None) -> str:
 # ---------------------------------------------------------------------------
 
 class LoginRateLimiter:
-    """In-memory per-IP sliding window rate limiter against password brute-forcing."""
+    """Thread-safe in-memory per-IP sliding window rate limiter with bounded key count."""
 
-    def __init__(self, max_failures: int = 8, window_seconds: int = 300):
+    def __init__(self, max_failures: int = 8, window_seconds: int = 300, max_ips: int = 4096):
         self.max_failures = max_failures
         self.window_seconds = window_seconds
+        self.max_ips = max_ips
+        self._lock = threading.Lock()
         self._failures: dict[str, list[float]] = {}
+
+    def _prune_unlocked(self, now: float) -> None:
+        cutoff = now - self.window_seconds
+        expired = [k for k, ts_list in self._failures.items() if not ts_list or ts_list[-1] <= cutoff]
+        for k in expired:
+            self._failures.pop(k, None)
+        while len(self._failures) > self.max_ips:
+            oldest_ip = next(iter(self._failures))
+            self._failures.pop(oldest_ip, None)
 
     def is_limited(self, ip: str) -> bool:
         now = time.monotonic()
         cutoff = now - self.window_seconds
-        recent = [t for t in self._failures.get(ip, []) if t > cutoff]
-        self._failures[ip] = recent
-        return len(recent) >= self.max_failures
+        with self._lock:
+            recent = [t for t in self._failures.get(ip, []) if t > cutoff]
+            if recent:
+                self._failures[ip] = recent
+            else:
+                self._failures.pop(ip, None)
+            return len(recent) >= self.max_failures
 
     def record_failure(self, ip: str) -> None:
         now = time.monotonic()
         cutoff = now - self.window_seconds
-        recent = [t for t in self._failures.get(ip, []) if t > cutoff]
-        recent.append(now)
-        self._failures[ip] = recent
+        with self._lock:
+            recent = [t for t in self._failures.get(ip, []) if t > cutoff]
+            recent.append(now)
+            self._failures[ip] = recent
+            if len(self._failures) > self.max_ips:
+                self._prune_unlocked(now)
 
     def reset(self, ip: str) -> None:
-        self._failures.pop(ip, None)
+        with self._lock:
+            self._failures.pop(ip, None)
 
 
 # ---------------------------------------------------------------------------
@@ -438,33 +489,34 @@ class UserStore:
         clean_name = (username or "").strip()
         if not USERNAME_RE.match(clean_name):
             raise ValueError("err_invalid_username")
-        if not password or len(password) < MIN_PASSWORD_LENGTH:
+        if not password or len(password) < MIN_PASSWORD_LENGTH or len(password) > MAX_PASSWORD_LENGTH:
             raise ValueError("err_password_too_short")
         clean_role = role if role in VALID_ROLES else "user"
 
-        data = self._load()
-        if any(u["username"].lower() == clean_name.lower() for u in data["users"]):
-            raise ValueError("err_username_taken")
+        with _USERS_LOCK:
+            data = self._load()
+            if any(u["username"].lower() == clean_name.lower() for u in data["users"]):
+                raise ValueError("err_username_taken")
 
-        # First user in an empty store is always promoted to admin
-        if not data["users"]:
-            clean_role = "admin"
+            # First user in an empty store is always promoted to admin
+            if not data["users"]:
+                clean_role = "admin"
 
-        record = {
-            "id": secrets.token_hex(12),
-            "username": clean_name,
-            "password_hash": hash_password(password),
-            "role": clean_role,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "passkeys": [],
-        }
-        data["users"].append(record)
-        self._save(data)
-        return self._to_safe_user(record)
+            record = {
+                "id": secrets.token_hex(12),
+                "username": clean_name,
+                "password_hash": hash_password(password),
+                "role": clean_role,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "passkeys": [],
+            }
+            data["users"].append(record)
+            self._save(data)
+            return self._to_safe_user(record)
 
     def authenticate_password(self, username: str, password: str) -> dict | None:
         user = self.get_by_username(username)
-        if not user or not password:
+        if not user or not password or len(password) > MAX_PASSWORD_LENGTH:
             # Perform dummy PBKDF2 work to mitigate username timing enumeration
             hash_password("dummy_timing_pad")
             return None
@@ -473,42 +525,45 @@ class UserStore:
         return None
 
     def update_password(self, user_id: str, new_password: str) -> None:
-        if not new_password or len(new_password) < MIN_PASSWORD_LENGTH:
+        if not new_password or len(new_password) < MIN_PASSWORD_LENGTH or len(new_password) > MAX_PASSWORD_LENGTH:
             raise ValueError("err_password_too_short")
-        data = self._load()
-        for u in data["users"]:
-            if u["id"] == user_id:
-                u["password_hash"] = hash_password(new_password)
-                self._save(data)
-                return
+        with _USERS_LOCK:
+            data = self._load()
+            for u in data["users"]:
+                if u["id"] == user_id:
+                    u["password_hash"] = hash_password(new_password)
+                    self._save(data)
+                    return
         raise LookupError("err_user_not_found")
 
     def update_role(self, target_user_id: str, new_role: str) -> dict:
         if new_role not in VALID_ROLES:
             raise ValueError("err_invalid_role")
-        data = self._load()
-        admins = [u for u in data["users"] if u.get("role") == "admin"]
-        for u in data["users"]:
-            if u["id"] == target_user_id:
-                if u.get("role") == "admin" and new_role != "admin" and len(admins) <= 1:
-                    raise ValueError("err_cannot_remove_last_admin")
-                u["role"] = new_role
-                self._save(data)
-                return self._to_safe_user(u)
+        with _USERS_LOCK:
+            data = self._load()
+            admins = [u for u in data["users"] if u.get("role") == "admin"]
+            for u in data["users"]:
+                if u["id"] == target_user_id:
+                    if u.get("role") == "admin" and new_role != "admin" and len(admins) <= 1:
+                        raise ValueError("err_cannot_remove_last_admin")
+                    u["role"] = new_role
+                    self._save(data)
+                    return self._to_safe_user(u)
         raise LookupError("err_user_not_found")
 
     def delete_user(self, target_user_id: str, acting_user_id: str | None = None) -> None:
         if acting_user_id and target_user_id == acting_user_id:
             raise ValueError("err_cannot_delete_self")
-        data = self._load()
-        target = next((u for u in data["users"] if u["id"] == target_user_id), None)
-        if not target:
-            raise LookupError("err_user_not_found")
-        admins = [u for u in data["users"] if u.get("role") == "admin"]
-        if target.get("role") == "admin" and len(admins) <= 1:
-            raise ValueError("err_cannot_remove_last_admin")
-        data["users"] = [u for u in data["users"] if u["id"] != target_user_id]
-        self._save(data)
+        with _USERS_LOCK:
+            data = self._load()
+            target = next((u for u in data["users"] if u["id"] == target_user_id), None)
+            if not target:
+                raise LookupError("err_user_not_found")
+            admins = [u for u in data["users"] if u.get("role") == "admin"]
+            if target.get("role") == "admin" and len(admins) <= 1:
+                raise ValueError("err_cannot_remove_last_admin")
+            data["users"] = [u for u in data["users"] if u["id"] != target_user_id]
+            self._save(data)
 
     # --- Passkey (WebAuthn) Persistence ---
 
@@ -521,59 +576,63 @@ class UserStore:
         sign_count: int,
         label: str,
     ) -> dict:
-        data = self._load()
-        # Prevent duplicate credential ID across all users
-        for u in data["users"]:
-            if any(pk["credential_id"] == credential_id for pk in u.get("passkeys", [])):
-                raise ValueError("err_passkey_already_registered")
+        with _USERS_LOCK:
+            data = self._load()
+            # Prevent duplicate credential ID across all users
+            for u in data["users"]:
+                if any(pk["credential_id"] == credential_id for pk in u.get("passkeys", [])):
+                    raise ValueError("err_passkey_already_registered")
 
-        clean_label = re.sub(r"[\r\n\t]", " ", (label or "Passkey")).strip()[:60] or "Passkey"
-        for u in data["users"]:
-            if u["id"] == user_id:
-                u.setdefault("passkeys", []).append({
-                    "credential_id": credential_id,
-                    "public_key_pem": public_key_pem,
-                    "alg": alg,
-                    "sign_count": sign_count,
-                    "label": clean_label,
-                    "created_at": datetime.now(timezone.utc).isoformat(),
-                })
-                self._save(data)
-                return self._to_safe_user(u)
+            clean_label = re.sub(r"[\r\n\t]", " ", (label or "Passkey")).strip()[:60] or "Passkey"
+            for u in data["users"]:
+                if u["id"] == user_id:
+                    u.setdefault("passkeys", []).append({
+                        "credential_id": credential_id,
+                        "public_key_pem": public_key_pem,
+                        "alg": alg,
+                        "sign_count": sign_count,
+                        "label": clean_label,
+                        "created_at": datetime.now(timezone.utc).isoformat(),
+                    })
+                    self._save(data)
+                    return self._to_safe_user(u)
         raise LookupError("err_user_not_found")
 
     def remove_passkey(self, user_id: str, credential_id: str) -> dict:
-        data = self._load()
-        for u in data["users"]:
-            if u["id"] == user_id:
-                before = len(u.get("passkeys", []))
-                u["passkeys"] = [
-                    pk for pk in u.get("passkeys", []) if pk["credential_id"] != credential_id
-                ]
-                if len(u["passkeys"]) == before:
-                    raise LookupError("err_passkey_not_found")
-                self._save(data)
-                return self._to_safe_user(u)
+        with _USERS_LOCK:
+            data = self._load()
+            for u in data["users"]:
+                if u["id"] == user_id:
+                    before = len(u.get("passkeys", []))
+                    u["passkeys"] = [
+                        pk for pk in u.get("passkeys", []) if pk["credential_id"] != credential_id
+                    ]
+                    if len(u["passkeys"]) == before:
+                        raise LookupError("err_passkey_not_found")
+                    self._save(data)
+                    return self._to_safe_user(u)
         raise LookupError("err_user_not_found")
 
     def find_by_credential_id(self, credential_id: str) -> tuple[dict, dict] | None:
-        for u in self._load()["users"]:
-            for pk in u.get("passkeys", []):
-                if pk["credential_id"] == credential_id:
-                    return u, pk
+        with _USERS_LOCK:
+            for u in self._load()["users"]:
+                for pk in u.get("passkeys", []):
+                    if pk["credential_id"] == credential_id:
+                        return u, pk
         return None
 
     def update_passkey_sign_count(
         self, user_id: str, credential_id: str, new_sign_count: int
     ) -> None:
-        data = self._load()
-        for u in data["users"]:
-            if u["id"] == user_id:
-                for pk in u.get("passkeys", []):
-                    if pk["credential_id"] == credential_id:
-                        pk["sign_count"] = new_sign_count
-                        self._save(data)
-                        return
+        with _USERS_LOCK:
+            data = self._load()
+            for u in data["users"]:
+                if u["id"] == user_id:
+                    for pk in u.get("passkeys", []):
+                        if pk["credential_id"] == credential_id:
+                            pk["sign_count"] = new_sign_count
+                            self._save(data)
+                            return
 
     def has_any_passkeys(self) -> bool:
         return any(bool(u.get("passkeys")) for u in self._load()["users"])
