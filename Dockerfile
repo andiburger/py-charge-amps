@@ -25,6 +25,6 @@ ENV PYTHONUNBUFFERED=1
 EXPOSE 5000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/healthz', timeout=3)"
+  CMD python -c "import os, ssl, urllib.request; s = 'https' if os.getenv('TLS_CERT_FILE') else 'http'; ctx = ssl._create_unverified_context() if s == 'https' else None; urllib.request.urlopen(f'{s}://127.0.0.1:5000/healthz', timeout=3, context=ctx)"
 
-CMD ["hypercorn", "app:app", "--bind", "0.0.0.0:5000", "--access-logfile", "-", "--error-logfile", "-"]
+CMD ["sh", "-c", "if [ -n \"$TLS_CERT_FILE\" ] && [ -n \"$TLS_KEY_FILE\" ]; then exec hypercorn app:app --bind 0.0.0.0:5000 --certfile \"$TLS_CERT_FILE\" --keyfile \"$TLS_KEY_FILE\" --access-logfile - --error-logfile -; else exec hypercorn app:app --bind 0.0.0.0:5000 --access-logfile - --error-logfile -; fi"]

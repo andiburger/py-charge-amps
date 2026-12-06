@@ -834,6 +834,33 @@
       border-radius: 999px;
     }
 
+    /* User / Passkey Management Lists inside Modal */
+    .item-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+      margin: 0.65rem 0 0.9rem;
+    }
+
+    .item-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.6rem;
+      padding: 0.55rem 0.75rem;
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      font-size: 0.84rem;
+      flex-wrap: wrap;
+    }
+
+    .section-sep {
+      border: none;
+      border-top: 1px solid var(--border);
+      margin: 1.15rem 0;
+    }
+
     .modal-backdrop {
       position: fixed;
       inset: 0;
@@ -1280,8 +1307,18 @@
           {{ t['theme_dark'] }}
         </button>
 
+        {% if current_user.role == 'admin' %}
         <button type="button" id="openConnBtn" class="btn btn-secondary btn-sm" data-i18n="btn_conn_api" onclick="openConnModal()">
           {{ t['btn_conn_api'] }}
+        </button>
+        {% endif %}
+
+        <button type="button" id="openAccountBtn" class="btn btn-secondary btn-sm" onclick="openAccountModal()">
+          👤 <span id="navUsername">{{ current_user.username }}</span>
+        </button>
+
+        <button type="button" class="btn btn-secondary btn-sm" data-i18n="btn_logout" onclick="signOut()">
+          {{ t['btn_logout'] }}
         </button>
       </div>
     </div>
@@ -1338,9 +1375,11 @@
             >
             <span class="affix-unit">ct/kWh</span>
           </div>
+          {% if current_user.role == 'admin' %}
           <button type="button" id="savePriceBtn" class="btn btn-soft btn-sm" data-i18n="btn_save_default_price" onclick="saveDefaultPrice()">
             {{ t['btn_save_default_price'] }}
           </button>
+          {% endif %}
         </div>
 
         <div class="price-meta">
@@ -1410,6 +1449,7 @@
           >
           <div id="rfidChipsWrap" class="chips" style="margin-top: 0.5rem; margin-bottom: 0; display: none;"></div>
 
+          {% if current_user.role == 'admin' %}
           <div id="aliasEditorBox" class="alias-box">
             <label for="rfidAliasInput" data-i18n="label_rfid_alias" style="display:block; font-size:0.75rem; color:var(--text-muted); margin-bottom:0.3rem;">
               {{ t['label_rfid_alias'] }}
@@ -1427,6 +1467,7 @@
               </button>
             </div>
           </div>
+          {% endif %}
         </div>
 
         <div class="action-row">
@@ -1593,6 +1634,102 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
+  <!-- Account, Passkeys (Face ID / Touch ID) & User Management Modal -->
+  <div id="accountModalBackdrop" class="modal-backdrop" onclick="if(event.target===this) closeAccountModal()">
+    <div class="modal" style="max-width: 530px;" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle">
+      <div class="modal-header">
+        <h2 id="accountModalTitle" data-i18n="account_modal_title">{{ t['account_modal_title'] }}</h2>
+        <button type="button" class="icon-btn" onclick="closeAccountModal()" aria-label="Close">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="acctAlert" class="alert"></div>
+
+        {% if current_user.role == 'admin' %}
+        <div class="seg-control" style="width: 100%; margin-bottom: 1rem;">
+          <button type="button" id="acctTabMeBtn" class="seg-btn active" style="flex:1;" data-i18n="tab_my_account" onclick="switchAcctTab('me')">
+            {{ t['tab_my_account'] }}
+          </button>
+          <button type="button" id="acctTabUsersBtn" class="seg-btn" style="flex:1;" data-i18n="tab_users_admin" onclick="switchAcctTab('users')">
+            {{ t['tab_users_admin'] }}
+          </button>
+        </div>
+        {% endif %}
+
+        <!-- Tab 1: My Account, Passkeys (Face ID / Touch ID) & Password -->
+        <div id="acctPaneMe">
+          <h3 style="margin:0 0 0.2rem; font-size:0.95rem;" data-i18n="passkeys_heading">{{ t['passkeys_heading'] }}</h3>
+          <p style="margin:0 0 0.65rem; font-size:0.8rem; color:var(--text-muted);" data-i18n="passkeys_desc">{{ t['passkeys_desc'] }}</p>
+
+          <div id="passkeysList" class="item-list"></div>
+
+          <div id="passkeyAddWrap" class="input-group">
+            <input
+              type="text"
+              id="passkeyLabelInput"
+              maxlength="60"
+              data-i18n-placeholder="passkey_label_placeholder"
+              placeholder="{{ t['passkey_label_placeholder'] }}"
+            >
+            <button type="button" id="addPasskeyBtn" class="btn btn-soft btn-sm" data-i18n="btn_add_passkey" onclick="registerNewPasskey()">
+              {{ t['btn_add_passkey'] }}
+            </button>
+          </div>
+          <div id="passkeyHttpsNote" class="info-note" style="display:none;" data-i18n="passkey_https_hint">
+            {{ t['passkey_https_hint'] }}
+          </div>
+
+          <hr class="section-sep">
+
+          <h3 style="margin:0 0 0.7rem; font-size:0.95rem;" data-i18n="change_pwd_heading">{{ t['change_pwd_heading'] }}</h3>
+          <form onsubmit="changeOwnPassword(event)">
+            <div class="field">
+              <label for="curPwdInput" data-i18n="label_current_password">{{ t['label_current_password'] }}</label>
+              <input type="password" id="curPwdInput" autocomplete="current-password" required>
+            </div>
+            <div class="field">
+              <label for="newPwdInput" data-i18n="label_new_password">{{ t['label_new_password'] }}</label>
+              <input type="password" id="newPwdInput" autocomplete="new-password" minlength="8" required>
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm" data-i18n="btn_update_password">{{ t['btn_update_password'] }}</button>
+          </form>
+        </div>
+
+        {% if current_user.role == 'admin' %}
+        <!-- Tab 2: Admin User Management -->
+        <div id="acctPaneUsers" style="display: none;">
+          <h3 style="margin:0 0 0.5rem; font-size:0.95rem;" data-i18n="users_list_heading">{{ t['users_list_heading'] }}</h3>
+          <div id="adminUsersList" class="item-list"></div>
+
+          <hr class="section-sep">
+
+          <h3 style="margin:0 0 0.7rem; font-size:0.95rem;" data-i18n="create_user_heading">{{ t['create_user_heading'] }}</h3>
+          <form onsubmit="adminCreateUser(event)">
+            <div class="date-grid field">
+              <div>
+                <label for="newUsernameInput" data-i18n="label_username">{{ t['label_username'] }}</label>
+                <input type="text" id="newUsernameInput" autocapitalize="none" required data-i18n-placeholder="username_placeholder" placeholder="{{ t['username_placeholder'] }}">
+              </div>
+              <div>
+                <label for="newUserRoleSelect" data-i18n="label_role">{{ t['label_role'] }}</label>
+                <select id="newUserRoleSelect">
+                  <option value="user" data-i18n="role_user">{{ t['role_user'] }}</option>
+                  <option value="admin" data-i18n="role_admin">{{ t['role_admin'] }}</option>
+                </select>
+              </div>
+            </div>
+            <div class="field">
+              <label for="newUserPwdInput" data-i18n="label_new_password">{{ t['label_new_password'] }}</label>
+              <input type="password" id="newUserPwdInput" autocomplete="new-password" minlength="8" required>
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm" data-i18n="btn_create_user">{{ t['btn_create_user'] }}</button>
+          </form>
+        </div>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+
   <script>
     const I18N = {{ translations | tojson }};
     const LOCALE_MAP = { de: "de-DE", en: "en-GB", sv: "sv-SE" };
@@ -1606,6 +1743,8 @@
       maskedApiKey: {{ connection.masked_api_key | tojson }},
       email: {{ connection.email | tojson }},
       rfidAliases: {{ rfid_aliases | tojson }},
+      currentUser: {{ current_user | tojson }},
+      adminUsers: [],
       chargepoints: [],
       rfidTags: [],
       sessions: [],
@@ -1700,6 +1839,8 @@
       renderRfidChips();
       renderSecretButtons();
       renderWallboxStatus();
+      renderPasskeysList();
+      if (state.adminUsers.length) renderAdminUsersList();
       document.getElementById("wbRefreshBtn").title = tr("wallbox_refresh_title");
 
       if (state.hasQueriedSessions) {
@@ -2066,6 +2207,7 @@
       });
 
       const aliasBox = document.getElementById("aliasEditorBox");
+      if (!aliasBox) return;
       if (rawVal && current !== "all" && /^[A-Za-z0-9_-]{1,64}$/.test(rawVal)) {
         aliasBox.style.display = "block";
         document.getElementById("rfidAliasInput").value = state.rfidAliases[rawVal.toUpperCase()] || "";
@@ -2479,8 +2621,294 @@
     }
 
     document.addEventListener("keydown", e => {
-      if (e.key === "Escape") closeConnModal();
+      if (e.key === "Escape") {
+        closeConnModal();
+        closeAccountModal();
+      }
     });
+
+    /* Auth, Passkeys (Face ID / Touch ID) & User Management JS */
+    function b64urlToBytes(b64url) {
+      const pad = "=".repeat((4 - (b64url.length % 4)) % 4);
+      const b64 = (b64url + pad).replace(/-/g, "+").replace(/_/g, "/");
+      const raw = atob(b64);
+      const arr = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i);
+      return arr;
+    }
+
+    function bytesToB64url(buf) {
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+
+    function defaultDevicePasskeyLabel() {
+      const ua = navigator.userAgent || "";
+      if (/iPhone/i.test(ua)) return "iPhone (Face ID)";
+      if (/iPad/i.test(ua)) return "iPad (Face ID / Touch ID)";
+      if (/Macintosh|Mac OS X/i.test(ua)) return "Mac (Touch ID)";
+      if (/Windows/i.test(ua)) return "Windows Hello";
+      if (/Android/i.test(ua)) return "Android Passkey";
+      return "Passkey";
+    }
+
+    async function signOut() {
+      try {
+        await fetch("/api/auth/logout", { method: "POST", headers: apiHeaders(false) });
+      } catch (_) {}
+      window.location.href = "/login";
+    }
+
+    function setAcctAlert(msg, type) {
+      const el = document.getElementById("acctAlert");
+      el.textContent = msg;
+      el.className = `alert show ${type}`;
+    }
+
+    function openAccountModal() {
+      document.getElementById("acctAlert").className = "alert";
+      const lblInp = document.getElementById("passkeyLabelInput");
+      if (lblInp && !lblInp.value) lblInp.value = defaultDevicePasskeyLabel();
+
+      const isIpHost = /^(\d{1,3}\.){3}\d{1,3}$/.test(location.hostname) || location.hostname.startsWith("[");
+      const canPasskey = Boolean(window.PublicKeyCredential && window.isSecureContext && !isIpHost);
+      document.getElementById("passkeyAddWrap").style.display = canPasskey ? "flex" : "none";
+      document.getElementById("passkeyHttpsNote").style.display = canPasskey ? "none" : "block";
+
+      renderPasskeysList();
+      document.getElementById("accountModalBackdrop").classList.add("open");
+      if (state.currentUser.role === "admin") {
+        loadAdminUsers();
+      }
+    }
+
+    function closeAccountModal() {
+      document.getElementById("accountModalBackdrop").classList.remove("open");
+    }
+
+    function switchAcctTab(tab) {
+      const isUsers = tab === "users";
+      document.getElementById("acctPaneMe").style.display = isUsers ? "none" : "block";
+      const usersPane = document.getElementById("acctPaneUsers");
+      if (usersPane) usersPane.style.display = isUsers ? "block" : "none";
+      document.getElementById("acctTabMeBtn").classList.toggle("active", !isUsers);
+      document.getElementById("acctTabUsersBtn").classList.toggle("active", isUsers);
+      if (isUsers) loadAdminUsers();
+    }
+
+    function renderPasskeysList() {
+      const wrap = document.getElementById("passkeysList");
+      if (!wrap) return;
+      const pks = (state.currentUser && state.currentUser.passkeys) || [];
+      if (!pks.length) {
+        wrap.innerHTML = `<div style="font-size:0.82rem; color:var(--text-muted);">${escapeHtml(tr("no_passkeys_yet"))}</div>`;
+        return;
+      }
+      wrap.innerHTML = pks.map(pk => `
+        <div class="item-row">
+          <div>
+            <strong>🔐 ${escapeHtml(pk.label)}</strong>
+            <div style="font-size:0.73rem; color:var(--text-muted);">${escapeHtml(formatIsoDateTime(pk.created_at))}</div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="removePasskey('${escapeHtml(pk.credential_id)}')">
+            ${escapeHtml(tr("btn_delete"))}
+          </button>
+        </div>
+      `).join("");
+    }
+
+    async function registerNewPasskey() {
+      const btn = document.getElementById("addPasskeyBtn");
+      btn.disabled = true;
+      try {
+        const optRes = await fetch("/api/auth/passkey/register/options", {
+          method: "POST",
+          headers: apiHeaders(true),
+          body: JSON.stringify({}),
+        });
+        const optData = await optRes.json();
+        if (!optRes.ok || !optData.ok) {
+          setAcctAlert(optData.error || tr("err_passkey_failed"), "err");
+          return;
+        }
+
+        const pubKey = optData.publicKey;
+        pubKey.challenge = b64urlToBytes(pubKey.challenge);
+        pubKey.user.id = b64urlToBytes(pubKey.user.id);
+        if (pubKey.excludeCredentials) {
+          pubKey.excludeCredentials = pubKey.excludeCredentials.map(c => ({
+            ...c,
+            id: b64urlToBytes(c.id),
+          }));
+        }
+
+        const cred = await navigator.credentials.create({ publicKey: pubKey });
+        const label = document.getElementById("passkeyLabelInput").value.trim() || defaultDevicePasskeyLabel();
+
+        const verRes = await fetch("/api/auth/passkey/register/verify", {
+          method: "POST",
+          headers: apiHeaders(true),
+          body: JSON.stringify({
+            label,
+            clientDataJSON: bytesToB64url(cred.response.clientDataJSON),
+            attestationObject: bytesToB64url(cred.response.attestationObject),
+          }),
+        });
+        const verData = await verRes.json();
+        if (!verRes.ok || !verData.ok) {
+          setAcctAlert(verData.error || tr("err_passkey_failed"), "err");
+          return;
+        }
+
+        state.currentUser = verData.user;
+        renderPasskeysList();
+        setAcctAlert(verData.message, "ok");
+      } catch (err) {
+        if (err && err.name !== "NotAllowedError") {
+          setAcctAlert(tr("err_passkey_failed"), "err");
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function removePasskey(credId) {
+      try {
+        const res = await fetch(`/api/auth/passkey/${encodeURIComponent(credId)}`, {
+          method: "DELETE",
+          headers: apiHeaders(false),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          setAcctAlert(data.error || tr("msg_network_error"), "err");
+          return;
+        }
+        state.currentUser = data.user;
+        renderPasskeysList();
+        setAcctAlert(data.message, "ok");
+      } catch (_) {
+        setAcctAlert(tr("msg_network_error"), "err");
+      }
+    }
+
+    async function changeOwnPassword(e) {
+      e.preventDefault();
+      try {
+        const res = await fetch("/api/auth/password", {
+          method: "POST",
+          headers: apiHeaders(true),
+          body: JSON.stringify({
+            current_password: document.getElementById("curPwdInput").value,
+            new_password: document.getElementById("newPwdInput").value,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          setAcctAlert(data.error || tr("msg_network_error"), "err");
+          return;
+        }
+        document.getElementById("curPwdInput").value = "";
+        document.getElementById("newPwdInput").value = "";
+        setAcctAlert(data.message, "ok");
+      } catch (_) {
+        setAcctAlert(tr("msg_network_error"), "err");
+      }
+    }
+
+    /* Admin User Management */
+    async function loadAdminUsers() {
+      try {
+        const res = await fetch("/api/users", { headers: apiHeaders(false) });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+          state.adminUsers = data.users || [];
+          renderAdminUsersList();
+        }
+      } catch (_) {}
+    }
+
+    function renderAdminUsersList() {
+      const wrap = document.getElementById("adminUsersList");
+      if (!wrap) return;
+      wrap.innerHTML = state.adminUsers.map(u => {
+        const isSelf = u.id === state.currentUser.id;
+        return `
+          <div class="item-row">
+            <div>
+              <strong>${escapeHtml(u.username)}</strong>
+              <span class="hint-badge ${u.role === 'admin' ? 'saved' : ''}" style="margin-left:0.35rem;">${escapeHtml(u.role)}</span>
+              ${u.passkey_count > 0 ? `<span class="hint-badge" style="margin-left:0.25rem;">🔐 ${u.passkey_count}</span>` : ""}
+            </div>
+            <div style="display:flex; gap:0.35rem; align-items:center; flex-wrap:wrap;">
+              <button type="button" class="btn btn-secondary btn-sm" onclick="adminPromptResetPwd('${escapeHtml(u.id)}', '${escapeHtml(u.username)}')">
+                ${escapeHtml(tr("btn_reset_pwd"))}
+              </button>
+              ${!isSelf ? `
+                <button type="button" class="btn btn-secondary btn-sm" onclick="adminDeleteUser('${escapeHtml(u.id)}')">
+                  ${escapeHtml(tr("btn_delete"))}
+                </button>
+              ` : ""}
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function adminCreateUser(e) {
+      e.preventDefault();
+      try {
+        const res = await fetch("/api/users", {
+          method: "POST",
+          headers: apiHeaders(true),
+          body: JSON.stringify({
+            username: document.getElementById("newUsernameInput").value.trim(),
+            password: document.getElementById("newUserPwdInput").value,
+            role: document.getElementById("newUserRoleSelect").value,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          setAcctAlert(data.error || tr("msg_network_error"), "err");
+          return;
+        }
+        document.getElementById("newUsernameInput").value = "";
+        document.getElementById("newUserPwdInput").value = "";
+        state.adminUsers = data.users || [];
+        renderAdminUsersList();
+        setAcctAlert(data.message, "ok");
+      } catch (_) {
+        setAcctAlert(tr("msg_network_error"), "err");
+      }
+    }
+
+    async function adminPromptResetPwd(userId, username) {
+      const nextPwd = window.prompt(tr("prompt_new_pwd", { username }));
+      if (!nextPwd) return;
+      const res = await fetch(`/api/users/${encodeURIComponent(userId)}/password`, {
+        method: "POST",
+        headers: apiHeaders(true),
+        body: JSON.stringify({ password: nextPwd }),
+      });
+      const data = await res.json();
+      setAcctAlert(data.ok ? data.message : (data.error || tr("msg_network_error")), data.ok ? "ok" : "err");
+    }
+
+    async function adminDeleteUser(userId) {
+      const res = await fetch(`/api/users/${encodeURIComponent(userId)}`, {
+        method: "DELETE",
+        headers: apiHeaders(false),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        setAcctAlert(data.error || tr("msg_network_error"), "err");
+        return;
+      }
+      state.adminUsers = data.users || [];
+      renderAdminUsersList();
+      setAcctAlert(data.message, "ok");
+    }
 
     document.addEventListener("DOMContentLoaded", () => {
       const storedLang = localStorage.getItem("lang");

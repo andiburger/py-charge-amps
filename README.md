@@ -7,6 +7,10 @@ A modern Flask web application for querying, previewing, and exporting EV chargi
 
 ## Features
 
+- **User Management & Biometric Passkeys (WebAuthn):**
+  - First-run administrator setup protects your charging data and settings out of the box
+  - **1-Tap Biometric & Passkey Sign-In** via **Apple Face ID (iOS)**, **Touch ID (macOS)**, **Windows Hello**, passkey managers (**iCloud Keychain**, **KeePassium**, **1Password**, **Bitwarden**), or **Password** (PBKDF2-HMAC-SHA256 + brute-force rate limiting)
+  - Role-based access control: **`admin`** (full configuration & user management) and **`user`** (session preview, charts & Excel/PDF/CSV exports)
 - **Multi-Language UI & Exports (i18n):** Switch seamlessly between **Deutsch (`DE`)**, **English (`EN`)**, and **Svenska (`SV`)** at any time — translating the entire dashboard, settings, API validation messages, and generated Excel workbooks.
 - **Decoupled Configuration:** Electricity pricing (`ct/kWh`) and API connection credentials (`Email`, `Password`, `API Key`, `Base URL`) are managed and saved completely independently of one another.
 - **Hardened Security & Reliability:**
@@ -116,9 +120,19 @@ hypercorn app:app --bind 0.0.0.0:5000
 
 ## How to Use
 
-1. **Set Electricity Price:** Enter your price in `ct/kWh` (e.g., `27.43` or `27,43`) directly on the main dashboard. Click **Save as Default** to persist it independently of your API credentials, or type a one-off price for a single export.
-2. **Configure API Connection:** Click **⚙️ Connection & API** in the top bar, enter your Charge Amps `Email`, `Password`, `API Key`, and `Base URL` (`https://eapi.charge.space`), optionally click **🔌 Test Connection**, and save.
-3. **Preview & Export:** Select a date range, optionally filter by station/connector or click an RFID chip, and click **🔍 Preview** to inspect sessions live or **📥 Excel (.xlsx)** to download the spreadsheet.
+1. **Initial Admin & Passkey Setup:** On first visit, create your administrator account at `/setup`. Click **👤 `<username>`** in the top bar → **➕ Add Passkey** to link macOS Touch ID (`localhost` or `https://`), iOS Face ID (`https://<hostname>`), or your passkey vault. You can also add standard `user` accounts in the **User Management** tab.
+2. **Set Electricity Price:** Enter your price in `ct/kWh` (e.g., `27.43` or `27,43`) directly on the main dashboard. Click **Save as Default** to persist it independently of your API credentials, or type a one-off price for a single export.
+3. **Configure API Connection:** Click **⚙️ Connection & API** in the top bar, enter your Charge Amps `Email`, `Password`, `API Key`, and `Base URL` (`https://eapi.charge.space`), optionally click **🔌 Test Connection**, and save.
+4. **Preview & Export:** Select a date range, optionally filter by station/connector or click an RFID chip, and click **🔍 Preview** (toggle between **Sessions** and **Monthly** chart view) or export as **Excel (`.xlsx`)**, **PDF (`.pdf`)**, or **CSV (`.csv`)**.
+
+---
+
+## HTTPS for iOS Face ID over Wi-Fi / LAN
+
+WebAuthn Passkeys (Face ID / Touch ID) work immediately on `http://localhost:5000` on macOS, and require **HTTPS on a hostname/domain** (`https://<hostname>`, not plain HTTP or raw IP addresses) when accessed remotely (e.g., from an iPhone over Wi-Fi):
+
+- **Behind a Reverse Proxy (Caddy / Nginx / Synology / Tailscale):** Set `TRUST_PROXY=true` in `docker-compose.yml` so Flask recognizes `X-Forwarded-Proto: https`.
+- **Direct Container / Local HTTPS (e.g., via [`mkcert`](https://github.com/FiloSottile/mkcert)):** Place `tls.crt` and `tls.key` into `./config` (or `./data` locally) and set `TLS_CERT_FILE=/data/tls.crt` and `TLS_KEY_FILE=/data/tls.key`.
 
 ---
 

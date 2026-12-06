@@ -1,23 +1,38 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 import hmac
 import os
 import re
+import secrets
 import time
 from aiohttp import ClientError, ClientResponseError
 from dotenv import load_dotenv
 from flask import (
     Flask,
     Response,
+    g,
     has_request_context,
     jsonify,
+    redirect,
     render_template,
     request,
     send_file,
+    session,
 )
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from chargeampscfgparser import ChargeAmpsCfgParser, DEFAULT_BASE_URL
 from chargeampsclient import Client, UNUSED_RFID_SLOT
 from exportwriters import CsvResult, PdfResult
+from utils.auth import (
+    LoginRateLimiter,
+    UserStore,
+    b64url_encode,
+    get_or_create_flask_secret_key,
+    resolve_users_path,
+    verify_password,
+    verify_webauthn_assertion,
+    verify_webauthn_registration,
+)
 from utils.i18n import (
     DEFAULT_LANGUAGE,
     SUPPORTED_LANGUAGES,
@@ -50,15 +65,53 @@ log.info(
 )
 
 app = Flask(__name__)
+app.secret_key = get_or_create_flask_secret_key(ENV_PATH)
 app.config["TEMPLATES_AUTO_RELOAD"] = True
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024  # 64 KiB max request payload
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
+
+if os.getenv("TRUST_PROXY", "").lower() in ("1", "true", "yes"):
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)  # type: ignore[assignment]
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+login_limiter = LoginRateLimiter(max_failures=8, window_seconds=300)
+
+PUBLIC_AUTH_PATHS = {
+    "/login",
+    "/setup",
+    "/api/auth/setup",
+    "/api/auth/login",
+    "/api/auth/logout",
+    "/api/auth/passkey/login/options",
+    "/api/auth/passkey/login/verify",
+    "/api/config/language",
+}
+ADMIN_ONLY_PREFIXES = (
+    "/config",
+    "/generate_cfg",
+    "/api/config/connection",
+    "/api/config/test",
+    "/api/config/price",
+    "/api/config/rfid_alias",
+    "/api/users",
+)
 
 
 def _get_cfg() -> ChargeAmpsCfgParser:
     _, cfg_path = resolve_config_paths()
     return ChargeAmpsCfgParser(cfg_path)
+
+
+def _get_user_store() -> UserStore:
+    return UserStore(resolve_users_path())
+
+
+def _webauthn_rp_and_origin() -> tuple[str, str]:
+    rp_id = os.getenv("WEBAUTHN_RP_ID") or request.host.split(":")[0].strip("[]")
+    origin = os.getenv("WEBAUTHN_ORIGIN") or f"{request.scheme}://{request.host}"
+    return rp_id, origin
 
 
 def _resolve_request_lang(cfg: ChargeAmpsCfgParser | None = None, payload: dict | None = None) -> str:
@@ -70,6 +123,9 @@ def _resolve_request_lang(cfg: ChargeAmpsCfgParser | None = None, payload: dict 
     header_lang = request.headers.get("X-Language")
     if header_lang:
         return normalize_language(header_lang)
+    sess_lang = session.get("ui_lang")
+    if sess_lang:
+        return normalize_language(sess_lang)
     active_cfg = cfg or _get_cfg()
     saved_lang = active_cfg.get_language()
     if saved_lang:
@@ -79,34 +135,83 @@ def _resolve_request_lang(cfg: ChargeAmpsCfgParser | None = None, payload: dict 
 
 
 @app.before_request
-def _enforce_optional_basic_auth() -> Response | None:
-    expected_password = os.getenv("APP_PASSWORD", "")
-    if not expected_password or request.path == "/healthz":
+def _enforce_authentication() -> Response | None:
+    if request.path == "/healthz" or request.path.startswith("/static/"):
         return None
 
-    expected_username = os.getenv("APP_USERNAME", "")
-    auth = request.authorization
-    if auth is not None:
-        user_ok = (
-            hmac.compare_digest(auth.username or "", expected_username)
-            if expected_username
-            else True
-        )
-        pass_ok = hmac.compare_digest(auth.password or "", expected_password)
-        if user_ok and pass_ok:
-            return None
+    # Optional extra HTTP Basic Auth wall if APP_PASSWORD is set
+    expected_password = os.getenv("APP_PASSWORD", "")
+    if expected_password:
+        expected_username = os.getenv("APP_USERNAME", "")
+        auth = request.authorization
+        basic_ok = False
+        if auth is not None:
+            user_ok = (
+                hmac.compare_digest(auth.username or "", expected_username)
+                if expected_username
+                else True
+            )
+            pass_ok = hmac.compare_digest(auth.password or "", expected_password)
+            basic_ok = user_ok and pass_ok
+        if not basic_ok:
+            if auth is not None:
+                log.warning(
+                    "Basic auth rejected: ip=%s path=%s", request.remote_addr, request.path
+                )
+            else:
+                log.debug(
+                    "Basic auth challenge: ip=%s path=%s", request.remote_addr, request.path
+                )
+            return Response(
+                translate("err_auth_required", DEFAULT_LANGUAGE),
+                401,
+                {"WWW-Authenticate": 'Basic realm="Charge Amps Extractor"'},
+            )
 
-    if auth is not None:
-        log.warning(
-            "Basic auth rejected: ip=%s path=%s", request.remote_addr, request.path
-        )
-    else:
-        log.debug("Basic auth challenge: ip=%s path=%s", request.remote_addr, request.path)
-    return Response(
-        translate("err_auth_required", DEFAULT_LANGUAGE),
-        401,
-        {"WWW-Authenticate": 'Basic realm="Charge Amps Extractor"'},
-    )
+    store = _get_user_store()
+    lang = _resolve_request_lang()
+    is_api = request.path.startswith("/api/") or request.path == "/get_rfid_tags" or request.method != "GET"
+
+    if not store.has_users():
+        g.current_user = None
+        if request.path in ("/setup", "/api/auth/setup", "/api/config/language"):
+            return None
+        if is_api:
+            return (
+                jsonify({"ok": False, "error": translate("err_setup_required", lang), "setup_required": True}),
+                401,
+            )
+        return redirect("/setup")
+
+    session_uid = session.get("user_id")
+    raw_user = store.get_by_id(session_uid) if session_uid else None
+    if raw_user is None:
+        session.pop("user_id", None)
+        g.current_user = None
+        if request.path == "/setup":
+            return redirect("/login")
+        if request.path == "/api/auth/setup":
+            return jsonify({"ok": False, "error": translate("err_forbidden_admin", lang)}), 403
+        if request.path in PUBLIC_AUTH_PATHS:
+            return None
+        if is_api:
+            return jsonify({"ok": False, "error": translate("err_auth_required", lang)}), 401
+        return redirect("/login")
+
+    g.current_user = UserStore._to_safe_user(raw_user)
+    if request.path in ("/login", "/setup") and request.method == "GET":
+        return redirect("/")
+    if request.path == "/api/auth/setup":
+        return jsonify({"ok": False, "error": translate("err_forbidden_admin", lang)}), 403
+
+    if g.current_user["role"] != "admin":
+        if request.path == "/api/config" or any(
+            request.path.startswith(p) for p in ADMIN_ONLY_PREFIXES
+        ):
+            if request.path == "/config" and request.method == "GET":
+                return redirect("/")
+            return jsonify({"ok": False, "error": translate("err_forbidden_admin", lang)}), 403
+    return None
 
 
 @app.after_request
@@ -118,10 +223,11 @@ def _apply_security_headers(response: Response) -> Response:
         "Content-Security-Policy",
         "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
     )
-    if (
-        request.path.startswith("/api/")
-        or request.path in ("/config", "/generate_cfg", "/healthz")
-    ):
+    if request.is_secure:
+        response.headers.setdefault(
+            "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+        )
+    if not request.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -293,6 +399,7 @@ async def index():
 
     return render_template(
         "index.html",
+        current_user=g.current_user,
         connection=_safe_connection_payload(conn),
         price_kwh=saved_price,
         rfid_aliases=cfg.get_rfid_aliases(),
@@ -301,6 +408,395 @@ async def index():
         t=TRANSLATIONS[lang],
         translations=TRANSLATIONS,
     )
+
+
+# ---------------------------------------------------------------------------
+# Authentication, Passkeys (Face ID / Touch ID), and User Management Routes
+# ---------------------------------------------------------------------------
+
+@app.route("/setup", methods=["GET"])
+def show_setup_page():
+    lang = _resolve_request_lang()
+    return render_template(
+        "login.html",
+        mode="setup",
+        has_passkeys=False,
+        current_lang=lang,
+        t=TRANSLATIONS[lang],
+        translations=TRANSLATIONS,
+    )
+
+
+@app.route("/login", methods=["GET"])
+def show_login_page():
+    store = _get_user_store()
+    lang = _resolve_request_lang()
+    return render_template(
+        "login.html",
+        mode="login",
+        has_passkeys=store.has_any_passkeys(),
+        current_lang=lang,
+        t=TRANSLATIONS[lang],
+        translations=TRANSLATIONS,
+    )
+
+
+@app.route("/api/auth/setup", methods=["POST"])
+def api_auth_setup():
+    store = _get_user_store()
+    data = request.get_json(silent=True) or request.form or {}
+    lang = _resolve_request_lang(payload=data)
+    if store.has_users():
+        return jsonify({"ok": False, "error": translate("err_forbidden_admin", lang)}), 403
+
+    try:
+        user = store.create_user(
+            username=data.get("username", ""),
+            password=data.get("password", ""),
+            role="admin",
+        )
+        session.clear()
+        session["user_id"] = user["id"]
+        session.permanent = True
+        log.info("Initial administrator account created: username=%s", user["username"])
+        return jsonify({"ok": True, "user": user})
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": translate(str(exc), lang)}), 400
+
+
+@app.route("/api/auth/login", methods=["POST"])
+def api_auth_login():
+    data = request.get_json(silent=True) or request.form or {}
+    lang = _resolve_request_lang(payload=data)
+    client_ip = request.remote_addr or "unknown"
+
+    if login_limiter.is_limited(client_ip):
+        log.warning("Rate-limited login attempt from ip=%s", client_ip)
+        return jsonify({"ok": False, "error": translate("err_too_many_attempts", lang)}), 429
+
+    store = _get_user_store()
+    user = store.authenticate_password(
+        username=data.get("username", ""),
+        password=data.get("password", ""),
+    )
+    if not user:
+        login_limiter.record_failure(client_ip)
+        log.warning("Failed password login from ip=%s", client_ip)
+        return jsonify({"ok": False, "error": translate("err_invalid_credentials", lang)}), 401
+
+    login_limiter.reset(client_ip)
+    session.clear()
+    session["user_id"] = user["id"]
+    session.permanent = True
+    log.info("Password sign-in succeeded: user=%s role=%s", user["username"], user["role"])
+    return jsonify({"ok": True, "user": user})
+
+
+@app.route("/api/auth/logout", methods=["POST"])
+def api_auth_logout():
+    session.clear()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/auth/me", methods=["GET"])
+def api_auth_me():
+    return jsonify({"ok": True, "user": g.current_user})
+
+
+@app.route("/api/auth/password", methods=["POST"])
+def api_auth_change_password():
+    data = request.get_json(silent=True) or request.form or {}
+    lang = _resolve_request_lang(payload=data)
+    store = _get_user_store()
+    raw_user = store.get_by_id(g.current_user["id"])
+    if not raw_user or not verify_password(
+        data.get("current_password", ""), raw_user.get("password_hash", "")
+    ):
+        return jsonify({"ok": False, "error": translate("err_wrong_current_password", lang)}), 400
+
+    try:
+        store.update_password(g.current_user["id"], data.get("new_password", ""))
+        log.info("Password changed by user=%s", g.current_user["username"])
+        return jsonify({"ok": True, "message": translate("ok_password_updated", lang)})
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": translate(str(exc), lang)}), 400
+
+
+@app.route("/api/auth/passkey/register/options", methods=["POST"])
+def api_passkey_register_options():
+    store = _get_user_store()
+    raw_user = store.get_by_id(g.current_user["id"])
+    rp_id, origin = _webauthn_rp_and_origin()
+    challenge = b64url_encode(secrets.token_bytes(32))
+    session["webauthn_reg"] = {
+        "challenge": challenge,
+        "rp_id": rp_id,
+        "origin": origin,
+        "ts": time.time(),
+    }
+    exclude_creds = [
+        {"type": "public-key", "id": pk["credential_id"]}
+        for pk in (raw_user.get("passkeys", []) if raw_user else [])
+    ]
+    return jsonify({
+        "ok": True,
+        "publicKey": {
+            "challenge": challenge,
+            "rp": {"name": "Charge Amps Extractor", "id": rp_id},
+            "user": {
+                "id": b64url_encode(g.current_user["id"].encode("utf-8")),
+                "name": g.current_user["username"],
+                "displayName": g.current_user["username"],
+            },
+            "pubKeyCredParams": [
+                {"type": "public-key", "alg": -7},    # ES256 (Face ID / Touch ID)
+                {"type": "public-key", "alg": -257},  # RS256 (Windows Hello / Security Keys)
+            ],
+            "timeout": 60000,
+            "attestation": "none",
+            "authenticatorSelection": {
+                "authenticatorAttachment": "platform",
+                "residentKey": "preferred",
+                "userVerification": "required",
+            },
+            "excludeCredentials": exclude_creds,
+        },
+    })
+
+
+@app.route("/api/auth/passkey/register/verify", methods=["POST"])
+def api_passkey_register_verify():
+    data = request.get_json(silent=True) or {}
+    lang = _resolve_request_lang(payload=data)
+    reg_ctx = session.pop("webauthn_reg", None)
+    if not reg_ctx or (time.time() - float(reg_ctx.get("ts", 0))) > 300:
+        return jsonify({"ok": False, "error": translate("err_passkey_failed", lang)}), 400
+
+    try:
+        verified = verify_webauthn_registration(
+            client_data_b64=data.get("clientDataJSON", ""),
+            attestation_b64=data.get("attestationObject", ""),
+            expected_challenge=reg_ctx["challenge"],
+            expected_origin=reg_ctx["origin"],
+            expected_rp_id=reg_ctx["rp_id"],
+        )
+        store = _get_user_store()
+        updated_user = store.add_passkey(
+            user_id=g.current_user["id"],
+            credential_id=verified["credential_id"],
+            public_key_pem=verified["public_key_pem"],
+            alg=verified["alg"],
+            sign_count=verified["sign_count"],
+            label=data.get("label") or "Passkey",
+        )
+        log.info("Passkey registered for user=%s", g.current_user["username"])
+        return jsonify({
+            "ok": True,
+            "user": updated_user,
+            "message": translate("ok_passkey_registered", lang),
+        })
+    except ValueError as exc:
+        err_key = str(exc) if str(exc).startswith("err_") else "err_passkey_failed"
+        log.warning("Passkey registration failed for user=%s: %s", g.current_user["username"], exc)
+        return jsonify({"ok": False, "error": translate(err_key, lang)}), 400
+
+
+@app.route("/api/auth/passkey/<credential_id>", methods=["DELETE"])
+def api_passkey_delete(credential_id: str):
+    lang = _resolve_request_lang()
+    store = _get_user_store()
+    try:
+        updated_user = store.remove_passkey(g.current_user["id"], credential_id)
+        log.info("Passkey removed by user=%s", g.current_user["username"])
+        return jsonify({
+            "ok": True,
+            "user": updated_user,
+            "message": translate("ok_passkey_removed", lang),
+        })
+    except LookupError as exc:
+        return jsonify({"ok": False, "error": translate(str(exc), lang)}), 404
+
+
+@app.route("/api/auth/passkey/login/options", methods=["POST"])
+def api_passkey_login_options():
+    data = request.get_json(silent=True) or {}
+    store = _get_user_store()
+    rp_id, origin = _webauthn_rp_and_origin()
+    challenge = b64url_encode(secrets.token_bytes(32))
+    session["webauthn_auth"] = {
+        "challenge": challenge,
+        "rp_id": rp_id,
+        "origin": origin,
+        "ts": time.time(),
+    }
+
+    username = (data.get("username") or "").strip()
+    allow_creds = []
+    if username:
+        u = store.get_by_username(username)
+        if u:
+            allow_creds = [
+                {
+                    "type": "public-key",
+                    "id": pk["credential_id"],
+                    "transports": ["internal"],
+                }
+                for pk in u.get("passkeys", [])
+            ]
+    else:
+        for u in store.list_users_safe():
+            for pk in u.get("passkeys", []):
+                allow_creds.append({
+                    "type": "public-key",
+                    "id": pk["credential_id"],
+                    "transports": ["internal"],
+                })
+
+    return jsonify({
+        "ok": True,
+        "publicKey": {
+            "challenge": challenge,
+            "rpId": rp_id,
+            "timeout": 60000,
+            "userVerification": "required",
+            "allowCredentials": allow_creds,
+        },
+    })
+
+
+@app.route("/api/auth/passkey/login/verify", methods=["POST"])
+def api_passkey_login_verify():
+    data = request.get_json(silent=True) or {}
+    lang = _resolve_request_lang(payload=data)
+    client_ip = request.remote_addr or "unknown"
+
+    if login_limiter.is_limited(client_ip):
+        return jsonify({"ok": False, "error": translate("err_too_many_attempts", lang)}), 429
+
+    auth_ctx = session.pop("webauthn_auth", None)
+    if not auth_ctx or (time.time() - float(auth_ctx.get("ts", 0))) > 300:
+        return jsonify({"ok": False, "error": translate("err_passkey_failed", lang)}), 400
+
+    store = _get_user_store()
+    cred_id = (data.get("credentialId") or "").strip()
+    found = store.find_by_credential_id(cred_id)
+    if not found:
+        login_limiter.record_failure(client_ip)
+        return jsonify({"ok": False, "error": translate("err_passkey_failed", lang)}), 401
+
+    raw_user, pk = found
+    try:
+        updated_count = verify_webauthn_assertion(
+            client_data_b64=data.get("clientDataJSON", ""),
+            authenticator_data_b64=data.get("authenticatorData", ""),
+            signature_b64=data.get("signature", ""),
+            expected_challenge=auth_ctx["challenge"],
+            expected_origin=auth_ctx["origin"],
+            expected_rp_id=auth_ctx["rp_id"],
+            stored_public_key_pem=pk["public_key_pem"],
+            stored_alg=int(pk["alg"]),
+            stored_sign_count=int(pk.get("sign_count", 0)),
+        )
+        store.update_passkey_sign_count(raw_user["id"], cred_id, updated_count)
+        login_limiter.reset(client_ip)
+        safe_user = UserStore._to_safe_user(raw_user)
+        session.clear()
+        session["user_id"] = safe_user["id"]
+        session.permanent = True
+        log.info("User signed in via passkey: username=%s", safe_user["username"])
+        return jsonify({"ok": True, "user": safe_user})
+    except ValueError as exc:
+        login_limiter.record_failure(client_ip)
+        log.warning("Passkey assertion failed from ip=%s: %s", client_ip, exc)
+        return jsonify({"ok": False, "error": translate("err_passkey_failed", lang)}), 401
+
+
+# --- Admin User Management CRUD ---
+
+@app.route("/api/users", methods=["GET"])
+def api_list_users():
+    return jsonify({"ok": True, "users": _get_user_store().list_users_safe()})
+
+
+@app.route("/api/users", methods=["POST"])
+def api_create_user():
+    data = request.get_json(silent=True) or request.form or {}
+    lang = _resolve_request_lang(payload=data)
+    try:
+        created = _get_user_store().create_user(
+            username=data.get("username", ""),
+            password=data.get("password", ""),
+            role=data.get("role", "user"),
+        )
+        log.info(
+            "Admin %s created user=%s role=%s",
+            g.current_user["username"],
+            created["username"],
+            created["role"],
+        )
+        return jsonify({
+            "ok": True,
+            "user": created,
+            "users": _get_user_store().list_users_safe(),
+            "message": translate("ok_user_created", lang),
+        })
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": translate(str(exc), lang)}), 400
+
+
+@app.route("/api/users/<target_id>/password", methods=["POST"])
+def api_admin_reset_user_password(target_id: str):
+    data = request.get_json(silent=True) or request.form or {}
+    lang = _resolve_request_lang(payload=data)
+    try:
+        _get_user_store().update_password(target_id, data.get("password", ""))
+        log.info("Admin %s reset password for user_id=%s", g.current_user["username"], target_id)
+        return jsonify({"ok": True, "message": translate("ok_password_updated", lang)})
+    except LookupError as exc:
+        return jsonify({"ok": False, "error": translate(str(exc), lang)}), 404
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": translate(str(exc), lang)}), 400
+
+
+@app.route("/api/users/<target_id>/role", methods=["POST"])
+def api_admin_update_user_role(target_id: str):
+    data = request.get_json(silent=True) or request.form or {}
+    lang = _resolve_request_lang(payload=data)
+    try:
+        updated = _get_user_store().update_role(target_id, data.get("role", ""))
+        log.info(
+            "Admin %s updated role for user=%s to %s",
+            g.current_user["username"],
+            updated["username"],
+            updated["role"],
+        )
+        return jsonify({
+            "ok": True,
+            "user": updated,
+            "users": _get_user_store().list_users_safe(),
+            "message": translate("ok_role_updated", lang),
+        })
+    except LookupError as exc:
+        return jsonify({"ok": False, "error": translate(str(exc), lang)}), 404
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": translate(str(exc), lang)}), 400
+
+
+@app.route("/api/users/<target_id>", methods=["DELETE"])
+def api_admin_delete_user(target_id: str):
+    lang = _resolve_request_lang()
+    try:
+        _get_user_store().delete_user(target_id, acting_user_id=g.current_user["id"])
+        log.info("Admin %s deleted user_id=%s", g.current_user["username"], target_id)
+        return jsonify({
+            "ok": True,
+            "users": _get_user_store().list_users_safe(),
+            "message": translate("ok_user_deleted", lang),
+        })
+    except LookupError as exc:
+        return jsonify({"ok": False, "error": translate(str(exc), lang)}), 404
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": translate(str(exc), lang)}), 400
 
 
 @app.route("/api/config", methods=["GET"])
@@ -343,10 +839,12 @@ def api_save_rfid_alias():
 @app.route("/api/config/language", methods=["POST"])
 def api_save_language():
     data = request.get_json(silent=True) or request.form or {}
-    raw_lang = data.get("language") or data.get("lang")
-    saved_lang = _get_cfg().save_language(raw_lang)
-    log.info("Language preference saved: %s", saved_lang)
-    return jsonify({"ok": True, "language": saved_lang})
+    raw_lang = normalize_language(data.get("language") or data.get("lang"))
+    session["ui_lang"] = raw_lang
+    if getattr(g, "current_user", None) and g.current_user.get("role") == "admin":
+        _get_cfg().save_language(raw_lang)
+        log.info("Language preference saved: %s", raw_lang)
+    return jsonify({"ok": True, "language": raw_lang})
 
 
 @app.route("/api/config/price", methods=["POST"])
@@ -844,4 +1342,7 @@ if __name__ == "__main__":
             ):
                 log.warning("Port %d is already in use (e.g. macOS AirPlay); switching to 5050", port)
                 port = 5050
-    app.run(host=host, port=port, debug=False)
+    cert_file = os.getenv("TLS_CERT_FILE", "").strip()
+    key_file = os.getenv("TLS_KEY_FILE", "").strip()
+    ssl_ctx = (cert_file, key_file) if (cert_file and key_file) else None
+    app.run(host=host, port=port, debug=False, ssl_context=ssl_ctx)

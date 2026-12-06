@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="{{ current_lang }}">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#0f766e">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>{{ t['setup_title'] if mode == 'setup' else t['login_title'] }}</title>
+  <link rel="icon" type="image/png" href="/static/logo.png">
+  <link rel="apple-touch-icon" href="/static/logo.png">
+  <script>
+    (function () {
+      const savedTheme = localStorage.getItem("theme");
+      const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.setAttribute("data-theme", savedTheme || (prefersDark ? "dark" : "light"));
+    })();
+  </script>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f4f7f9;
+      --surface: #ffffff;
+      --surface-subtle: #f8fafc;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-muted: #64748b;
+      --primary: #0f766e;
+      --primary-hover: #115e59;
+      --primary-soft: #f0fdfa;
+      --primary-border: #99f6e4;
+      --danger: #b91c1c;
+      --danger-bg: #fee2e2;
+      --danger-border: #fecaca;
+      --radius: 14px;
+      --radius-sm: 8px;
+      --shadow-lg: 0 16px 36px rgba(15, 23, 42, 0.08);
+    }
+
+    [data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-subtle: #1e293b;
+      --border: #1f2937;
+      --border-strong: #334155;
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --primary: #14b8a6;
+      --primary-hover: #0d9488;
+      --primary-soft: rgba(20, 184, 166, 0.14);
+      --primary-border: rgba(45, 212, 191, 0.32);
+      --danger: #f87171;
+      --danger-bg: rgba(239, 68, 68, 0.16);
+      --danger-border: rgba(248, 113, 113, 0.3);
+      --shadow-lg: 0 20px 44px rgba(0, 0, 0, 0.5);
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    }
+
+    .top-controls {
+      display: flex;
+      justify-content: flex-end;
+      gap: 0.5rem;
+      padding: 1rem 1.25rem;
+    }
+
+    .shell {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1rem;
+    }
+
+    .auth-card {
+      width: 100%;
+      max-width: 410px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow-lg);
+      padding: 1.85rem 1.65rem;
+    }
+
+    .brand-head {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      margin-bottom: 1.4rem;
+    }
+
+    .brand-head img {
+      height: 44px;
+      border-radius: 10px;
+      margin-bottom: 0.75rem;
+    }
+
+    .brand-head h1 {
+      margin: 0;
+      font-size: 1.25rem;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-head p {
+      margin: 0.35rem 0 0;
+      font-size: 0.85rem;
+      color: var(--text-muted);
+      line-height: 1.45;
+    }
+
+    .field {
+      margin-bottom: 1rem;
+    }
+
+    label {
+      display: block;
+      font-size: 0.82rem;
+      font-weight: 600;
+      margin-bottom: 0.35rem;
+    }
+
+    input, select {
+      width: 100%;
+      padding: 0.65rem 0.8rem;
+      font-size: 16px;
+      font-family: inherit;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      min-height: 44px;
+    }
+
+    select option {
+      background-color: var(--surface);
+      color: var(--text);
+    }
+
+    input:focus, select:focus {
+      outline: none;
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.16);
+    }
+
+    .lang-select {
+      width: auto;
+      min-height: 36px;
+      padding: 0.3rem 0.6rem;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .btn {
+      width: 100%;
+      min-height: 44px;
+      padding: 0.65rem 1rem;
+      font-size: 0.92rem;
+      font-weight: 600;
+      font-family: inherit;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      transition: all 0.15s;
+      touch-action: manipulation;
+    }
+
+    .btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      color: #fff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--primary-hover);
+    }
+
+    .btn-passkey {
+      background: var(--primary-soft);
+      color: var(--primary);
+      border-color: var(--primary-border);
+    }
+
+    .btn-passkey:hover:not(:disabled) {
+      filter: brightness(0.97);
+    }
+
+    .btn-secondary-sm {
+      width: auto;
+      min-height: 36px;
+      padding: 0.3rem 0.7rem;
+      font-size: 0.8rem;
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+    }
+
+    .divider {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      margin: 1.15rem 0;
+      color: var(--text-muted);
+      font-size: 0.78rem;
+    }
+
+    .divider::before,
+    .divider::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: var(--border);
+    }
+
+    .alert {
+      padding: 0.65rem 0.85rem;
+      border-radius: var(--radius-sm);
+      font-size: 0.83rem;
+      margin-bottom: 1rem;
+      display: none;
+      background: var(--danger-bg);
+      color: var(--danger);
+      border: 1px solid var(--danger-border);
+    }
+
+    .alert.show {
+      display: block;
+    }
+
+    .hint-note {
+      margin-top: 0.9rem;
+      font-size: 0.76rem;
+      color: var(--text-muted);
+      text-align: center;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="top-controls">
+    <select id="langSelect" class="lang-select" aria-label="Language" onchange="changeLang(this.value)">
+      <option value="de" {{ 'selected' if current_lang == 'de' else '' }}>🌐 DE</option>
+      <option value="en" {{ 'selected' if current_lang == 'en' else '' }}>🌐 EN</option>
+      <option value="sv" {{ 'selected' if current_lang == 'sv' else '' }}>🌐 SV</option>
+    </select>
+    <button type="button" id="themeBtn" class="btn btn-secondary-sm" onclick="toggleTheme()">{{ t['theme_dark'] }}</button>
+  </div>
+
+  <main class="shell">
+    <section class="auth-card">
+      <div class="brand-head">
+        <img src="/static/logo.png" alt="Logo" onerror="this.style.display='none'">
+        <h1 id="headingText">{{ t['setup_heading'] if mode == 'setup' else t['login_heading'] }}</h1>
+        <p id="subText">{{ t['setup_subtitle'] if mode == 'setup' else t['login_subtitle'] }}</p>
+      </div>
+
+      <div id="errBox" class="alert" role="alert"></div>
+
+      {% if mode == 'login' %}
+      <div id="passkeySection" style="display: none;">
+        <button type="button" id="passkeyLoginBtn" class="btn btn-passkey" data-i18n="btn_passkey_login" onclick="signInWithPasskey()">
+          {{ t['btn_passkey_login'] }}
+        </button>
+        <div class="divider"><span data-i18n="divider_or_password">{{ t['divider_or_password'] }}</span></div>
+      </div>
+      {% endif %}
+
+      <form id="authForm" onsubmit="submitForm(event)">
+        <div class="field">
+          <label for="username" data-i18n="label_username">{{ t['label_username'] }}</label>
+          <input
+            type="text"
+            id="username"
+            name="username"
+            autocomplete="username webauthn"
+            autocapitalize="none"
+            spellcheck="false"
+            data-i18n-placeholder="username_placeholder"
+            placeholder="{{ t['username_placeholder'] }}"
+            required
+            autofocus
+          >
+        </div>
+
+        <div class="field">
+          <label for="password" data-i18n="{{ 'label_new_password' if mode == 'setup' else 'label_password' }}">
+            {{ t['label_new_password'] if mode == 'setup' else t['label_password'] }}
+          </label>
+          <input
+            type="password"
+            id="password"
+            name="password"
+            autocomplete="{{ 'new-password' if mode == 'setup' else 'current-password' }}"
+            minlength="{{ 8 if mode == 'setup' else 1 }}"
+            required
+          >
+        </div>
+
+        <button type="submit" id="submitBtn" class="btn btn-primary" data-i18n="{{ 'btn_create_admin' if mode == 'setup' else 'btn_login' }}">
+          {{ t['btn_create_admin'] if mode == 'setup' else t['btn_login'] }}
+        </button>
+      </form>
+
+      <p id="httpsHint" class="hint-note" data-i18n="passkey_https_hint">{{ t['passkey_https_hint'] }}</p>
+    </section>
+  </main>
+
+  <script>
+    const MODE = {{ mode | tojson }};
+    const HAS_PASSKEYS = {{ 'true' if has_passkeys else 'false' }};
+    const I18N = {{ translations | tojson }};
+    let lang = {{ current_lang | tojson }};
+
+    function tr(k) {
+      return (I18N[lang] && I18N[lang][k]) || I18N.de[k] || k;
+    }
+
+    function b64urlToBytes(b64url) {
+      const pad = "=".repeat((4 - (b64url.length % 4)) % 4);
+      const b64 = (b64url + pad).replace(/-/g, "+").replace(/_/g, "/");
+      const raw = atob(b64);
+      const arr = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i);
+      return arr;
+    }
+
+    function bytesToB64url(buf) {
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+
+    function showErr(msg) {
+      const el = document.getElementById("errBox");
+      el.textContent = msg;
+      el.classList.add("show");
+    }
+
+    async function changeLang(newLang, persist = true) {
+      if (!I18N[newLang]) return;
+      lang = newLang;
+      document.documentElement.lang = newLang;
+      localStorage.setItem("lang", newLang);
+      document.getElementById("langSelect").value = newLang;
+      document.title = tr(MODE === "setup" ? "setup_title" : "login_title");
+      document.getElementById("headingText").textContent = tr(MODE === "setup" ? "setup_heading" : "login_heading");
+      document.getElementById("subText").textContent = tr(MODE === "setup" ? "setup_subtitle" : "login_subtitle");
+
+      document.querySelectorAll("[data-i18n]").forEach(el => {
+        el.textContent = tr(el.getAttribute("data-i18n"));
+      });
+      document.querySelectorAll("[data-i18n-placeholder]").forEach(el => {
+        el.placeholder = tr(el.getAttribute("data-i18n-placeholder"));
+      });
+      syncThemeBtn();
+
+      if (persist) {
+        try {
+          await fetch("/api/config/language", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Language": lang },
+            body: JSON.stringify({ language: newLang }),
+          });
+        } catch (_) {}
+      }
+    }
+
+    function syncThemeBtn() {
+      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+      document.getElementById("themeBtn").textContent = isDark ? tr("theme_light") : tr("theme_dark");
+    }
+
+    function toggleTheme() {
+      const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", next);
+      localStorage.setItem("theme", next);
+      syncThemeBtn();
+    }
+
+    async function submitForm(e) {
+      e.preventDefault();
+      document.getElementById("errBox").classList.remove("show");
+      const btn = document.getElementById("submitBtn");
+      btn.disabled = true;
+      const endpoint = MODE === "setup" ? "/api/auth/setup" : "/api/auth/login";
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Language": lang },
+          body: JSON.stringify({
+            username: document.getElementById("username").value.trim(),
+            password: document.getElementById("password").value,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showErr(data.error || tr("err_invalid_credentials"));
+          return;
+        }
+        window.location.href = "/";
+      } catch (_) {
+        showErr(tr("msg_network_error"));
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function signInWithPasskey() {
+      document.getElementById("errBox").classList.remove("show");
+      const btn = document.getElementById("passkeyLoginBtn");
+      btn.disabled = true;
+      try {
+        const username = document.getElementById("username").value.trim();
+        const optRes = await fetch("/api/auth/passkey/login/options", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Language": lang },
+          body: JSON.stringify({ username }),
+        });
+        const optData = await optRes.json();
+        if (!optRes.ok || !optData.ok) {
+          showErr(optData.error || tr("err_passkey_failed"));
+          return;
+        }
+
+        const pubKey = optData.publicKey;
+        pubKey.challenge = b64urlToBytes(pubKey.challenge);
+        if (pubKey.allowCredentials) {
+          pubKey.allowCredentials = pubKey.allowCredentials.map(c => ({
+            ...c,
+            id: b64urlToBytes(c.id),
+          }));
+        }
+
+        const assertion = await navigator.credentials.get({ publicKey: pubKey });
+        const verifyRes = await fetch("/api/auth/passkey/login/verify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Language": lang },
+          body: JSON.stringify({
+            credentialId: bytesToB64url(assertion.rawId),
+            clientDataJSON: bytesToB64url(assertion.response.clientDataJSON),
+            authenticatorData: bytesToB64url(assertion.response.authenticatorData),
+            signature: bytesToB64url(assertion.response.signature),
+          }),
+        });
+        const verifyData = await verifyRes.json();
+        if (!verifyRes.ok || !verifyData.ok) {
+          showErr(verifyData.error || tr("err_passkey_failed"));
+          return;
+        }
+        window.location.href = "/";
+      } catch (err) {
+        if (err && err.name !== "NotAllowedError") {
+          showErr(tr("err_passkey_failed"));
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    document.addEventListener("DOMContentLoaded", () => {
+      const storedLang = localStorage.getItem("lang");
+      if (storedLang && I18N[storedLang] && storedLang !== lang) {
+        changeLang(storedLang, false);
+      } else {
+        syncThemeBtn();
+      }
+
+      if (MODE === "login") {
+        const isIpHost = /^(\d{1,3}\.){3}\d{1,3}$/.test(location.hostname) || location.hostname.startsWith("[");
+        const canWebAuthn = Boolean(window.PublicKeyCredential && window.isSecureContext && !isIpHost);
+        if (canWebAuthn && HAS_PASSKEYS) {
+          document.getElementById("passkeySection").style.display = "block";
+        } else if (HAS_PASSKEYS) {
+          document.getElementById("httpsHint").style.display = "block";
+        }
+      }
+    });
+  </script>
+</body>
+</html>

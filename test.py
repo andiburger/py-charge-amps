@@ -1,10 +1,13 @@
 import base64
 import configparser
 from datetime import datetime, timezone
+import hashlib
 import io
+import json
 import logging
 import os
 import stat
+import struct
 import sys
 import tempfile
 import time
@@ -14,6 +17,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from aiohttp import ClientConnectionError, ClientResponseError, RequestInfo
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 import jwt
 from yarl import URL
 
@@ -39,6 +44,18 @@ from chargeampsdata import (
     RFIDTag,
     StartAuth,
     UserStatus,
+)
+from utils.auth import (
+    LoginRateLimiter,
+    UserStore,
+    b64url_decode,
+    b64url_encode,
+    cbor_decode_item,
+    get_or_create_flask_secret_key,
+    hash_password,
+    verify_password,
+    verify_webauthn_assertion,
+    verify_webauthn_registration,
 )
 from utils.cfg_file_generator import prompt_cfg_interactive
 from utils.i18n import SUPPORTED_LANGUAGES, TRANSLATIONS, normalize_language, translate
@@ -739,14 +756,26 @@ class TestFlaskAppSecurityI18nAndRoutes(unittest.TestCase):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.env_file = os.path.join(self.tmpdir.name, ".env")
         self.cfg_file = os.path.join(self.tmpdir.name, "cfg.ini")
+        self.users_file = os.path.join(self.tmpdir.name, "users.json")
         self.env_patcher = patch.dict(
             os.environ,
-            {"ENV_PATH": self.env_file, "CFG_PATH": self.cfg_file},
+            {
+                "ENV_PATH": self.env_file,
+                "CFG_PATH": self.cfg_file,
+                "USERS_PATH": self.users_file,
+            },
         )
         self.env_patcher.start()
         os.environ.pop("EMAIL_ENCRYPTION_KEY", None)
+        flask_app.login_limiter._failures.clear()
         flask_app.app.config["TESTING"] = True
         self.client = flask_app.app.test_client()
+        # Bootstrap initial admin session for authenticated dashboard/API tests
+        setup_res = self.client.post(
+            "/api/auth/setup",
+            json={"username": "admin", "password": "AdminPassword123!"},
+        )
+        self.assertEqual(setup_res.status_code, 200)
 
     def tearDown(self):
         self.env_patcher.stop()
@@ -1245,6 +1274,405 @@ class TestLoggingAndRedaction(unittest.TestCase):
         # Restore stdout stream on shared logger
         setup_logging(level="INFO", stream=sys.stdout)
         self.assertIsNotNone(root_log)
+
+
+def _cbor_encode(val) -> bytes:
+    """Minimal CBOR encoder helper for constructing real WebAuthn test objects."""
+    def _hdr(major: int, n: int) -> bytes:
+        m = major << 5
+        if n < 24:
+            return bytes([m | n])
+        if n < 256:
+            return bytes([m | 24, n])
+        if n < 65536:
+            return bytes([m | 25]) + struct.pack(">H", n)
+        return bytes([m | 26]) + struct.pack(">I", n)
+
+    if isinstance(val, bool):
+        return bytes([(7 << 5) | (21 if val else 20)])
+    if val is None:
+        return bytes([(7 << 5) | 22])
+    if isinstance(val, int):
+        return _hdr(0, val) if val >= 0 else _hdr(1, -1 - val)
+    if isinstance(val, bytes):
+        return _hdr(2, len(val)) + val
+    if isinstance(val, str):
+        b = val.encode("utf-8")
+        return _hdr(3, len(b)) + b
+    if isinstance(val, list):
+        return _hdr(4, len(val)) + b"".join(_cbor_encode(x) for x in val)
+    if isinstance(val, dict):
+        return _hdr(5, len(val)) + b"".join(
+            _cbor_encode(k) + _cbor_encode(v) for k, v in val.items()
+        )
+    raise TypeError(f"Unsupported CBOR test type: {type(val)}")
+
+
+class TestUserManagementAndWebAuthnPasskeys(unittest.TestCase):
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.env_file = os.path.join(self.tmpdir.name, ".env")
+        self.cfg_file = os.path.join(self.tmpdir.name, "cfg.ini")
+        self.users_file = os.path.join(self.tmpdir.name, "users.json")
+        self.env_patcher = patch.dict(
+            os.environ,
+            {
+                "ENV_PATH": self.env_file,
+                "CFG_PATH": self.cfg_file,
+                "USERS_PATH": self.users_file,
+            },
+        )
+        self.env_patcher.start()
+        os.environ.pop("FLASK_SECRET_KEY", None)
+        flask_app.login_limiter._failures.clear()
+        flask_app.app.config["TESTING"] = True
+        self.client = flask_app.app.test_client()
+
+    def tearDown(self):
+        self.env_patcher.stop()
+        self.tmpdir.cleanup()
+
+    def test_cbor_and_secret_key_and_corrupted_store(self):
+        # Secret key persistence across calls
+        k1 = get_or_create_flask_secret_key(self.env_file)
+        os.environ.pop("FLASK_SECRET_KEY", None)
+        k2 = get_or_create_flask_secret_key(self.env_file)
+        self.assertEqual(k1, k2)
+
+        # CBOR primitives roundtrip (uints, negative ints, arrays, bools, null)
+        sample = {1: 2, -1: 1, -2: b"xyz", "arr": [True, False, None, 300, 70000]}
+        decoded, _ = cbor_decode_item(_cbor_encode(sample))
+        self.assertEqual(decoded, sample)
+
+        # Corrupted users.json recovers safely
+        with open(self.users_file, "w", encoding="utf-8") as f:
+            f.write("{invalid json")
+        store = UserStore(self.users_file)
+        self.assertFalse(store.has_users())
+        self.assertFalse(verify_password("pw", "invalid_hash_format"))
+
+    def test_first_run_setup_login_rate_limit_and_rbac(self):
+        # 1. Before any user exists: `/` redirects to `/setup`, APIs return 401 setup_required
+        self.assertEqual(self.client.get("/healthz").status_code, 200)
+        r_root = self.client.get("/")
+        self.assertEqual(r_root.status_code, 302)
+        self.assertIn("/setup", r_root.headers["Location"])
+        self.assertEqual(self.client.get("/setup").status_code, 200)
+
+        r_api_locked = self.client.post("/api/sessions", json={})
+        self.assertEqual(r_api_locked.status_code, 401)
+        self.assertTrue(r_api_locked.get_json()["setup_required"])
+
+        # Validation on setup
+        self.assertEqual(
+            self.client.post("/api/auth/setup", json={"username": "!", "password": "123"}).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post("/api/auth/setup", json={"username": "admin", "password": "short"}).status_code,
+            400,
+        )
+
+        # Create initial admin
+        r_setup = self.client.post(
+            "/api/auth/setup",
+            json={"username": "admin", "password": "StrongPassword1!"},
+        )
+        self.assertEqual(r_setup.status_code, 200)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(self.users_file).st_mode), 0o600)
+
+        # Setup is now locked (403 on API, redirect on GET /setup)
+        self.assertEqual(
+            self.client.post("/api/auth/setup", json={"username": "evil", "password": "StrongPassword1!"}).status_code,
+            403,
+        )
+        self.assertEqual(self.client.get("/setup").status_code, 302)
+        self.assertEqual(self.client.get("/api/auth/me").get_json()["user"]["username"], "admin")
+
+        # Change own password (wrong current vs valid)
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/password",
+                json={"current_password": "wrong", "new_password": "NewStrongPassword2!"},
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/password",
+                json={"current_password": "StrongPassword1!", "new_password": "short"},
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/password",
+                json={"current_password": "StrongPassword1!", "new_password": "NewStrongPassword2!"},
+            ).status_code,
+            200,
+        )
+
+        # Admin creates a standard `user` account + duplicate check + safeguards
+        r_create = self.client.post(
+            "/api/users",
+            json={"username": "driver1", "password": "DriverPassword1!", "role": "user"},
+        )
+        self.assertEqual(r_create.status_code, 200)
+        driver_id = r_create.get_json()["user"]["id"]
+        admin_id = self.client.get("/api/auth/me").get_json()["user"]["id"]
+
+        # Duplicate username rejected
+        self.assertEqual(
+            self.client.post(
+                "/api/users",
+                json={"username": "DRIVER1", "password": "DriverPassword1!", "role": "user"},
+            ).status_code,
+            400,
+        )
+        # Cannot delete self or downgrade sole admin
+        self.assertEqual(self.client.delete(f"/api/users/{admin_id}").status_code, 400)
+        self.assertEqual(
+            self.client.post(f"/api/users/{admin_id}/role", json={"role": "user"}).status_code,
+            400,
+        )
+        # Admin can reset driver password and toggle role
+        self.assertEqual(
+            self.client.post(f"/api/users/{driver_id}/password", json={"password": "DriverPassword2!"}).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(f"/api/users/{driver_id}/role", json={"role": "admin"}).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(f"/api/users/{driver_id}/role", json={"role": "user"}).status_code,
+            200,
+        )
+
+        # Logout -> everything is locked down (`302 -> /login` and `401` on APIs)
+        self.client.post("/api/auth/logout")
+        r_after_logout = self.client.get("/")
+        self.assertEqual(r_after_logout.status_code, 302)
+        self.assertIn("/login", r_after_logout.headers["Location"])
+        self.assertEqual(self.client.get("/login").status_code, 200)
+        self.assertEqual(self.client.post("/api/sessions", json={}).status_code, 401)
+
+        # Brute-force rate limiter triggers 429 after 8 failed logins
+        for _ in range(8):
+            self.assertEqual(
+                self.client.post("/api/auth/login", json={"username": "driver1", "password": "bad"}).status_code,
+                401,
+            )
+        self.assertEqual(
+            self.client.post("/api/auth/login", json={"username": "driver1", "password": "DriverPassword2!"}).status_code,
+            429,
+        )
+        flask_app.login_limiter.reset("127.0.0.1")
+
+        # Sign in as standard `user` (`driver1`) -> check RBAC restrictions
+        r_login_driver = self.client.post(
+            "/api/auth/login",
+            json={"username": "driver1", "password": "DriverPassword2!"},
+        )
+        self.assertEqual(r_login_driver.status_code, 200)
+        self.assertEqual(self.client.get("/").status_code, 200)
+        self.assertEqual(self.client.get("/config").status_code, 302)  # redirects non-admin
+        self.assertEqual(self.client.get("/api/config").status_code, 403)
+        self.assertEqual(self.client.post("/api/config/price", json={"price_kwh": "30"}).status_code, 403)
+        self.assertEqual(self.client.get("/api/users").status_code, 403)
+
+        # Admin deletes `driver1`
+        self.client.post("/api/auth/logout")
+        self.client.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": "NewStrongPassword2!"},
+        )
+        self.assertEqual(self.client.delete(f"/api/users/{driver_id}").status_code, 200)
+        self.assertEqual(self.client.delete("/api/users/nonexistent").status_code, 404)
+
+    def test_webauthn_passkey_es256_and_rs256_registration_and_login(self):
+        # Create admin user
+        self.client.post(
+            "/api/auth/setup",
+            json={"username": "andreas", "password": "SecurePassword99!"},
+        )
+
+        # 1. Request passkey registration options (simulating Mac Touch ID / iPhone Face ID)
+        opt_res = self.client.post("/api/auth/passkey/register/options", json={})
+        self.assertEqual(opt_res.status_code, 200)
+        pub_opts = opt_res.get_json()["publicKey"]
+        challenge = pub_opts["challenge"]
+        rp_id = pub_opts["rp"]["id"]  # "localhost" in Flask test_client
+
+        # Generate a real ECDSA P-256 keypair (Apple Face ID / Touch ID algorithm -7)
+        ec_priv = ec.generate_private_key(ec.SECP256R1())
+        nums = ec_priv.public_key().public_numbers()
+        cose_ec_key = {
+            1: 2,   # kty: EC2
+            3: -7,  # alg: ES256
+            -1: 1,  # crv: P-256
+            -2: nums.x.to_bytes(32, "big"),
+            -3: nums.y.to_bytes(32, "big"),
+        }
+        cred_id_raw = b"apple-secure-enclave-cred-001"
+        rp_hash = hashlib.sha256(rp_id.encode("utf-8")).digest()
+        flags = 0x01 | 0x04 | 0x40  # UP | UV | AT
+        auth_data_reg = (
+            rp_hash
+            + bytes([flags])
+            + struct.pack(">I", 1)
+            + (b"\x00" * 16)
+            + struct.pack(">H", len(cred_id_raw))
+            + cred_id_raw
+            + _cbor_encode(cose_ec_key)
+        )
+        att_obj = _cbor_encode({"fmt": "none", "attStmt": {}, "authData": auth_data_reg})
+        client_data_reg = json.dumps({
+            "type": "webauthn.create",
+            "challenge": challenge,
+            "origin": "http://localhost",
+        }).encode("utf-8")
+
+        ver_res = self.client.post(
+            "/api/auth/passkey/register/verify",
+            json={
+                "label": "MacBook Touch ID",
+                "clientDataJSON": b64url_encode(client_data_reg),
+                "attestationObject": b64url_encode(att_obj),
+            },
+        )
+        self.assertEqual(ver_res.status_code, 200)
+        cred_id_b64 = b64url_encode(cred_id_raw)
+        self.assertEqual(ver_res.get_json()["user"]["passkeys"][0]["label"], "MacBook Touch ID")
+
+        # Replaying consumed registration session fails cleanly
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/passkey/register/verify",
+                json={
+                    "clientDataJSON": b64url_encode(client_data_reg),
+                    "attestationObject": b64url_encode(att_obj),
+                },
+            ).status_code,
+            400,
+        )
+
+        # 2. Sign out and sign back in using ONLY the Passkey (Face ID / Touch ID assertion)!
+        self.client.post("/api/auth/logout")
+        self.assertEqual(self.client.get("/api/auth/me").status_code, 401)
+
+        login_opt = self.client.post("/api/auth/passkey/login/options", json={})
+        self.assertEqual(login_opt.status_code, 200)
+        login_challenge = login_opt.get_json()["publicKey"]["challenge"]
+
+        auth_data_get = rp_hash + bytes([0x01 | 0x04]) + struct.pack(">I", 2)
+        client_data_get = json.dumps({
+            "type": "webauthn.get",
+            "challenge": login_challenge,
+            "origin": "http://localhost",
+        }).encode("utf-8")
+        signed_payload = auth_data_get + hashlib.sha256(client_data_get).digest()
+        ec_sig = ec_priv.sign(signed_payload, ec.ECDSA(hashes.SHA256()))
+
+        login_ver = self.client.post(
+            "/api/auth/passkey/login/verify",
+            json={
+                "credentialId": cred_id_b64,
+                "clientDataJSON": b64url_encode(client_data_get),
+                "authenticatorData": b64url_encode(auth_data_get),
+                "signature": b64url_encode(ec_sig),
+            },
+        )
+        self.assertEqual(login_ver.status_code, 200)
+        self.assertEqual(self.client.get("/api/auth/me").get_json()["user"]["username"], "andreas")
+
+        # 3. Verify attack rejections: cloned signCount rollback (signCount=2 <= 2) & bad signature
+        self.client.post("/api/auth/logout")
+        opt2 = self.client.post("/api/auth/passkey/login/options", json={"username": "andreas"})
+        ch2 = opt2.get_json()["publicKey"]["challenge"]
+        cd2 = json.dumps({"type": "webauthn.get", "challenge": ch2, "origin": "http://localhost"}).encode()
+        replay_sig = ec_priv.sign(auth_data_get + hashlib.sha256(cd2).digest(), ec.ECDSA(hashes.SHA256()))
+        r_clone = self.client.post(
+            "/api/auth/passkey/login/verify",
+            json={
+                "credentialId": cred_id_b64,
+                "clientDataJSON": b64url_encode(cd2),
+                "authenticatorData": b64url_encode(auth_data_get),  # signCount still 2!
+                "signature": b64url_encode(replay_sig),
+            },
+        )
+        self.assertEqual(r_clone.status_code, 401)
+
+        # Forged signature rejected
+        opt3 = self.client.post("/api/auth/passkey/login/options", json={})
+        ch3 = opt3.get_json()["publicKey"]["challenge"]
+        ad3 = rp_hash + bytes([0x05]) + struct.pack(">I", 3)
+        cd3 = json.dumps({"type": "webauthn.get", "challenge": ch3, "origin": "http://localhost"}).encode()
+        r_forged = self.client.post(
+            "/api/auth/passkey/login/verify",
+            json={
+                "credentialId": cred_id_b64,
+                "clientDataJSON": b64url_encode(cd3),
+                "authenticatorData": b64url_encode(ad3),
+                "signature": b64url_encode(b"forged_signature_bytes"),
+            },
+        )
+        self.assertEqual(r_forged.status_code, 401)
+
+        # 4. Also verify RS256 (Windows Hello / hardware key) direct crypto helper + passkey removal
+        rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        r_nums = rsa_priv.public_key().public_numbers()
+        cose_rsa = {
+            1: 3,
+            3: -257,
+            -1: r_nums.n.to_bytes(256, "big"),
+            -2: r_nums.e.to_bytes(3, "big"),
+        }
+        ad_rsa = (
+            rp_hash
+            + bytes([0x45])
+            + struct.pack(">I", 0)
+            + (b"\x00" * 16)
+            + struct.pack(">H", 6)
+            + b"rsakey"
+            + _cbor_encode(cose_rsa)
+        )
+        reg_rsa = verify_webauthn_registration(
+            b64url_encode(json.dumps({"type": "webauthn.create", "challenge": "c1", "origin": "https://x"}).encode()),
+            b64url_encode(_cbor_encode({"authData": ad_rsa})),
+            "c1",
+            "https://x",
+            rp_id,
+        )
+        cd_rsa_get = json.dumps({"type": "webauthn.get", "challenge": "c2", "origin": "https://x"}).encode()
+        ad_rsa_get = rp_hash + bytes([0x01]) + struct.pack(">I", 1)
+        sig_rsa = rsa_priv.sign(
+            ad_rsa_get + hashlib.sha256(cd_rsa_get).digest(),
+            padding.PKCS1v15(),
+            hashes.SHA256(),
+        )
+        new_cnt = verify_webauthn_assertion(
+            b64url_encode(cd_rsa_get),
+            b64url_encode(ad_rsa_get),
+            b64url_encode(sig_rsa),
+            "c2",
+            "https://x",
+            rp_id,
+            reg_rsa["public_key_pem"],
+            -257,
+            0,
+        )
+        self.assertEqual(new_cnt, 1)
+
+        # Log back in with password and delete passkey
+        self.client.post(
+            "/api/auth/login",
+            json={"username": "andreas", "password": "SecurePassword99!"},
+        )
+        self.assertEqual(self.client.delete(f"/api/auth/passkey/{cred_id_b64}").status_code, 200)
+        self.assertEqual(self.client.delete("/api/auth/passkey/nonexistent").status_code, 404)
 
 
 if __name__ == "__main__":

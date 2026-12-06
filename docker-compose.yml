@@ -7,18 +7,19 @@ services:
     ports:
       - "5000:5000"
     volumes:
-      - ./config:/data  # persists cfg.ini and .env
+      - ./config:/data  # persists cfg.ini, users.json, and .env
     environment:
       - ENV_PATH=/data/.env
       - CFG_PATH=/data/cfg.ini
       - TZ=Europe/Berlin
-      # Log verbosity: DEBUG, INFO (default), WARNING, ERROR
       - LOG_LEVEL=INFO
-      # Optional: protect the web UI with HTTP Basic Auth
-      # - APP_USERNAME=admin
-      # - APP_PASSWORD=change-me
+      # Optional: set TRUST_PROXY=true when running behind an HTTPS reverse proxy (Caddy/Nginx/Traefik)
+      # - TRUST_PROXY=true
+      # Optional: direct HTTPS inside the container (e.g. for iPhone Face ID over LAN)
+      # - TLS_CERT_FILE=/data/tls.crt
+      # - TLS_KEY_FILE=/data/tls.key
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/healthz', timeout=3)"]
+      test: ["CMD", "python", "-c", "import os, ssl, urllib.request; s = 'https' if os.getenv('TLS_CERT_FILE') else 'http'; ctx = ssl._create_unverified_context() if s == 'https' else None; urllib.request.urlopen(f'{s}://127.0.0.1:5000/healthz', timeout=3, context=ctx)"]
       interval: 30s
       timeout: 5s
       retries: 3

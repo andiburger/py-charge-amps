@@ -38,15 +38,28 @@ if [ -z "${PORT:-}" ]; then
     fi
 fi
 
+# Auto-detect optional local TLS certificate in ./data if not explicitly set
+if [ -z "${TLS_CERT_FILE:-}" ] && [ -f "$DATA_DIR/tls.crt" ] && [ -f "$DATA_DIR/tls.key" ]; then
+    export TLS_CERT_FILE="$DATA_DIR/tls.crt"
+    export TLS_KEY_FILE="$DATA_DIR/tls.key"
+fi
+
+SCHEME="http"
+TLS_ARGS=()
+if [ -n "${TLS_CERT_FILE:-}" ] && [ -n "${TLS_KEY_FILE:-}" ]; then
+    SCHEME="https"
+    TLS_ARGS=(--certfile "$TLS_CERT_FILE" --keyfile "$TLS_KEY_FILE")
+fi
+
 # === Info to user ===
-echo "✅ Launching app on http://${HOST}:${PORT} ..."
+echo "✅ Launching app on ${SCHEME}://${HOST}:${PORT} ..."
 echo " - .env path: $ENV_FILE"
 echo " - cfg.ini path: $CONFIG_FILE"
 
 # === Start with production ASGI/WSGI server (Hypercorn) when available ===
 cd "$PROJECT_DIR"
 if command -v hypercorn >/dev/null 2>&1; then
-    exec hypercorn app:app --bind "${HOST}:${PORT}" --access-logfile - --error-logfile -
+    exec hypercorn app:app --bind "${HOST}:${PORT}" "${TLS_ARGS[@]}" --access-logfile - --error-logfile -
 else
     exec python "$APP_FILE"
 fi

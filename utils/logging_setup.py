@@ -15,6 +15,9 @@ _HANDLER_MARK = "_chargeamps_handler"
 
 # key=value / key: value / "key": "value" pairs whose values must never be logged
 _SECRET_KEYS = (
+    "current_password",
+    "new_password",
+    "flask_secret_key",
     "password",
     "passwd",
     "api_key",

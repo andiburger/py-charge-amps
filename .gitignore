@@ -164,6 +164,7 @@ cython_debug/
 
 # application specific
 cfg.ini
+users.json
 mycfg.ini
 ~$*.xlsx
 data/
