@@ -18,6 +18,7 @@ from utils.logging_setup import get_logger
 
 log = get_logger("utils")
 MAX_PRICE_CENTS = 100_000.0
+MAX_EXPORT_FILENAME_LEN = 40
 
 
 def datetime_encoder(x: datetime | None) -> str | None:
@@ -219,6 +220,43 @@ def sanitize_filename_token(raw: str | None, fallback: str = "all") -> str:
         return fallback
     cleaned = re.sub(r"[^A-Za-z0-9_-]", "", str(raw).strip())[:32]
     return cleaned or fallback
+
+
+def build_export_filename(
+    prefix: str,
+    start_dt: datetime,
+    end_dt: datetime,
+    ext: str,
+    rfid_token: str | None = None,
+    max_len: int = MAX_EXPORT_FILENAME_LEN,
+) -> str:
+    """Build a safe export filename strictly bounded to `max_len` characters (default 40), preserving dates and extension."""
+    clean_ext = "." + ext.lstrip(".").lower()
+    dates_part = f"{start_dt.strftime('%Y%m%d')}-{end_dt.strftime('%Y%m%d')}"
+    clean_prefix = sanitize_filename_token(prefix, fallback="export")
+    clean_rfid = sanitize_filename_token(rfid_token, fallback="") if rfid_token else ""
+
+    tail = f"_{dates_part}{clean_ext}"
+    head_budget = max_len - len(tail)
+    if head_budget <= 0:
+        stem = dates_part[: max(1, max_len - len(clean_ext))]
+        return f"{stem}{clean_ext}"[:max_len]
+
+    if clean_rfid:
+        full_head = f"{clean_prefix}_{clean_rfid}"
+        if len(full_head) <= head_budget:
+            head = full_head
+        else:
+            p_keep = min(len(clean_prefix), max(3, (head_budget - 1) // 2))
+            r_budget = head_budget - p_keep - 1
+            if r_budget >= 1:
+                head = f"{clean_prefix[:p_keep]}_{clean_rfid[:r_budget]}"
+            else:
+                head = clean_prefix[:head_budget]
+    else:
+        head = clean_prefix[:head_budget]
+
+    return f"{head}{tail}"[:max_len]
 
 
 def get_or_create_encryption_key(env_path: str | None = None) -> bytes:

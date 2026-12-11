@@ -1645,6 +1645,30 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
+  <!-- Mobile iOS / Smartphone Share & Email Attachment Sheet -->
+  <div id="mobileShareModalBackdrop" class="modal-backdrop" onclick="if(event.target===this) closeMobileShareModal()">
+    <div class="modal" style="max-width: 420px;" role="dialog" aria-modal="true" aria-labelledby="mobileShareModalTitle">
+      <div class="modal-header">
+        <h2 id="mobileShareModalTitle" data-i18n="share_modal_title">{{ t['share_modal_title'] }}</h2>
+        <button type="button" class="icon-btn" onclick="closeMobileShareModal()" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin:0 0 0.75rem; font-size:0.84rem; color:var(--text-muted);" data-i18n="share_modal_desc">{{ t['share_modal_desc'] }}</p>
+        <div class="item-row" style="margin-bottom: 1rem;">
+          <span id="mobileShareFilename" class="rfid-mono" style="word-break: break-all;">export.xlsx</span>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:0.6rem;">
+          <button type="button" id="mobileShareNowBtn" class="btn btn-primary" data-i18n="btn_share_email" onclick="confirmMobileShare()">
+            {{ t['btn_share_email'] }}
+          </button>
+          <button type="button" id="mobileSaveNowBtn" class="btn btn-secondary" data-i18n="btn_save_device" onclick="confirmMobileDownload()">
+            {{ t['btn_save_device'] }}
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Account, Passkeys (Face ID / Touch ID) & User Management Modal -->
   <div id="accountModalBackdrop" class="modal-backdrop" onclick="if(event.target===this) closeAccountModal()">
     <div class="modal" style="max-width: 530px;" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle">
@@ -2474,7 +2498,93 @@
       `;
     }
 
-    /* Exports: XLSX, PDF, CSV */
+    /* Exports: XLSX, PDF, CSV (<= 40 char filename + iOS Share / Email attachment) */
+    const MAX_EXPORT_FILENAME_LEN = 40;
+    let pendingMobileExport = null;
+
+    function isMobileShareDevice() {
+      const ua = navigator.userAgent || "";
+      if (/iPhone|iPod|Android/i.test(ua)) return true;
+      if (/iPad/i.test(ua) || (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1)) return true;
+      return false;
+    }
+
+    function clampExportFilename(rawName, ext, maxLen = MAX_EXPORT_FILENAME_LEN) {
+      const cleanExt = "." + String(ext || "").replace(/^\.+/, "").toLowerCase();
+      let name = String(rawName || `export${cleanExt}`).trim();
+      if (!name.toLowerCase().endsWith(cleanExt)) {
+        name = `${name}${cleanExt}`;
+      }
+      if (name.length <= maxLen) return name;
+      const stemBudget = Math.max(1, maxLen - cleanExt.length);
+      const stem = name.slice(0, name.length - cleanExt.length).slice(0, stemBudget).replace(/[_-]+$/, "");
+      return `${stem || "export".slice(0, stemBudget)}${cleanExt}`.slice(0, maxLen);
+    }
+
+    function canShareFile(file) {
+      try {
+        return Boolean(
+          typeof navigator !== "undefined" &&
+          typeof navigator.share === "function" &&
+          typeof navigator.canShare === "function" &&
+          navigator.canShare({ files: [file] })
+        );
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function triggerBlobDownload(blob, filename) {
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => window.URL.revokeObjectURL(url), 15000);
+    }
+
+    function openMobileShareModal(blob, shareFile, filename, okKey) {
+      pendingMobileExport = { blob, shareFile, filename, okKey };
+      document.getElementById("mobileShareFilename").textContent = filename;
+      document.getElementById("mobileShareModalBackdrop").classList.add("open");
+    }
+
+    function closeMobileShareModal() {
+      document.getElementById("mobileShareModalBackdrop").classList.remove("open");
+    }
+
+    async function confirmMobileShare() {
+      if (!pendingMobileExport) return;
+      const item = pendingMobileExport;
+      try {
+        await navigator.share({ files: [item.shareFile], title: item.filename });
+        closeMobileShareModal();
+        pendingMobileExport = null;
+        showToast(tr("msg_file_shared"), "ok");
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          closeMobileShareModal();
+          pendingMobileExport = null;
+          return;
+        }
+        closeMobileShareModal();
+        pendingMobileExport = null;
+        triggerBlobDownload(item.blob, item.filename);
+        showToast(tr(item.okKey), "ok");
+      }
+    }
+
+    function confirmMobileDownload() {
+      if (!pendingMobileExport) return;
+      const item = pendingMobileExport;
+      closeMobileShareModal();
+      pendingMobileExport = null;
+      triggerBlobDownload(item.blob, item.filename);
+      showToast(tr(item.okKey), "ok");
+    }
+
     async function downloadExport(fmt) {
       if (!state.isConfigured) {
         openConnModal();
@@ -2488,9 +2598,33 @@
       }
 
       const cfgMap = {
-        xlsx: { url: "/api/export", btnId: "exportBtn", busyKey: "btn_exporting", idleKey: "btn_export", okKey: "msg_excel_downloaded", ext: "xlsx" },
-        pdf:  { url: "/api/export/pdf", btnId: "exportPdfBtn", busyKey: "btn_exporting_pdf", idleKey: "btn_export_pdf", okKey: "msg_pdf_downloaded", ext: "pdf" },
-        csv:  { url: "/api/export/csv", btnId: "exportCsvBtn", busyKey: "btn_loading", idleKey: "btn_export_csv", okKey: "msg_csv_downloaded", ext: "csv" },
+        xlsx: {
+          url: "/api/export",
+          btnId: "exportBtn",
+          busyKey: "btn_exporting",
+          idleKey: "btn_export",
+          okKey: "msg_excel_downloaded",
+          ext: "xlsx",
+          mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        },
+        pdf: {
+          url: "/api/export/pdf",
+          btnId: "exportPdfBtn",
+          busyKey: "btn_exporting_pdf",
+          idleKey: "btn_export_pdf",
+          okKey: "msg_pdf_downloaded",
+          ext: "pdf",
+          mime: "application/pdf",
+        },
+        csv: {
+          url: "/api/export/csv",
+          btnId: "exportCsvBtn",
+          busyKey: "btn_loading",
+          idleKey: "btn_export_csv",
+          okKey: "msg_csv_downloaded",
+          ext: "csv",
+          mime: "text/csv",
+        },
       };
       const meta = cfgMap[fmt] || cfgMap.xlsx;
       const btn = document.getElementById(meta.btnId);
@@ -2516,21 +2650,34 @@
         }
 
         const blob = await res.blob();
-        let filename = `${tr("xlsx_filename_prefix")}_${payload.start_date}_${payload.end_date}.${meta.ext}`;
+        const compactStart = payload.start_date.replaceAll("-", "");
+        const compactEnd = payload.end_date.replaceAll("-", "");
+        let filename = `${tr("xlsx_filename_prefix")}_${compactStart}-${compactEnd}.${meta.ext}`;
         const disposition = res.headers.get("Content-Disposition") || "";
         const match = disposition.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i);
         if (match && match[1]) {
           filename = decodeURIComponent(match[1]);
         }
+        filename = clampExportFilename(filename, meta.ext, MAX_EXPORT_FILENAME_LEN);
 
-        const url = window.URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        window.URL.revokeObjectURL(url);
+        if ((fmt === "xlsx" || fmt === "pdf" || fmt === "csv") && isMobileShareDevice() && typeof File === "function") {
+          const shareFile = new File([blob], filename, { type: meta.mime });
+          if (canShareFile(shareFile)) {
+            try {
+              await navigator.share({ files: [shareFile], title: filename });
+              showToast(tr("msg_file_shared"), "ok");
+              return;
+            } catch (shareErr) {
+              if (shareErr && shareErr.name === "AbortError") {
+                return;
+              }
+              openMobileShareModal(blob, shareFile, filename, meta.okKey);
+              return;
+            }
+          }
+        }
+
+        triggerBlobDownload(blob, filename);
         showToast(tr(meta.okKey), "ok");
       } catch (_) {
         showToast(tr("msg_network_error"), "err");
@@ -2657,6 +2804,7 @@
       if (e.key === "Escape") {
         closeConnModal();
         closeAccountModal();
+        closeMobileShareModal();
       }
     });
 

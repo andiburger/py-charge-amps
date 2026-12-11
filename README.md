@@ -24,10 +24,11 @@ A modern Flask web application for querying, previewing, and exporting EV chargi
   - **Live Wallbox Status Strip:** Compact real-time status bar displaying station online/offline state, connector status, active phases, and live charging power (`kW`)
   - Clickable **RFID Tag Chips** with customizable **RFID Aliases / Friendly Names** (e.g. `9C8BE8DF` → *Company Car*) plus ChargePoint and connector filtering
   - **Live Session Preview, Monthly Chart & KPIs** (*Session Count*, *Total kWh*, *Total Cost in €*) with segmented **Sessions / Monthly** view, proportional monthly energy bar chart, and instant client-side cost recalculation
-- **Multiple Export Formats:**
+- **Multiple Export Formats & iOS Email Sharing:**
   - **Excel (`.xlsx`):** Formatted spreadsheet with individual sessions, kWh consumption, unit price, and dynamic `SUM` formulas
   - **Printable PDF Statement (`.pdf`):** Multi-page A4 billing receipt for employer or tax reimbursement (zero external native dependencies)
   - **UTF-8 CSV (`.csv`):** Spreadsheet-ready export with UTF-8 BOM
+  - **Direct iPhone / Mobile Email Attachment (Web Share API):** On iOS / mobile devices, tapping Excel or PDF opens the native share sheet to attach the report directly to an email (Mail, Outlook, Gmail) or save to Files, with compact `≤ 40`-character filenames
 - **Production-Ready Container:**
   - Built-in `/healthz` endpoint and Docker `HEALTHCHECK`
   - Structured stdout logging (`LOG_LEVEL=INFO|DEBUG`) with automatic secret/token/email redaction and Hypercorn access logs

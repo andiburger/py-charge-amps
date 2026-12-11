@@ -46,6 +46,7 @@ from utils.i18n import (
 )
 from utils.logging_setup import get_logger, setup_logging
 from utils.utils import (
+    build_export_filename,
     get_app_timezone,
     get_or_create_encryption_key,
     parse_price_value,
@@ -477,12 +478,14 @@ async def index():
             output = XlsxResult().gen_output_file(
                 sessions, price_kwh, lang=lang, rfid_aliases=cfg.get_rfid_aliases()
             )
+            rfid_tok = sanitize_filename_token(rfid, fallback=translate("xlsx_filename_all", lang))
+            dl_name = build_export_filename(
+                translate("xlsx_filename_prefix", lang), start_dt, end_dt, "xlsx", rfid_tok
+            )
             return send_file(
                 output,
                 as_attachment=True,
-                download_name=(
-                    f"charging_sessions_{start_dt.strftime('%Y-%m-%d')}_to_{end_dt.strftime('%Y-%m-%d')}.xlsx"
-                ),
+                download_name=dl_name,
                 mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
         except LookupError as exc:
@@ -1284,11 +1287,7 @@ async def _run_export(fmt: str):
         )
         prefix = translate("xlsx_filename_prefix", lang)
         all_token = translate("xlsx_filename_all", lang)
-        to_token = translate("xlsx_filename_to", lang)
         rfid_suffix = sanitize_filename_token(data.get("rfid"), fallback=all_token)
-        base_name = (
-            f"{prefix}_{rfid_suffix}_{start_dt.strftime('%Y-%m-%d')}_{to_token}_{end_dt.strftime('%Y-%m-%d')}"
-        )
 
         if fmt == "pdf":
             output = PdfResult().gen_output_file(
@@ -1304,7 +1303,7 @@ async def _run_export(fmt: str):
             return send_file(
                 output,
                 as_attachment=True,
-                download_name=f"{base_name}.pdf",
+                download_name=build_export_filename(prefix, start_dt, end_dt, "pdf", rfid_suffix),
                 mimetype="application/pdf",
             )
 
@@ -1315,7 +1314,7 @@ async def _run_export(fmt: str):
             return send_file(
                 output,
                 as_attachment=True,
-                download_name=f"{base_name}.csv",
+                download_name=build_export_filename(prefix, start_dt, end_dt, "csv", rfid_suffix),
                 mimetype="text/csv; charset=utf-8",
             )
 
@@ -1325,7 +1324,7 @@ async def _run_export(fmt: str):
         return send_file(
             output,
             as_attachment=True,
-            download_name=f"{base_name}.xlsx",
+            download_name=build_export_filename(prefix, start_dt, end_dt, "xlsx", rfid_suffix),
             mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
     except LookupError as exc:

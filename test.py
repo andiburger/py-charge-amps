@@ -67,7 +67,9 @@ from utils.logging_setup import (
     setup_logging,
 )
 from utils.utils import (
+    MAX_EXPORT_FILENAME_LEN,
     atomic_write_text,
+    build_export_filename,
     datetime_decoder,
     datetime_encoder,
     decrypt,
@@ -240,6 +242,27 @@ class TestUtilsSecurityAndHelpers(unittest.TestCase):
         self.assertEqual(sanitize_filename_token("../../../etc/passwd", "all"), "etcpasswd")
         self.assertEqual(sanitize_filename_token("9C8B-E8DF_01", "all"), "9C8B-E8DF_01")
         self.assertEqual(sanitize_filename_token("$$$", "fallback"), "fallback")
+
+        # Export filename builder strictly enforces <= 40 characters while keeping dates & extension
+        d1 = datetime(2025, 6, 1)
+        d2 = datetime(2025, 6, 30)
+        fn_de = build_export_filename("laden", d1, d2, "pdf", "9C8BE8DF")
+        self.assertEqual(fn_de, "laden_9C8BE8DF_20250601-20250630.pdf")
+        self.assertLessEqual(len(fn_de), MAX_EXPORT_FILENAME_LEN)
+
+        fn_long = build_export_filename(
+            "very_long_export_prefix_name", d1, d2, ".xlsx", "04AABBCCDDEEFF11223344"
+        )
+        self.assertLessEqual(len(fn_long), MAX_EXPORT_FILENAME_LEN)
+        self.assertTrue(fn_long.endswith("_20250601-20250630.xlsx"))
+
+        fn_no_rfid = build_export_filename("charging", d1, d2, "csv", None)
+        self.assertEqual(fn_no_rfid, "charging_20250601-20250630.csv")
+        self.assertLessEqual(len(fn_no_rfid), MAX_EXPORT_FILENAME_LEN)
+
+        fn_tiny = build_export_filename("laden", d1, d2, "pdf", "TAG", max_len=16)
+        self.assertLessEqual(len(fn_tiny), 16)
+        self.assertTrue(fn_tiny.endswith(".pdf"))
 
     def test_resolve_config_paths_and_key_lifecycle(self):
         env_file = os.path.join(self.tmpdir.name, "existing.env")
@@ -1170,7 +1193,24 @@ class TestFlaskAppSecurityI18nAndRoutes(unittest.TestCase):
             },
         )
         self.assertEqual(r_exp.status_code, 200)
-        self.assertIn("charging_sessions_9C8BE8DF_2025-06-01_to_2025-06-30.xlsx", r_exp.headers.get("Content-Disposition", ""))
+        disp_xlsx = r_exp.headers.get("Content-Disposition", "")
+        self.assertIn("charging_9C8BE8DF_20250601-20250630.xlsx", disp_xlsx)
+
+        # Even with a 30-char RFID token, every export filename in Content-Disposition stays <= 40 chars
+        r_exp_long = self.client.post(
+            "/api/export",
+            json={
+                "start_date": "2025-06-01",
+                "end_date": "2025-06-30",
+                "rfid": "04AABBCCDDEEFF1122334455667788",
+                "lang": "en",
+            },
+        )
+        self.assertEqual(r_exp_long.status_code, 200)
+        long_cd = r_exp_long.headers.get("Content-Disposition", "")
+        extracted_fn = long_cd.split("filename=")[-1].strip('"')
+        self.assertLessEqual(len(extracted_fn), 40)
+        self.assertTrue(extracted_fn.endswith(".xlsx"))
 
         r_pdf = self.client.post(
             "/api/export/pdf",
@@ -1179,6 +1219,9 @@ class TestFlaskAppSecurityI18nAndRoutes(unittest.TestCase):
         self.assertEqual(r_pdf.status_code, 200)
         self.assertEqual(r_pdf.mimetype, "application/pdf")
         self.assertTrue(r_pdf.data.startswith(b"%PDF-1.4"))
+        pdf_fn = r_pdf.headers.get("Content-Disposition", "").split("filename=")[-1].strip('"')
+        self.assertEqual(pdf_fn, "laden_9C8BE8DF_20250601-20250630.pdf")
+        self.assertLessEqual(len(pdf_fn), 40)
 
         r_csv = self.client.post(
             "/api/export/csv",
