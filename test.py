@@ -66,6 +66,13 @@ from utils.logging_setup import (
     resolve_level,
     setup_logging,
 )
+from utils.oidc import (
+    build_authorization_url,
+    build_discovery_url,
+    exchange_code_and_verify,
+    fetch_oidc_discovery,
+    generate_pkce_pair,
+)
 from utils.utils import (
     MAX_EXPORT_FILENAME_LEN,
     atomic_write_text,
@@ -1929,6 +1936,271 @@ class TestUserManagementAndWebAuthnPasskeys(unittest.TestCase):
         )
         self.assertEqual(self.client.delete(f"/api/auth/passkey/{cred_id_b64}").status_code, 200)
         self.assertEqual(self.client.delete("/api/auth/passkey/nonexistent").status_code, 404)
+
+    def test_optional_oidc_sso_toggle_pkce_jwks_and_provisioning(self):
+        # 1. Unit tests for OIDC discovery URL builder & PKCE S256
+        self.assertEqual(
+            build_discovery_url("https://sso.burger-home.com/application/o/charge-amps/"),
+            "https://sso.burger-home.com/application/o/charge-amps/.well-known/openid-configuration",
+        )
+        self.assertEqual(
+            build_discovery_url("https://sso.burger-home.com/application/o/charge-amps/.well-known/openid-configuration"),
+            "https://sso.burger-home.com/application/o/charge-amps/.well-known/openid-configuration",
+        )
+        with self.assertRaises(ValueError):
+            build_discovery_url("http://insecure.sso.local")
+
+        verifier, challenge = generate_pkce_pair()
+        self.assertGreaterEqual(len(verifier), 43)
+        self.assertEqual(
+            challenge,
+            b64url_encode(hashlib.sha256(verifier.encode("ascii")).digest()),
+        )
+
+        # 2. Setup initial admin & verify OIDC is OFF by default
+        self.client.post(
+            "/api/auth/setup",
+            json={"username": "andreas", "password": "StrongPassword1!"},
+        )
+        self.client.post("/api/auth/logout")
+        login_html_off = self.client.get("/login").get_data(as_text=True)
+        self.assertNotIn('id="oidcLoginBtn"', login_html_off)
+
+        r_disabled_kick = self.client.get("/api/auth/oidc/login")
+        self.assertEqual(r_disabled_kick.status_code, 302)
+        self.assertIn("oidc_error=err_oidc_disabled", r_disabled_kick.headers["Location"])
+
+        # 3. Admin logs in, tests validation & enables OIDC via POST /api/config/oidc
+        self.client.post(
+            "/api/auth/login",
+            json={"username": "andreas", "password": "StrongPassword1!"},
+        )
+        # Missing fields when enabled=True -> 400
+        self.assertEqual(
+            self.client.post("/api/config/oidc", json={"enabled": True, "issuer_url": ""}).status_code,
+            400,
+        )
+        # Invalid HTTP issuer -> 400
+        self.assertEqual(
+            self.client.post(
+                "/api/config/oidc",
+                json={"enabled": True, "issuer_url": "http://bad.local", "client_id": "cid", "client_secret": "csec"},
+            ).status_code,
+            400,
+        )
+        # Valid configuration saved & enabled
+        r_save_oidc = self.client.post(
+            "/api/config/oidc",
+            json={
+                "enabled": True,
+                "provider_name": "authentik",
+                "issuer_url": "https://sso.burger-home.com/application/o/charge-amps/",
+                "client_id": "ca-client-id",
+                "client_secret": "ca-super-secret-1234",
+                "admin_group": "authentik Admins, homelab-admins",
+                "auto_create_users": True,
+            },
+        )
+        self.assertEqual(r_save_oidc.status_code, 200)
+        saved_oidc = r_save_oidc.get_json()["oidc"]
+        self.assertTrue(saved_oidc["is_active"])
+        self.assertTrue(saved_oidc["has_client_secret"])
+        self.assertIn("1234", saved_oidc["masked_client_secret"])
+        self.assertNotIn("ca-super-secret", saved_oidc["masked_client_secret"])
+
+        # Updating without re-entering client_secret keeps encrypted secret
+        r_keep_sec = self.client.post(
+            "/api/config/oidc",
+            json={"enabled": True, "provider_name": "authentik SSO"},
+        )
+        self.assertEqual(r_keep_sec.status_code, 200)
+        self.assertTrue(r_keep_sec.get_json()["oidc"]["is_active"])
+
+        # Discovery test endpoint (mocked aiohttp session)
+        discovery_doc = {
+            "issuer": "https://sso.burger-home.com/application/o/charge-amps/",
+            "authorization_endpoint": "https://sso.burger-home.com/application/o/authorize/",
+            "token_endpoint": "https://sso.burger-home.com/application/o/token/",
+            "jwks_uri": "https://sso.burger-home.com/application/o/charge-amps/jwks/",
+            "userinfo_endpoint": "https://sso.burger-home.com/application/o/userinfo/",
+        }
+
+        class _FakeResp:
+            def __init__(self, payload, status=200):
+                self._payload = payload
+                self.status = status
+
+            async def json(self):
+                return self._payload
+
+        class _FakeHttpSession:
+            def __init__(self, get_map=None, post_resp=None, **kwargs):
+                self._get_map = get_map or {}
+                self._post_resp = post_resp
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url, **kwargs):
+                if url in self._get_map:
+                    val = self._get_map[url]
+                    if isinstance(val, Exception):
+                        raise val
+                    return val
+                raise ClientConnectionError(f"Unmocked URL {url}")
+
+            async def post(self, url, **kwargs):
+                return self._post_resp
+
+        disc_url = "https://sso.burger-home.com/application/o/charge-amps/.well-known/openid-configuration"
+        with patch("utils.oidc.ClientSession", side_effect=lambda **kw: _FakeHttpSession({disc_url: _FakeResp(discovery_doc)})):
+            r_test_ok = self.client.post("/api/config/oidc/test", json={})
+            self.assertEqual(r_test_ok.status_code, 200)
+            self.assertIn("sso.burger-home.com", r_test_ok.get_json()["message"])
+
+        with patch("utils.oidc.ClientSession", side_effect=lambda **kw: _FakeHttpSession({disc_url: ClientConnectionError("down")})):
+            self.assertEqual(self.client.post("/api/config/oidc/test", json={}).status_code, 502)
+
+        # 4. Logout -> `/login` now renders the `authentik SSO` button!
+        self.client.post("/api/auth/logout")
+        login_html_on = self.client.get("/login").get_data(as_text=True)
+        self.assertIn('id="oidcLoginBtn"', login_html_on)
+        self.assertIn("authentik SSO", login_html_on)
+
+        # 5. Initiate OIDC Login -> redirects to authentik with PKCE S256, state & nonce
+        from urllib.parse import parse_qs, urlparse
+
+        with patch("utils.oidc.ClientSession", side_effect=lambda **kw: _FakeHttpSession({disc_url: _FakeResp(discovery_doc)})):
+            r_start = self.client.get("/api/auth/oidc/login")
+        self.assertEqual(r_start.status_code, 302)
+        loc = r_start.headers["Location"]
+        parsed_auth = urlparse(loc)
+        qs = parse_qs(parsed_auth.query)
+        self.assertEqual(qs["client_id"][0], "ca-client-id")
+        self.assertEqual(qs["code_challenge_method"][0], "S256")
+        oidc_state = qs["state"][0]
+        oidc_nonce = qs["nonce"][0]
+
+        # Build real RSA-2048 JWKS & signed RS256 ID-Token from authentik
+        oidc_rsa = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pub_nums = oidc_rsa.public_key().public_numbers()
+        jwks_doc = {
+            "keys": [
+                {
+                    "kty": "RSA",
+                    "kid": "ak-key-1",
+                    "use": "sig",
+                    "alg": "RS256",
+                    "n": b64url_encode(pub_nums.n.to_bytes(256, "big")),
+                    "e": b64url_encode(pub_nums.e.to_bytes(3, "big")),
+                }
+            ]
+        }
+        now_ts = int(time.time())
+        id_token_jwt = jwt.encode(
+            {
+                "iss": discovery_doc["issuer"],
+                "sub": "authentik-sub-uuid-001",
+                "aud": "ca-client-id",
+                "exp": now_ts + 600,
+                "iat": now_ts,
+                "nonce": oidc_nonce,
+                "email": "family@burger-home.com",
+            },
+            oidc_rsa,
+            algorithm="RS256",
+            headers={"kid": "ak-key-1"},
+        )
+        userinfo_payload = {
+            "sub": "authentik-sub-uuid-001",
+            "preferred_username": "maria",
+            "groups": ["family", "homelab-admins"],
+        }
+
+        def _make_callback_session(**kw):
+            return _FakeHttpSession(
+                get_map={
+                    disc_url: _FakeResp(discovery_doc),
+                    discovery_doc["jwks_uri"]: _FakeResp(jwks_doc),
+                    discovery_doc["userinfo_endpoint"]: _FakeResp(userinfo_payload),
+                },
+                post_resp=_FakeResp({"id_token": id_token_jwt, "access_token": "acc-tok-123"}),
+            )
+
+        with patch("utils.oidc.ClientSession", side_effect=_make_callback_session):
+            r_cb = self.client.get(f"/api/auth/oidc/callback?code=authcode999&state={oidc_state}")
+        self.assertEqual(r_cb.status_code, 302)
+        self.assertEqual(r_cb.headers["Location"], "/")
+
+        # User `maria` was auto-provisioned and promoted to `admin` via `homelab-admins` group!
+        me = self.client.get("/api/auth/me").get_json()["user"]
+        self.assertEqual(me["username"], "maria")
+        self.assertEqual(me["role"], "admin")
+        self.assertEqual(me["auth_source"], "oidc")
+
+        # Repeat OIDC login hits exact `(oidc_issuer, oidc_sub)` match; also test `auto_create_users=False` & error branches
+        store = UserStore(self.users_file)
+        same_maria = store.find_or_provision_oidc_user(
+            sub="authentik-sub-uuid-001",
+            issuer=discovery_doc["issuer"],
+            username_hint="maria",
+            email="family@burger-home.com",
+            groups=["family"],
+        )
+        self.assertEqual(same_maria["id"], me["id"])
+        # Existing local user `andreas` binds cleanly on first OIDC login
+        bound_andreas = store.find_or_provision_oidc_user(
+            sub="authentik-sub-andreas",
+            issuer=discovery_doc["issuer"],
+            username_hint="andreas",
+            email="andreas@burger-home.com",
+            groups=[],
+        )
+        self.assertEqual(bound_andreas["username"], "andreas")
+        with self.assertRaises(PermissionError):
+            store.find_or_provision_oidc_user(
+                sub="stranger-sub",
+                issuer=discovery_doc["issuer"],
+                username_hint="stranger",
+                email="stranger@example.com",
+                auto_create=False,
+            )
+
+        # Callback error & tampered state rejections
+        self.client.post("/api/auth/logout")
+        with patch("utils.oidc.ClientSession", side_effect=lambda **kw: _FakeHttpSession({disc_url: _FakeResp(discovery_doc)})):
+            self.client.get("/api/auth/oidc/login")
+        r_err_param = self.client.get("/api/auth/oidc/callback?error=access_denied")
+        self.assertIn("oidc_error=err_oidc_failed", r_err_param.headers["Location"])
+
+        with patch("utils.oidc.ClientSession", side_effect=lambda **kw: _FakeHttpSession({disc_url: _FakeResp(discovery_doc)})):
+            self.client.get("/api/auth/oidc/login")
+        r_bad_state = self.client.get("/api/auth/oidc/callback?code=abc&state=tampered")
+        self.assertIn("oidc_error=err_oidc_failed", r_bad_state.headers["Location"])
+        self.client.post("/api/auth/login", json={"username": "maria", "password": "bad"})  # keep client state clean
+        flask_app.login_limiter.reset("127.0.0.1")
+        self.client.post("/api/auth/login", json={"username": "andreas", "password": "StrongPassword1!"})
+
+        # 6. Admin toggles OIDC OFF (`enabled: False`) -> button immediately disappears & login route is disabled!
+        r_toggle_off = self.client.post("/api/config/oidc", json={"enabled": False})
+        self.assertEqual(r_toggle_off.status_code, 200)
+        self.assertFalse(r_toggle_off.get_json()["oidc"]["is_active"])
+
+        self.client.post("/api/auth/logout")
+        self.assertNotIn('id="oidcLoginBtn"', self.client.get("/login").get_data(as_text=True))
+        r_off_login = self.client.get("/api/auth/oidc/login")
+        self.assertIn("oidc_error=err_oidc_disabled", r_off_login.headers["Location"])
+
+        # Environment kill-switch `OIDC_ENABLED=false` prevents enabling even if requested
+        self.client.post("/api/auth/login", json={"username": "andreas", "password": "StrongPassword1!"})
+        with patch.dict(os.environ, {"OIDC_ENABLED": "false"}):
+            self.assertEqual(
+                self.client.post("/api/config/oidc", json={"enabled": True}).status_code,
+                400,
+            )
 
 
 if __name__ == "__main__":

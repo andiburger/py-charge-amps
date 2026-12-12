@@ -7,9 +7,10 @@ A modern Flask web application for querying, previewing, and exporting EV chargi
 
 ## Features
 
-- **User Management & Biometric Passkeys (WebAuthn):**
+- **User Management, Biometric Passkeys & Optional OIDC SSO:**
   - First-run administrator setup protects your charging data and settings out of the box
   - **1-Tap Biometric & Passkey Sign-In** via **Apple Face ID (iOS)**, **Touch ID (macOS)**, **Windows Hello**, passkey managers (**iCloud Keychain**, **KeePassium**, **1Password**, **Bitwarden**), or **Password** (PBKDF2-HMAC-SHA256 + brute-force rate limiting)
+  - **Optional OpenID Connect (OIDC / SSO):** Connect **authentik**, **Keycloak**, **Authelia**, or **Pocket ID** (Authorization Code + PKCE `S256` + JWKS verification + group-to-admin mapping), toggleable on or off live in the Admin UI or via `OIDC_ENABLED`
   - Role-based access control: **`admin`** (full configuration & user management) and **`user`** (session preview, charts & Excel/PDF/CSV exports)
 - **Multi-Language UI & Exports (i18n):** Switch seamlessly between **Deutsch (`DE`)**, **English (`EN`)**, and **Svenska (`SV`)** at any time — translating the entire dashboard, settings, API validation messages, and generated Excel workbooks.
 - **Decoupled Configuration:** Electricity pricing (`ct/kWh`) and API connection credentials (`Email`, `Password`, `API Key`, `Base URL`) are managed and saved completely independently of one another.

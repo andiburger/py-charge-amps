@@ -1688,6 +1688,9 @@
           <button type="button" id="acctTabUsersBtn" class="seg-btn" style="flex:1;" data-i18n="tab_users_admin" onclick="switchAcctTab('users')">
             {{ t['tab_users_admin'] }}
           </button>
+          <button type="button" id="acctTabOidcBtn" class="seg-btn" style="flex:1;" data-i18n="tab_oidc_admin" onclick="switchAcctTab('oidc')">
+            {{ t['tab_oidc_admin'] }}
+          </button>
         </div>
         {% endif %}
 
@@ -1760,6 +1763,120 @@
             <button type="submit" class="btn btn-primary btn-sm" data-i18n="btn_create_user">{{ t['btn_create_user'] }}</button>
           </form>
         </div>
+
+        <!-- Tab 3: Optional SSO / OpenID Connect (authentik) Configuration & Toggle -->
+        <div id="acctPaneOidc" style="display: none;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.25rem;">
+            <h3 style="margin:0; font-size:0.95rem;" data-i18n="oidc_heading">{{ t['oidc_heading'] }}</h3>
+            <span id="oidcActiveBadge" class="hint-badge {{ 'saved' if oidc.is_active else '' }}">
+              {{ t['oidc_status_active'] if oidc.is_active else t['oidc_status_off'] }}
+            </span>
+          </div>
+          <p style="margin:0 0 0.85rem; font-size:0.8rem; color:var(--text-muted);" data-i18n="oidc_desc">{{ t['oidc_desc'] }}</p>
+
+          <form onsubmit="saveOidcSettings(event)">
+            <label class="item-row" style="cursor:pointer; margin-bottom:0.85rem;">
+              <span data-i18n="oidc_toggle_label" style="font-weight:600;">{{ t['oidc_toggle_label'] }}</span>
+              <input
+                type="checkbox"
+                id="oidcEnabledCheckbox"
+                style="width:20px; height:20px; min-height:20px; accent-color:var(--primary); cursor:pointer;"
+                {{ 'checked' if oidc.enabled else '' }}
+              >
+            </label>
+
+            <div class="field">
+              <label data-i18n="oidc_redirect_label">{{ t['oidc_redirect_label'] }}</label>
+              <div class="item-row" style="padding:0.45rem 0.65rem;">
+                <code id="oidcRedirectDisplay" style="font-size:0.77rem; word-break:break-all;">{{ oidc.redirect_uri }}</code>
+              </div>
+            </div>
+
+            <div class="date-grid field">
+              <div>
+                <label for="oidcProviderInput" data-i18n="oidc_provider_label">{{ t['oidc_provider_label'] }}</label>
+                <input
+                  type="text"
+                  id="oidcProviderInput"
+                  maxlength="40"
+                  value="{{ oidc.provider_name }}"
+                  data-i18n-placeholder="oidc_provider_placeholder"
+                  placeholder="{{ t['oidc_provider_placeholder'] }}"
+                >
+              </div>
+              <div>
+                <label for="oidcClientIdInput" data-i18n="oidc_client_id_label">{{ t['oidc_client_id_label'] }}</label>
+                <input
+                  type="text"
+                  id="oidcClientIdInput"
+                  value="{{ oidc.client_id }}"
+                  autocomplete="off"
+                  data-i18n-placeholder="oidc_client_id_placeholder"
+                  placeholder="{{ t['oidc_client_id_placeholder'] }}"
+                >
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="oidcIssuerInput" data-i18n="oidc_issuer_label">{{ t['oidc_issuer_label'] }}</label>
+              <input
+                type="text"
+                id="oidcIssuerInput"
+                value="{{ oidc.issuer_url }}"
+                data-i18n-placeholder="oidc_issuer_placeholder"
+                placeholder="{{ t['oidc_issuer_placeholder'] }}"
+              >
+            </div>
+
+            <div class="field">
+              <div class="label-row">
+                <label for="oidcSecretInput" data-i18n="oidc_client_secret_label">{{ t['oidc_client_secret_label'] }}</label>
+                <span id="oidcSecretBadge" class="hint-badge {{ 'saved' if oidc.has_client_secret else '' }}">
+                  {{ oidc.masked_client_secret if oidc.has_client_secret else t['badge_required'] }}
+                </span>
+              </div>
+              <div class="secret-wrap">
+                <input
+                  type="password"
+                  id="oidcSecretInput"
+                  autocomplete="new-password"
+                  placeholder="{{ t['oidc_secret_placeholder_saved'] if oidc.has_client_secret else t['oidc_secret_placeholder_new'] }}"
+                >
+                <button type="button" class="toggle-eye" onclick="toggleSecret('oidcSecretInput', this)">{{ t['btn_show'] }}</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="oidcAdminGroupInput" data-i18n="oidc_admin_group_label">{{ t['oidc_admin_group_label'] }}</label>
+              <input
+                type="text"
+                id="oidcAdminGroupInput"
+                value="{{ oidc.admin_group }}"
+                data-i18n-placeholder="oidc_admin_group_placeholder"
+                placeholder="{{ t['oidc_admin_group_placeholder'] }}"
+              >
+            </div>
+
+            <label class="item-row" style="cursor:pointer; margin-bottom:1rem;">
+              <span data-i18n="oidc_auto_create_label" style="font-size:0.81rem;">{{ t['oidc_auto_create_label'] }}</span>
+              <input
+                type="checkbox"
+                id="oidcAutoCreateCheckbox"
+                style="width:18px; height:18px; min-height:18px; accent-color:var(--primary); cursor:pointer;"
+                {{ 'checked' if oidc.auto_create_users else '' }}
+              >
+            </label>
+
+            <div style="display:flex; gap:0.6rem; justify-content:flex-end; flex-wrap:wrap;">
+              <button type="button" id="testOidcBtn" class="btn btn-secondary btn-sm" data-i18n="btn_test_oidc" onclick="testOidcDiscovery()">
+                {{ t['btn_test_oidc'] }}
+              </button>
+              <button type="submit" id="saveOidcBtn" class="btn btn-primary btn-sm" data-i18n="btn_save_oidc">
+                {{ t['btn_save_oidc'] }}
+              </button>
+            </div>
+          </form>
+        </div>
         {% endif %}
       </div>
     </div>
@@ -1777,6 +1894,7 @@
       hasApiKey: {{ 'true' if connection.has_api_key else 'false' }},
       maskedApiKey: {{ connection.masked_api_key | tojson }},
       email: {{ connection.email | tojson }},
+      oidc: {{ oidc | tojson }},
       rfidAliases: {{ rfid_aliases | tojson }},
       currentUser: {{ current_user | tojson }},
       adminUsers: [],
@@ -1881,6 +1999,7 @@
       onChargePointChange();
       renderRfidChips();
       renderSecretButtons();
+      renderOidcState();
       renderWallboxStatus();
       renderPasskeysList();
       if (state.adminUsers.length) renderAdminUsersList();
@@ -2870,13 +2989,99 @@
     }
 
     function switchAcctTab(tab) {
-      const isUsers = tab === "users";
-      document.getElementById("acctPaneMe").style.display = isUsers ? "none" : "block";
+      document.getElementById("acctPaneMe").style.display = tab === "me" ? "block" : "none";
       const usersPane = document.getElementById("acctPaneUsers");
-      if (usersPane) usersPane.style.display = isUsers ? "block" : "none";
-      document.getElementById("acctTabMeBtn").classList.toggle("active", !isUsers);
-      document.getElementById("acctTabUsersBtn").classList.toggle("active", isUsers);
-      if (isUsers) loadAdminUsers();
+      if (usersPane) usersPane.style.display = tab === "users" ? "block" : "none";
+      const oidcPane = document.getElementById("acctPaneOidc");
+      if (oidcPane) oidcPane.style.display = tab === "oidc" ? "block" : "none";
+
+      document.getElementById("acctTabMeBtn").classList.toggle("active", tab === "me");
+      const uBtn = document.getElementById("acctTabUsersBtn");
+      if (uBtn) uBtn.classList.toggle("active", tab === "users");
+      const oBtn = document.getElementById("acctTabOidcBtn");
+      if (oBtn) oBtn.classList.toggle("active", tab === "oidc");
+
+      if (tab === "users") loadAdminUsers();
+      if (tab === "oidc") renderOidcState();
+    }
+
+    function renderOidcState() {
+      const badge = document.getElementById("oidcActiveBadge");
+      if (!badge || !state.oidc) return;
+      badge.textContent = state.oidc.is_active ? tr("oidc_status_active") : tr("oidc_status_off");
+      badge.classList.toggle("saved", Boolean(state.oidc.is_active));
+
+      const redirEl = document.getElementById("oidcRedirectDisplay");
+      if (redirEl) {
+        redirEl.textContent = state.oidc.redirect_uri || `${location.origin}/api/auth/oidc/callback`;
+      }
+      const secBadge = document.getElementById("oidcSecretBadge");
+      const secInp = document.getElementById("oidcSecretInput");
+      if (secBadge && secInp) {
+        secBadge.textContent = state.oidc.has_client_secret ? state.oidc.masked_client_secret : tr("badge_required");
+        secBadge.classList.toggle("saved", Boolean(state.oidc.has_client_secret));
+        secInp.placeholder = state.oidc.has_client_secret
+          ? tr("oidc_secret_placeholder_saved")
+          : tr("oidc_secret_placeholder_new");
+      }
+    }
+
+    async function testOidcDiscovery() {
+      const btn = document.getElementById("testOidcBtn");
+      btn.disabled = true;
+      btn.textContent = tr("btn_testing");
+      try {
+        const res = await fetch("/api/config/oidc/test", {
+          method: "POST",
+          headers: apiHeaders(true),
+          body: JSON.stringify({
+            issuer_url: document.getElementById("oidcIssuerInput").value.trim(),
+          }),
+        });
+        const data = await res.json();
+        if (checkSessionExpired(res, data)) return;
+        setAcctAlert(data.ok ? data.message : (data.error || tr("err_oidc_discovery_failed")), data.ok ? "ok" : "err");
+      } catch (_) {
+        setAcctAlert(tr("msg_network_error"), "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = tr("btn_test_oidc");
+      }
+    }
+
+    async function saveOidcSettings(e) {
+      e.preventDefault();
+      const btn = document.getElementById("saveOidcBtn");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/config/oidc", {
+          method: "POST",
+          headers: apiHeaders(true),
+          body: JSON.stringify({
+            enabled: document.getElementById("oidcEnabledCheckbox").checked,
+            provider_name: document.getElementById("oidcProviderInput").value.trim(),
+            issuer_url: document.getElementById("oidcIssuerInput").value.trim(),
+            client_id: document.getElementById("oidcClientIdInput").value.trim(),
+            client_secret: document.getElementById("oidcSecretInput").value.trim(),
+            admin_group: document.getElementById("oidcAdminGroupInput").value.trim(),
+            auto_create_users: document.getElementById("oidcAutoCreateCheckbox").checked,
+          }),
+        });
+        const data = await res.json();
+        if (checkSessionExpired(res, data)) return;
+        if (!res.ok || !data.ok) {
+          setAcctAlert(data.error || tr("msg_network_error"), "err");
+          return;
+        }
+        state.oidc = data.oidc;
+        document.getElementById("oidcSecretInput").value = "";
+        renderOidcState();
+        setAcctAlert(data.message, "ok");
+      } catch (_) {
+        setAcctAlert(tr("msg_network_error"), "err");
+      } finally {
+        btn.disabled = false;
+      }
     }
 
     function renderPasskeysList() {

@@ -467,6 +467,7 @@ class UserStore:
             "id": u["id"],
             "username": u["username"],
             "role": u.get("role", "user"),
+            "auth_source": u.get("auth_source", "local"),
             "created_at": u.get("created_at"),
             "passkeys": passkeys,
             "passkey_count": len(passkeys),
@@ -636,3 +637,108 @@ class UserStore:
 
     def has_any_passkeys(self) -> bool:
         return any(bool(u.get("passkeys")) for u in self._load()["users"])
+
+    # --- OpenID Connect (OIDC / authentik SSO) Account Mapping ---
+
+    @staticmethod
+    def _sanitize_oidc_username(raw_hint: str | None, email: str | None) -> str:
+        candidates = [
+            (raw_hint or "").strip(),
+            ((email or "").split("@", 1)[0]).strip(),
+        ]
+        for cand in candidates:
+            cleaned = re.sub(r"[^A-Za-z0-9_.-]", "_", cand).strip("._-")[:40]
+            if len(cleaned) >= 2 and USERNAME_RE.match(cleaned):
+                return cleaned
+        return f"sso_{secrets.token_hex(3)}"
+
+    def find_or_provision_oidc_user(
+        self,
+        sub: str,
+        issuer: str,
+        username_hint: str | None = None,
+        email: str | None = None,
+        groups: list[str] | None = None,
+        admin_group_spec: str = "",
+        auto_create: bool = True,
+    ) -> dict:
+        """Link or auto-provision an OIDC user (e.g. from authentik) with optional group-to-admin promotion."""
+        clean_sub = (sub or "").strip()
+        clean_iss = (issuer or "").strip()
+        if not clean_sub or not clean_iss:
+            raise ValueError("err_oidc_failed")
+
+        clean_email = (email or "").strip().lower()
+        admin_groups = {
+            g.strip().lower() for g in (admin_group_spec or "").split(",") if g.strip()
+        }
+        user_groups = {str(g).strip().lower() for g in (groups or []) if str(g).strip()}
+        in_admin_group = bool(admin_groups and (user_groups & admin_groups))
+
+        with _USERS_LOCK:
+            data = self._load()
+            matched = None
+
+            # 1. Exact cryptographic (issuer, sub) match
+            for u in data["users"]:
+                if u.get("oidc_sub") == clean_sub and u.get("oidc_issuer") == clean_iss:
+                    matched = u
+                    break
+
+            # 2. Match existing unbound user by email or username
+            if matched is None and clean_email:
+                for u in data["users"]:
+                    if not u.get("oidc_sub") and (u.get("email") or "").lower() == clean_email:
+                        matched = u
+                        break
+
+            derived_name = self._sanitize_oidc_username(username_hint, clean_email)
+            if matched is None:
+                for u in data["users"]:
+                    if not u.get("oidc_sub") and u["username"].lower() == derived_name.lower():
+                        matched = u
+                        break
+
+            if matched is not None:
+                changed = False
+                if matched.get("oidc_sub") != clean_sub or matched.get("oidc_issuer") != clean_iss:
+                    matched["oidc_sub"] = clean_sub
+                    matched["oidc_issuer"] = clean_iss
+                    changed = True
+                if clean_email and matched.get("email") != clean_email:
+                    matched["email"] = clean_email
+                    changed = True
+                if in_admin_group and matched.get("role") != "admin":
+                    matched["role"] = "admin"
+                    changed = True
+                if changed:
+                    self._save(data)
+                return self._to_safe_user(matched)
+
+            if not auto_create and len(data["users"]) > 0:
+                raise PermissionError("err_oidc_user_not_allowed")
+
+            existing_names = {u["username"].lower() for u in data["users"]}
+            final_name = derived_name
+            suffix = 2
+            while final_name.lower() in existing_names:
+                stem = derived_name[:42]
+                final_name = f"{stem}_{suffix}"
+                suffix += 1
+
+            role = "admin" if (not data["users"] or in_admin_group) else "user"
+            record = {
+                "id": secrets.token_hex(12),
+                "username": final_name,
+                "password_hash": hash_password(secrets.token_urlsafe(32)),
+                "role": role,
+                "auth_source": "oidc",
+                "oidc_issuer": clean_iss,
+                "oidc_sub": clean_sub,
+                "email": clean_email,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "passkeys": [],
+            }
+            data["users"].append(record)
+            self._save(data)
+            return self._to_safe_user(record)
