@@ -3,7 +3,7 @@ XlsxWriter==3.2.2
 aiohttp==3.11.16
 hypercorn==0.17.3
 PyJWT==2.10.1
-ciso8601==2.3.2
+ciso8601==2.4.1
 dataclasses-json==0.6.7
 cryptography==44.0.2
 python-dotenv==1.1.0
