@@ -911,6 +911,18 @@
       font-size: 1.02rem;
     }
 
+    .modal.modal-tabbed {
+      max-width: 560px;
+      height: min(680px, calc(100dvh - 2.5rem));
+    }
+
+    .modal-tabs-bar {
+      padding: 0.7rem 1.35rem;
+      background: var(--surface-subtle);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
     #connForm {
       display: flex;
       flex-direction: column;
@@ -1253,7 +1265,14 @@
         border-bottom: none;
       }
 
+      .modal.modal-tabbed {
+        max-width: 100%;
+        height: 86dvh;
+        max-height: 86dvh;
+      }
+
       .modal-header,
+      .modal-tabs-bar,
       .modal-body {
         padding-left: 1.05rem;
         padding-right: 1.05rem;
@@ -1671,17 +1690,15 @@
 
   <!-- Account, Passkeys (Face ID / Touch ID) & User Management Modal -->
   <div id="accountModalBackdrop" class="modal-backdrop" onclick="if(event.target===this) closeAccountModal()">
-    <div class="modal" style="max-width: 530px;" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle">
+    <div class="modal {{ 'modal-tabbed' if current_user.role == 'admin' else '' }}" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle">
       <div class="modal-header">
         <h2 id="accountModalTitle" data-i18n="account_modal_title">{{ t['account_modal_title'] }}</h2>
         <button type="button" class="icon-btn" onclick="closeAccountModal()" aria-label="Close">✕</button>
       </div>
 
-      <div class="modal-body">
-        <div id="acctAlert" class="alert"></div>
-
-        {% if current_user.role == 'admin' %}
-        <div class="seg-control" style="width: 100%; margin-bottom: 1rem;">
+      {% if current_user.role == 'admin' %}
+      <div class="modal-tabs-bar">
+        <div class="seg-control" style="width: 100%;">
           <button type="button" id="acctTabMeBtn" class="seg-btn active" style="flex:1;" data-i18n="tab_my_account" onclick="switchAcctTab('me')">
             {{ t['tab_my_account'] }}
           </button>
@@ -1692,7 +1709,11 @@
             {{ t['tab_oidc_admin'] }}
           </button>
         </div>
-        {% endif %}
+      </div>
+      {% endif %}
+
+      <div id="acctModalBody" class="modal-body">
+        <div id="acctAlert" class="alert"></div>
 
         <!-- Tab 1: My Account, Passkeys (Face ID / Touch ID) & Password -->
         <div id="acctPaneMe">
@@ -2989,6 +3010,7 @@
     }
 
     function switchAcctTab(tab) {
+      document.getElementById("acctAlert").className = "alert";
       document.getElementById("acctPaneMe").style.display = tab === "me" ? "block" : "none";
       const usersPane = document.getElementById("acctPaneUsers");
       if (usersPane) usersPane.style.display = tab === "users" ? "block" : "none";
@@ -3000,6 +3022,9 @@
       if (uBtn) uBtn.classList.toggle("active", tab === "users");
       const oBtn = document.getElementById("acctTabOidcBtn");
       if (oBtn) oBtn.classList.toggle("active", tab === "oidc");
+
+      const bodyEl = document.getElementById("acctModalBody");
+      if (bodyEl) bodyEl.scrollTop = 0;
 
       if (tab === "users") loadAdminUsers();
       if (tab === "oidc") renderOidcState();
