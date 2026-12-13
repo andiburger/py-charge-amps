@@ -911,7 +911,8 @@
       font-size: 1.02rem;
     }
 
-    .modal.modal-tabbed {
+    .modal.modal-tabbed,
+    .modal.modal-panel {
       max-width: 560px;
       height: min(680px, calc(100dvh - 2.5rem));
     }
@@ -921,13 +922,6 @@
       background: var(--surface-subtle);
       border-bottom: 1px solid var(--border);
       flex-shrink: 0;
-    }
-
-    #connForm {
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-      flex: 1;
     }
 
     .modal-body {
@@ -1265,7 +1259,8 @@
         border-bottom: none;
       }
 
-      .modal.modal-tabbed {
+      .modal.modal-tabbed,
+      .modal.modal-panel {
         max-width: 100%;
         height: 86dvh;
         max-height: 86dvh;
@@ -1561,16 +1556,24 @@
   {% if current_user.role == 'admin' %}
   <!-- Connection & API Settings Modal -->
   <div id="connModalBackdrop" class="modal-backdrop" onclick="if(event.target===this) closeConnModal()">
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="connModalTitle">
+    <div class="modal modal-panel" role="dialog" aria-modal="true" aria-labelledby="connModalTitle">
       <div class="modal-header">
         <h2 id="connModalTitle" data-i18n="modal_conn_title">{{ t['modal_conn_title'] }}</h2>
         <button type="button" class="icon-btn" onclick="closeConnModal()" aria-label="Close">✕</button>
       </div>
 
-      <form id="connForm" onsubmit="saveConnection(event)">
-        <div class="modal-body">
-          <div id="connAlert" class="alert"></div>
+      <div id="connModalBody" class="modal-body">
+        <div id="connAlert" class="alert"></div>
 
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.25rem;">
+          <h3 style="margin:0; font-size:0.95rem;" data-i18n="conn_section_heading">{{ t['conn_section_heading'] }}</h3>
+          <span id="connModalStatusBadge" class="hint-badge {{ 'saved' if connection.is_configured else '' }}">
+            {{ t['status_ready_user'] if connection.is_configured else t['status_missing'] }}
+          </span>
+        </div>
+        <p style="margin:0 0 0.85rem; font-size:0.8rem; color:var(--text-muted);" data-i18n="conn_standalone_desc">{{ t['conn_standalone_desc'] }}</p>
+
+        <form id="connForm" onsubmit="saveConnection(event)">
           <div class="field">
             <div class="label-row">
               <label for="cfgEmail" data-i18n="label_email">{{ t['label_email'] }}</label>
@@ -1622,6 +1625,10 @@
             </div>
           </div>
 
+          <hr class="section-sep">
+
+          <h3 style="margin:0 0 0.7rem; font-size:0.95rem;" data-i18n="conn_endpoint_heading">{{ t['conn_endpoint_heading'] }}</h3>
+
           <div class="field">
             <div class="label-row">
               <label for="cfgBaseUrl" data-i18n="label_base_url">{{ t['label_base_url'] }}</label>
@@ -1647,17 +1654,17 @@
           <div class="info-note" data-i18n="conn_security_note">
             {{ t['conn_security_note'] }}
           </div>
-        </div>
 
-        <div class="modal-footer">
-          <button type="button" id="testConnBtn" class="btn btn-secondary" data-i18n="btn_test_conn" onclick="testConnection()">
-            {{ t['btn_test_conn'] }}
-          </button>
-          <button type="submit" id="saveConnBtn" class="btn btn-primary" data-i18n="btn_save">
-            {{ t['btn_save'] }}
-          </button>
-        </div>
-      </form>
+          <div style="display:flex; gap:0.6rem; justify-content:flex-end; flex-wrap:wrap; margin-top:1rem;">
+            <button type="button" id="testConnBtn" class="btn btn-secondary btn-sm" data-i18n="btn_test_conn" onclick="testConnection()">
+              {{ t['btn_test_conn'] }}
+            </button>
+            <button type="submit" id="saveConnBtn" class="btn btn-primary btn-sm" data-i18n="btn_save_conn">
+              {{ t['btn_save_conn'] }}
+            </button>
+          </div>
+        </form>
+      </div>
     </div>
   </div>
   {% endif %}
@@ -2064,6 +2071,12 @@
       } else {
         pill.className = "status-pill missing";
         pillText.textContent = tr("status_missing");
+      }
+
+      const modalStatusBadge = document.getElementById("connModalStatusBadge");
+      if (modalStatusBadge) {
+        modalStatusBadge.textContent = state.isConfigured ? tr("status_ready_user") : tr("status_missing");
+        modalStatusBadge.classList.toggle("saved", state.isConfigured);
       }
 
       const pwdBadge = document.getElementById("pwdSavedBadge");
@@ -2832,6 +2845,9 @@
       const bd = document.getElementById("connModalBackdrop");
       if (!bd) return;
       document.getElementById("connAlert").className = "alert";
+      const bodyEl = document.getElementById("connModalBody");
+      if (bodyEl) bodyEl.scrollTop = 0;
+      renderConnectionState();
       bd.classList.add("open");
       setTimeout(() => document.getElementById("cfgEmail").focus(), 40);
     }
@@ -2852,6 +2868,8 @@
       const el = document.getElementById("connAlert");
       el.textContent = msg;
       el.className = `alert show ${type}`;
+      const bodyEl = document.getElementById("connModalBody");
+      if (bodyEl) bodyEl.scrollTop = 0;
     }
 
     async function testConnection() {
@@ -2872,6 +2890,7 @@
           }),
         });
         const data = await res.json();
+        if (checkSessionExpired(res, data)) return;
         if (!res.ok || !data.ok) {
           setModalAlert(data.error || tr("msg_network_error"), "err");
           return;
@@ -2902,6 +2921,7 @@
           }),
         });
         const data = await res.json();
+        if (checkSessionExpired(res, data)) return;
         if (!res.ok || !data.ok) {
           setModalAlert(data.error || tr("msg_network_error"), "err");
           return;
@@ -2917,9 +2937,8 @@
         document.getElementById("cfgPassword").value = "";
         document.getElementById("cfgApiKey").value = "";
         renderConnectionState();
+        setModalAlert(data.message, "ok");
 
-        closeConnModal();
-        showToast(data.message, "ok");
         if (conn.is_configured) {
           loadMetadata(true);
           loadWallboxStatus();

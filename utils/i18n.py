@@ -92,7 +92,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "col_cost_with_rate": "Kosten ({rate} ct)",
         "status_active_session": "Aktiv",
         # Connection Modal / Settings
-        "modal_conn_title": "🔐 Verbindung & API-Token",
+        "modal_conn_title": "⚙️ Verbindung & API-Token",
+        "conn_section_heading": "🔐 Charge Amps Cloud-Zugangsdaten",
+        "conn_endpoint_heading": "🌐 API-Endpunkt & Sicherheit",
         "conn_standalone_desc": "Zugangsdaten für die Charge Amps Cloud API (unabhängig vom Strompreis).",
         "label_email": "Charge Amps E-Mail",
         "email_placeholder": "name@beispiel.de",
@@ -355,7 +357,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "col_cost_with_rate": "Cost ({rate} ct)",
         "status_active_session": "Active",
         # Connection Modal / Settings
-        "modal_conn_title": "🔐 Connection & API Token",
+        "modal_conn_title": "⚙️ Connection & API Token",
+        "conn_section_heading": "🔐 Charge Amps Cloud Credentials",
+        "conn_endpoint_heading": "🌐 API Endpoint & Security",
         "conn_standalone_desc": "Credentials for the Charge Amps Cloud API (independent of electricity pricing).",
         "label_email": "Charge Amps Email",
         "email_placeholder": "name@example.com",
@@ -618,7 +622,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "col_cost_with_rate": "Kostnad ({rate} ct)",
         "status_active_session": "Pågående",
         # Connection Modal / Settings
-        "modal_conn_title": "🔐 Anslutning & API-nyckel",
+        "modal_conn_title": "⚙️ Anslutning & API-nyckel",
+        "conn_section_heading": "🔐 Charge Amps Cloud-inloggning",
+        "conn_endpoint_heading": "🌐 API-slutpunkt & säkerhet",
         "conn_standalone_desc": "Inloggningsuppgifter för Charge Amps Cloud API (oberoende av elpris).",
         "label_email": "Charge Amps E-post",
         "email_placeholder": "namn@exempel.se",
