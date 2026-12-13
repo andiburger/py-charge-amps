@@ -45,6 +45,13 @@ from utils.i18n import (
     translate,
 )
 from utils.logging_setup import get_logger, setup_logging
+from utils.oidc import (
+    build_authorization_url,
+    build_discovery_url,
+    exchange_code_and_verify,
+    fetch_oidc_discovery,
+    generate_pkce_pair,
+)
 from utils.utils import (
     build_export_filename,
     get_app_timezone,
@@ -103,12 +110,15 @@ PUBLIC_AUTH_PATHS = {
     "/api/auth/logout",
     "/api/auth/passkey/login/options",
     "/api/auth/passkey/login/verify",
+    "/api/auth/oidc/login",
+    "/api/auth/oidc/callback",
     "/api/config/language",
 }
 ADMIN_ONLY_PREFIXES = (
     "/config",
     "/generate_cfg",
     "/api/config/connection",
+    "/api/config/oidc",
     "/api/config/test",
     "/api/config/price",
     "/api/config/rfid_alias",
@@ -240,7 +250,13 @@ def _enforce_authentication() -> Response | None:
 
     if not store.has_users():
         g.current_user = None
-        if request.path in ("/setup", "/api/auth/setup", "/api/config/language"):
+        if request.path in (
+            "/setup",
+            "/api/auth/setup",
+            "/api/auth/oidc/login",
+            "/api/auth/oidc/callback",
+            "/api/config/language",
+        ):
             return None
         if is_api:
             return (
@@ -341,6 +357,35 @@ def _safe_connection_payload(conn: dict, include_admin_details: bool = True) -> 
         "has_api_key": conn["has_api_key"],
         "masked_api_key": conn["masked_api_key"],
         "is_configured": conn["is_configured"],
+    }
+
+
+def _oidc_redirect_uri() -> str:
+    explicit = (os.getenv("OIDC_REDIRECT_URI") or "").strip()
+    if explicit:
+        return explicit
+    return f"{request.scheme}://{request.host}/api/auth/oidc/callback"
+
+
+def _safe_oidc_payload(oidc_cfg: dict, include_admin_details: bool = True) -> dict:
+    if not include_admin_details:
+        return {
+            "is_active": oidc_cfg["is_active"],
+            "provider_name": oidc_cfg["provider_name"],
+        }
+    return {
+        "enabled": oidc_cfg["enabled"],
+        "env_forced_off": oidc_cfg["env_forced_off"],
+        "provider_name": oidc_cfg["provider_name"],
+        "issuer_url": oidc_cfg["issuer_url"],
+        "client_id": oidc_cfg["client_id"],
+        "has_client_secret": oidc_cfg["has_client_secret"],
+        "masked_client_secret": oidc_cfg["masked_client_secret"],
+        "admin_group": oidc_cfg["admin_group"],
+        "auto_create_users": oidc_cfg["auto_create_users"],
+        "is_configured": oidc_cfg["is_configured"],
+        "is_active": oidc_cfg["is_active"],
+        "redirect_uri": _oidc_redirect_uri(),
     }
 
 
@@ -497,10 +542,12 @@ async def index():
             return jsonify({"error": msg}), status
 
     is_admin = bool(g.current_user and g.current_user.get("role") == "admin")
+    oidc_cfg = cfg.get_oidc_config(key)
     return render_template(
         "index.html",
         current_user=g.current_user,
         connection=_safe_connection_payload(conn, include_admin_details=is_admin),
+        oidc=_safe_oidc_payload(oidc_cfg, include_admin_details=is_admin),
         price_kwh=saved_price,
         rfid_aliases=cfg.get_rfid_aliases(),
         default_base_url=DEFAULT_BASE_URL,
@@ -510,17 +557,32 @@ async def index():
     )
 
 
-# ---------------------------------------------------------------------------
-# Authentication, Passkeys (Face ID / Touch ID), and User Management Routes
-# ---------------------------------------------------------------------------
+_ALLOWED_OIDC_ERROR_KEYS = {
+    "err_oidc_disabled",
+    "err_oidc_failed",
+    "err_oidc_user_not_allowed",
+    "err_too_many_attempts",
+}
+
+
+def _resolve_oidc_error_msg(lang: str) -> str:
+    err_key = (request.args.get("oidc_error") or "").strip()
+    if err_key in _ALLOWED_OIDC_ERROR_KEYS:
+        return translate(err_key, lang)
+    return ""
+
 
 @app.route("/setup", methods=["GET"])
 def show_setup_page():
-    lang = _resolve_request_lang()
+    cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg)
+    oidc_cfg = cfg.get_oidc_config()
     return render_template(
         "login.html",
         mode="setup",
         has_passkeys=False,
+        oidc=_safe_oidc_payload(oidc_cfg, include_admin_details=False),
+        initial_error=_resolve_oidc_error_msg(lang),
         current_lang=lang,
         t=TRANSLATIONS[lang],
         translations=TRANSLATIONS,
@@ -530,11 +592,15 @@ def show_setup_page():
 @app.route("/login", methods=["GET"])
 def show_login_page():
     store = _get_user_store()
-    lang = _resolve_request_lang()
+    cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg)
+    oidc_cfg = cfg.get_oidc_config()
     return render_template(
         "login.html",
         mode="login",
         has_passkeys=store.has_any_passkeys(),
+        oidc=_safe_oidc_payload(oidc_cfg, include_admin_details=False),
+        initial_error=_resolve_oidc_error_msg(lang),
         current_lang=lang,
         t=TRANSLATIONS[lang],
         translations=TRANSLATIONS,
@@ -592,6 +658,114 @@ def api_auth_login():
 def api_auth_logout():
     session.clear()
     return jsonify({"ok": True})
+
+
+@app.route("/api/auth/oidc/login", methods=["GET"])
+async def api_oidc_login():
+    cfg = _get_cfg()
+    oidc_cfg = cfg.get_oidc_config()
+    store = _get_user_store()
+    fallback_page = "/login" if store.has_users() else "/setup"
+
+    if not oidc_cfg["is_active"]:
+        return redirect(f"{fallback_page}?oidc_error=err_oidc_disabled")
+
+    client_ip = request.remote_addr or "unknown"
+    if login_limiter.is_limited(client_ip):
+        return redirect(f"{fallback_page}?oidc_error=err_too_many_attempts")
+
+    try:
+        discovery = await fetch_oidc_discovery(oidc_cfg["issuer_url"])
+        state = b64url_encode(secrets.token_bytes(32))
+        nonce = b64url_encode(secrets.token_bytes(32))
+        code_verifier, code_challenge = generate_pkce_pair()
+        redirect_uri = _oidc_redirect_uri()
+
+        session["oidc_auth"] = {
+            "state": state,
+            "nonce": nonce,
+            "code_verifier": code_verifier,
+            "redirect_uri": redirect_uri,
+            "ts": time.time(),
+        }
+        auth_url = build_authorization_url(
+            discovery=discovery,
+            client_id=oidc_cfg["client_id"],
+            redirect_uri=redirect_uri,
+            state=state,
+            nonce=nonce,
+            code_challenge=code_challenge,
+        )
+        return redirect(auth_url)
+    except Exception as exc:
+        log.warning("OIDC login initiation failed (%s): %s", type(exc).__name__, exc)
+        return redirect(f"{fallback_page}?oidc_error=err_oidc_failed")
+
+
+@app.route("/api/auth/oidc/callback", methods=["GET"])
+async def api_oidc_callback():
+    cfg = _get_cfg()
+    oidc_cfg = cfg.get_oidc_config()
+    store = _get_user_store()
+    fallback_page = "/login" if store.has_users() else "/setup"
+    client_ip = request.remote_addr or "unknown"
+
+    if not oidc_cfg["is_active"]:
+        return redirect(f"{fallback_page}?oidc_error=err_oidc_disabled")
+
+    if login_limiter.is_limited(client_ip):
+        return redirect(f"{fallback_page}?oidc_error=err_too_many_attempts")
+
+    oidc_ctx = session.pop("oidc_auth", None)
+    if request.args.get("error"):
+        log.warning("OIDC provider returned error=%s", request.args.get("error"))
+        return redirect(f"{fallback_page}?oidc_error=err_oidc_failed")
+
+    if not oidc_ctx or (time.time() - float(oidc_ctx.get("ts", 0))) > 300:
+        return redirect(f"{fallback_page}?oidc_error=err_oidc_failed")
+
+    returned_state = (request.args.get("state") or "").strip()
+    code = (request.args.get("code") or "").strip()
+    if not code or not returned_state or not hmac.compare_digest(returned_state, oidc_ctx["state"]):
+        login_limiter.record_failure(client_ip)
+        return redirect(f"{fallback_page}?oidc_error=err_oidc_failed")
+
+    try:
+        discovery = await fetch_oidc_discovery(oidc_cfg["issuer_url"])
+        identity = await exchange_code_and_verify(
+            discovery=discovery,
+            client_id=oidc_cfg["client_id"],
+            client_secret=oidc_cfg["client_secret"],
+            code=code,
+            redirect_uri=oidc_ctx["redirect_uri"],
+            code_verifier=oidc_ctx["code_verifier"],
+            expected_nonce=oidc_ctx["nonce"],
+        )
+        user = store.find_or_provision_oidc_user(
+            sub=identity["sub"],
+            issuer=identity["issuer"],
+            username_hint=identity["username"],
+            email=identity["email"],
+            groups=identity["groups"],
+            admin_group_spec=oidc_cfg["admin_group"],
+            auto_create=oidc_cfg["auto_create_users"],
+        )
+        login_limiter.reset(client_ip)
+        _establish_user_session(store, user["id"])
+        log.info(
+            "OIDC sign-in succeeded: user=%s role=%s provider=%s",
+            user["username"],
+            user["role"],
+            oidc_cfg["provider_name"],
+        )
+        return redirect("/")
+    except PermissionError:
+        log.warning("OIDC sign-in rejected (auto_create_users=false) from ip=%s", client_ip)
+        return redirect(f"{fallback_page}?oidc_error=err_oidc_user_not_allowed")
+    except Exception as exc:
+        login_limiter.record_failure(client_ip)
+        log.warning("OIDC callback verification failed from ip=%s (%s): %s", client_ip, type(exc).__name__, exc)
+        return redirect(f"{fallback_page}?oidc_error=err_oidc_failed")
 
 
 @app.route("/api/auth/me", methods=["GET"])
@@ -898,10 +1072,12 @@ def api_get_config():
     cfg = _get_cfg()
     key = get_or_create_encryption_key()
     conn = cfg.get_connection_config(key)
+    oidc_cfg = cfg.get_oidc_config(key)
     price_kwh = cfg.get_price_kwh()
     lang = _resolve_request_lang(cfg)
     return jsonify({
         "connection": _safe_connection_payload(conn),
+        "oidc": _safe_oidc_payload(oidc_cfg),
         "pricing": {
             "price_kwh": price_kwh,
             "is_configured": price_kwh is not None,
@@ -909,6 +1085,98 @@ def api_get_config():
         "rfid_aliases": cfg.get_rfid_aliases(),
         "language": lang,
     })
+
+
+@app.route("/api/config/oidc", methods=["POST"])
+def api_save_oidc_config():
+    data = _request_data()
+    cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg, data)
+    key = get_or_create_encryption_key()
+    current = cfg.get_oidc_config(key)
+
+    raw_enabled = data.get("enabled", False)
+    enabled = (
+        raw_enabled
+        if isinstance(raw_enabled, bool)
+        else str(raw_enabled).strip().lower() in ("1", "true", "yes", "on")
+    )
+    provider_name = (data.get("provider_name") or current["provider_name"] or "authentik").strip()
+    issuer_url = (data.get("issuer_url") if "issuer_url" in data else current["issuer_url"]) or ""
+    issuer_url = issuer_url.strip()
+    client_id = (data.get("client_id") if "client_id" in data else current["client_id"]) or ""
+    client_id = client_id.strip()
+    client_secret = (data.get("client_secret") or "").strip()
+    admin_group = (data.get("admin_group") if "admin_group" in data else current["admin_group"]) or ""
+    raw_auto = data.get("auto_create_users", current["auto_create_users"])
+    auto_create_users = (
+        raw_auto
+        if isinstance(raw_auto, bool)
+        else str(raw_auto).strip().lower() not in ("0", "false", "no")
+    )
+
+    if issuer_url:
+        try:
+            build_discovery_url(issuer_url)
+        except ValueError:
+            return jsonify({"ok": False, "error": translate("err_oidc_invalid_issuer", lang)}), 400
+
+    if enabled:
+        if current["env_forced_off"]:
+            return jsonify({"ok": False, "error": translate("err_oidc_env_disabled", lang)}), 400
+        if not issuer_url or not client_id or not (client_secret or current["has_client_secret"]):
+            return jsonify({"ok": False, "error": translate("err_oidc_missing_fields", lang)}), 400
+
+    updated = cfg.save_oidc_config(
+        enabled=enabled,
+        provider_name=provider_name,
+        issuer_url=issuer_url,
+        client_id=client_id,
+        client_secret=client_secret,
+        admin_group=admin_group,
+        auto_create_users=auto_create_users,
+        key=key,
+    )
+    log.info(
+        "Admin %s updated OIDC settings: enabled=%s active=%s provider=%s",
+        g.current_user["username"],
+        updated["enabled"],
+        updated["is_active"],
+        updated["provider_name"],
+    )
+    return jsonify({
+        "ok": True,
+        "oidc": _safe_oidc_payload(updated),
+        "message": translate("ok_oidc_saved", lang),
+    })
+
+
+@app.route("/api/config/oidc/test", methods=["POST"])
+async def api_test_oidc_discovery():
+    data = _request_data()
+    cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg, data)
+    current = cfg.get_oidc_config()
+    issuer_url = (data.get("issuer_url") or current["issuer_url"] or "").strip()
+
+    if not issuer_url:
+        return jsonify({"ok": False, "error": translate("err_oidc_invalid_issuer", lang)}), 400
+
+    try:
+        build_discovery_url(issuer_url)
+    except ValueError:
+        return jsonify({"ok": False, "error": translate("err_oidc_invalid_issuer", lang)}), 400
+
+    try:
+        doc = await fetch_oidc_discovery(issuer_url)
+        return jsonify({
+            "ok": True,
+            "issuer": doc["issuer"],
+            "message": translate("ok_oidc_test", lang, issuer=doc["issuer"]),
+        })
+    except Exception as exc:
+        log.warning("OIDC discovery test failed (%s): %s", type(exc).__name__, exc)
+        return jsonify({"ok": False, "error": translate("err_oidc_discovery_failed", lang)}), 502
 
 
 @app.route("/api/config/rfid_alias", methods=["POST"])

@@ -911,11 +911,17 @@
       font-size: 1.02rem;
     }
 
-    #connForm {
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-      flex: 1;
+    .modal.modal-tabbed,
+    .modal.modal-panel {
+      max-width: 560px;
+      height: min(680px, calc(100dvh - 2.5rem));
+    }
+
+    .modal-tabs-bar {
+      padding: 0.7rem 1.35rem;
+      background: var(--surface-subtle);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
     }
 
     .modal-body {
@@ -1253,7 +1259,15 @@
         border-bottom: none;
       }
 
+      .modal.modal-tabbed,
+      .modal.modal-panel {
+        max-width: 100%;
+        height: 86dvh;
+        max-height: 86dvh;
+      }
+
       .modal-header,
+      .modal-tabs-bar,
       .modal-body {
         padding-left: 1.05rem;
         padding-right: 1.05rem;
@@ -1542,16 +1556,24 @@
   {% if current_user.role == 'admin' %}
   <!-- Connection & API Settings Modal -->
   <div id="connModalBackdrop" class="modal-backdrop" onclick="if(event.target===this) closeConnModal()">
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="connModalTitle">
+    <div class="modal modal-panel" role="dialog" aria-modal="true" aria-labelledby="connModalTitle">
       <div class="modal-header">
         <h2 id="connModalTitle" data-i18n="modal_conn_title">{{ t['modal_conn_title'] }}</h2>
         <button type="button" class="icon-btn" onclick="closeConnModal()" aria-label="Close">✕</button>
       </div>
 
-      <form id="connForm" onsubmit="saveConnection(event)">
-        <div class="modal-body">
-          <div id="connAlert" class="alert"></div>
+      <div id="connModalBody" class="modal-body">
+        <div id="connAlert" class="alert"></div>
 
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.25rem;">
+          <h3 style="margin:0; font-size:0.95rem;" data-i18n="conn_section_heading">{{ t['conn_section_heading'] }}</h3>
+          <span id="connModalStatusBadge" class="hint-badge {{ 'saved' if connection.is_configured else '' }}">
+            {{ t['status_ready_user'] if connection.is_configured else t['status_missing'] }}
+          </span>
+        </div>
+        <p style="margin:0 0 0.85rem; font-size:0.8rem; color:var(--text-muted);" data-i18n="conn_standalone_desc">{{ t['conn_standalone_desc'] }}</p>
+
+        <form id="connForm" onsubmit="saveConnection(event)">
           <div class="field">
             <div class="label-row">
               <label for="cfgEmail" data-i18n="label_email">{{ t['label_email'] }}</label>
@@ -1603,6 +1625,10 @@
             </div>
           </div>
 
+          <hr class="section-sep">
+
+          <h3 style="margin:0 0 0.7rem; font-size:0.95rem;" data-i18n="conn_endpoint_heading">{{ t['conn_endpoint_heading'] }}</h3>
+
           <div class="field">
             <div class="label-row">
               <label for="cfgBaseUrl" data-i18n="label_base_url">{{ t['label_base_url'] }}</label>
@@ -1628,17 +1654,17 @@
           <div class="info-note" data-i18n="conn_security_note">
             {{ t['conn_security_note'] }}
           </div>
-        </div>
 
-        <div class="modal-footer">
-          <button type="button" id="testConnBtn" class="btn btn-secondary" data-i18n="btn_test_conn" onclick="testConnection()">
-            {{ t['btn_test_conn'] }}
-          </button>
-          <button type="submit" id="saveConnBtn" class="btn btn-primary" data-i18n="btn_save">
-            {{ t['btn_save'] }}
-          </button>
-        </div>
-      </form>
+          <div style="display:flex; gap:0.6rem; justify-content:flex-end; flex-wrap:wrap; margin-top:1rem;">
+            <button type="button" id="testConnBtn" class="btn btn-secondary btn-sm" data-i18n="btn_test_conn" onclick="testConnection()">
+              {{ t['btn_test_conn'] }}
+            </button>
+            <button type="submit" id="saveConnBtn" class="btn btn-primary btn-sm" data-i18n="btn_save_conn">
+              {{ t['btn_save_conn'] }}
+            </button>
+          </div>
+        </form>
+      </div>
     </div>
   </div>
   {% endif %}
@@ -1671,25 +1697,30 @@
 
   <!-- Account, Passkeys (Face ID / Touch ID) & User Management Modal -->
   <div id="accountModalBackdrop" class="modal-backdrop" onclick="if(event.target===this) closeAccountModal()">
-    <div class="modal" style="max-width: 530px;" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle">
+    <div class="modal {{ 'modal-tabbed' if current_user.role == 'admin' else '' }}" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle">
       <div class="modal-header">
         <h2 id="accountModalTitle" data-i18n="account_modal_title">{{ t['account_modal_title'] }}</h2>
         <button type="button" class="icon-btn" onclick="closeAccountModal()" aria-label="Close">✕</button>
       </div>
 
-      <div class="modal-body">
-        <div id="acctAlert" class="alert"></div>
-
-        {% if current_user.role == 'admin' %}
-        <div class="seg-control" style="width: 100%; margin-bottom: 1rem;">
+      {% if current_user.role == 'admin' %}
+      <div class="modal-tabs-bar">
+        <div class="seg-control" style="width: 100%;">
           <button type="button" id="acctTabMeBtn" class="seg-btn active" style="flex:1;" data-i18n="tab_my_account" onclick="switchAcctTab('me')">
             {{ t['tab_my_account'] }}
           </button>
           <button type="button" id="acctTabUsersBtn" class="seg-btn" style="flex:1;" data-i18n="tab_users_admin" onclick="switchAcctTab('users')">
             {{ t['tab_users_admin'] }}
           </button>
+          <button type="button" id="acctTabOidcBtn" class="seg-btn" style="flex:1;" data-i18n="tab_oidc_admin" onclick="switchAcctTab('oidc')">
+            {{ t['tab_oidc_admin'] }}
+          </button>
         </div>
-        {% endif %}
+      </div>
+      {% endif %}
+
+      <div id="acctModalBody" class="modal-body">
+        <div id="acctAlert" class="alert"></div>
 
         <!-- Tab 1: My Account, Passkeys (Face ID / Touch ID) & Password -->
         <div id="acctPaneMe">
@@ -1760,6 +1791,120 @@
             <button type="submit" class="btn btn-primary btn-sm" data-i18n="btn_create_user">{{ t['btn_create_user'] }}</button>
           </form>
         </div>
+
+        <!-- Tab 3: Optional SSO / OpenID Connect (authentik) Configuration & Toggle -->
+        <div id="acctPaneOidc" style="display: none;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.25rem;">
+            <h3 style="margin:0; font-size:0.95rem;" data-i18n="oidc_heading">{{ t['oidc_heading'] }}</h3>
+            <span id="oidcActiveBadge" class="hint-badge {{ 'saved' if oidc.is_active else '' }}">
+              {{ t['oidc_status_active'] if oidc.is_active else t['oidc_status_off'] }}
+            </span>
+          </div>
+          <p style="margin:0 0 0.85rem; font-size:0.8rem; color:var(--text-muted);" data-i18n="oidc_desc">{{ t['oidc_desc'] }}</p>
+
+          <form onsubmit="saveOidcSettings(event)">
+            <label class="item-row" style="cursor:pointer; margin-bottom:0.85rem;">
+              <span data-i18n="oidc_toggle_label" style="font-weight:600;">{{ t['oidc_toggle_label'] }}</span>
+              <input
+                type="checkbox"
+                id="oidcEnabledCheckbox"
+                style="width:20px; height:20px; min-height:20px; accent-color:var(--primary); cursor:pointer;"
+                {{ 'checked' if oidc.enabled else '' }}
+              >
+            </label>
+
+            <div class="field">
+              <label data-i18n="oidc_redirect_label">{{ t['oidc_redirect_label'] }}</label>
+              <div class="item-row" style="padding:0.45rem 0.65rem;">
+                <code id="oidcRedirectDisplay" style="font-size:0.77rem; word-break:break-all;">{{ oidc.redirect_uri }}</code>
+              </div>
+            </div>
+
+            <div class="date-grid field">
+              <div>
+                <label for="oidcProviderInput" data-i18n="oidc_provider_label">{{ t['oidc_provider_label'] }}</label>
+                <input
+                  type="text"
+                  id="oidcProviderInput"
+                  maxlength="40"
+                  value="{{ oidc.provider_name }}"
+                  data-i18n-placeholder="oidc_provider_placeholder"
+                  placeholder="{{ t['oidc_provider_placeholder'] }}"
+                >
+              </div>
+              <div>
+                <label for="oidcClientIdInput" data-i18n="oidc_client_id_label">{{ t['oidc_client_id_label'] }}</label>
+                <input
+                  type="text"
+                  id="oidcClientIdInput"
+                  value="{{ oidc.client_id }}"
+                  autocomplete="off"
+                  data-i18n-placeholder="oidc_client_id_placeholder"
+                  placeholder="{{ t['oidc_client_id_placeholder'] }}"
+                >
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="oidcIssuerInput" data-i18n="oidc_issuer_label">{{ t['oidc_issuer_label'] }}</label>
+              <input
+                type="text"
+                id="oidcIssuerInput"
+                value="{{ oidc.issuer_url }}"
+                data-i18n-placeholder="oidc_issuer_placeholder"
+                placeholder="{{ t['oidc_issuer_placeholder'] }}"
+              >
+            </div>
+
+            <div class="field">
+              <div class="label-row">
+                <label for="oidcSecretInput" data-i18n="oidc_client_secret_label">{{ t['oidc_client_secret_label'] }}</label>
+                <span id="oidcSecretBadge" class="hint-badge {{ 'saved' if oidc.has_client_secret else '' }}">
+                  {{ oidc.masked_client_secret if oidc.has_client_secret else t['badge_required'] }}
+                </span>
+              </div>
+              <div class="secret-wrap">
+                <input
+                  type="password"
+                  id="oidcSecretInput"
+                  autocomplete="new-password"
+                  placeholder="{{ t['oidc_secret_placeholder_saved'] if oidc.has_client_secret else t['oidc_secret_placeholder_new'] }}"
+                >
+                <button type="button" class="toggle-eye" onclick="toggleSecret('oidcSecretInput', this)">{{ t['btn_show'] }}</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="oidcAdminGroupInput" data-i18n="oidc_admin_group_label">{{ t['oidc_admin_group_label'] }}</label>
+              <input
+                type="text"
+                id="oidcAdminGroupInput"
+                value="{{ oidc.admin_group }}"
+                data-i18n-placeholder="oidc_admin_group_placeholder"
+                placeholder="{{ t['oidc_admin_group_placeholder'] }}"
+              >
+            </div>
+
+            <label class="item-row" style="cursor:pointer; margin-bottom:1rem;">
+              <span data-i18n="oidc_auto_create_label" style="font-size:0.81rem;">{{ t['oidc_auto_create_label'] }}</span>
+              <input
+                type="checkbox"
+                id="oidcAutoCreateCheckbox"
+                style="width:18px; height:18px; min-height:18px; accent-color:var(--primary); cursor:pointer;"
+                {{ 'checked' if oidc.auto_create_users else '' }}
+              >
+            </label>
+
+            <div style="display:flex; gap:0.6rem; justify-content:flex-end; flex-wrap:wrap;">
+              <button type="button" id="testOidcBtn" class="btn btn-secondary btn-sm" data-i18n="btn_test_oidc" onclick="testOidcDiscovery()">
+                {{ t['btn_test_oidc'] }}
+              </button>
+              <button type="submit" id="saveOidcBtn" class="btn btn-primary btn-sm" data-i18n="btn_save_oidc">
+                {{ t['btn_save_oidc'] }}
+              </button>
+            </div>
+          </form>
+        </div>
         {% endif %}
       </div>
     </div>
@@ -1777,6 +1922,7 @@
       hasApiKey: {{ 'true' if connection.has_api_key else 'false' }},
       maskedApiKey: {{ connection.masked_api_key | tojson }},
       email: {{ connection.email | tojson }},
+      oidc: {{ oidc | tojson }},
       rfidAliases: {{ rfid_aliases | tojson }},
       currentUser: {{ current_user | tojson }},
       adminUsers: [],
@@ -1881,6 +2027,7 @@
       onChargePointChange();
       renderRfidChips();
       renderSecretButtons();
+      renderOidcState();
       renderWallboxStatus();
       renderPasskeysList();
       if (state.adminUsers.length) renderAdminUsersList();
@@ -1924,6 +2071,12 @@
       } else {
         pill.className = "status-pill missing";
         pillText.textContent = tr("status_missing");
+      }
+
+      const modalStatusBadge = document.getElementById("connModalStatusBadge");
+      if (modalStatusBadge) {
+        modalStatusBadge.textContent = state.isConfigured ? tr("status_ready_user") : tr("status_missing");
+        modalStatusBadge.classList.toggle("saved", state.isConfigured);
       }
 
       const pwdBadge = document.getElementById("pwdSavedBadge");
@@ -2692,6 +2845,9 @@
       const bd = document.getElementById("connModalBackdrop");
       if (!bd) return;
       document.getElementById("connAlert").className = "alert";
+      const bodyEl = document.getElementById("connModalBody");
+      if (bodyEl) bodyEl.scrollTop = 0;
+      renderConnectionState();
       bd.classList.add("open");
       setTimeout(() => document.getElementById("cfgEmail").focus(), 40);
     }
@@ -2712,6 +2868,8 @@
       const el = document.getElementById("connAlert");
       el.textContent = msg;
       el.className = `alert show ${type}`;
+      const bodyEl = document.getElementById("connModalBody");
+      if (bodyEl) bodyEl.scrollTop = 0;
     }
 
     async function testConnection() {
@@ -2732,6 +2890,7 @@
           }),
         });
         const data = await res.json();
+        if (checkSessionExpired(res, data)) return;
         if (!res.ok || !data.ok) {
           setModalAlert(data.error || tr("msg_network_error"), "err");
           return;
@@ -2762,6 +2921,7 @@
           }),
         });
         const data = await res.json();
+        if (checkSessionExpired(res, data)) return;
         if (!res.ok || !data.ok) {
           setModalAlert(data.error || tr("msg_network_error"), "err");
           return;
@@ -2777,9 +2937,8 @@
         document.getElementById("cfgPassword").value = "";
         document.getElementById("cfgApiKey").value = "";
         renderConnectionState();
+        setModalAlert(data.message, "ok");
 
-        closeConnModal();
-        showToast(data.message, "ok");
         if (conn.is_configured) {
           loadMetadata(true);
           loadWallboxStatus();
@@ -2870,13 +3029,103 @@
     }
 
     function switchAcctTab(tab) {
-      const isUsers = tab === "users";
-      document.getElementById("acctPaneMe").style.display = isUsers ? "none" : "block";
+      document.getElementById("acctAlert").className = "alert";
+      document.getElementById("acctPaneMe").style.display = tab === "me" ? "block" : "none";
       const usersPane = document.getElementById("acctPaneUsers");
-      if (usersPane) usersPane.style.display = isUsers ? "block" : "none";
-      document.getElementById("acctTabMeBtn").classList.toggle("active", !isUsers);
-      document.getElementById("acctTabUsersBtn").classList.toggle("active", isUsers);
-      if (isUsers) loadAdminUsers();
+      if (usersPane) usersPane.style.display = tab === "users" ? "block" : "none";
+      const oidcPane = document.getElementById("acctPaneOidc");
+      if (oidcPane) oidcPane.style.display = tab === "oidc" ? "block" : "none";
+
+      document.getElementById("acctTabMeBtn").classList.toggle("active", tab === "me");
+      const uBtn = document.getElementById("acctTabUsersBtn");
+      if (uBtn) uBtn.classList.toggle("active", tab === "users");
+      const oBtn = document.getElementById("acctTabOidcBtn");
+      if (oBtn) oBtn.classList.toggle("active", tab === "oidc");
+
+      const bodyEl = document.getElementById("acctModalBody");
+      if (bodyEl) bodyEl.scrollTop = 0;
+
+      if (tab === "users") loadAdminUsers();
+      if (tab === "oidc") renderOidcState();
+    }
+
+    function renderOidcState() {
+      const badge = document.getElementById("oidcActiveBadge");
+      if (!badge || !state.oidc) return;
+      badge.textContent = state.oidc.is_active ? tr("oidc_status_active") : tr("oidc_status_off");
+      badge.classList.toggle("saved", Boolean(state.oidc.is_active));
+
+      const redirEl = document.getElementById("oidcRedirectDisplay");
+      if (redirEl) {
+        redirEl.textContent = state.oidc.redirect_uri || `${location.origin}/api/auth/oidc/callback`;
+      }
+      const secBadge = document.getElementById("oidcSecretBadge");
+      const secInp = document.getElementById("oidcSecretInput");
+      if (secBadge && secInp) {
+        secBadge.textContent = state.oidc.has_client_secret ? state.oidc.masked_client_secret : tr("badge_required");
+        secBadge.classList.toggle("saved", Boolean(state.oidc.has_client_secret));
+        secInp.placeholder = state.oidc.has_client_secret
+          ? tr("oidc_secret_placeholder_saved")
+          : tr("oidc_secret_placeholder_new");
+      }
+    }
+
+    async function testOidcDiscovery() {
+      const btn = document.getElementById("testOidcBtn");
+      btn.disabled = true;
+      btn.textContent = tr("btn_testing");
+      try {
+        const res = await fetch("/api/config/oidc/test", {
+          method: "POST",
+          headers: apiHeaders(true),
+          body: JSON.stringify({
+            issuer_url: document.getElementById("oidcIssuerInput").value.trim(),
+          }),
+        });
+        const data = await res.json();
+        if (checkSessionExpired(res, data)) return;
+        setAcctAlert(data.ok ? data.message : (data.error || tr("err_oidc_discovery_failed")), data.ok ? "ok" : "err");
+      } catch (_) {
+        setAcctAlert(tr("msg_network_error"), "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = tr("btn_test_oidc");
+      }
+    }
+
+    async function saveOidcSettings(e) {
+      e.preventDefault();
+      const btn = document.getElementById("saveOidcBtn");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/config/oidc", {
+          method: "POST",
+          headers: apiHeaders(true),
+          body: JSON.stringify({
+            enabled: document.getElementById("oidcEnabledCheckbox").checked,
+            provider_name: document.getElementById("oidcProviderInput").value.trim(),
+            issuer_url: document.getElementById("oidcIssuerInput").value.trim(),
+            client_id: document.getElementById("oidcClientIdInput").value.trim(),
+            client_secret: document.getElementById("oidcSecretInput").value.trim(),
+            admin_group: document.getElementById("oidcAdminGroupInput").value.trim(),
+            auto_create_users: document.getElementById("oidcAutoCreateCheckbox").checked,
+          }),
+        });
+        const data = await res.json();
+        if (checkSessionExpired(res, data)) return;
+        if (!res.ok || !data.ok) {
+          setAcctAlert(data.error || tr("msg_network_error"), "err");
+          return;
+        }
+        state.oidc = data.oidc;
+        document.getElementById("oidcSecretInput").value = "";
+        renderOidcState();
+        setAcctAlert(data.message, "ok");
+      } catch (_) {
+        setAcctAlert(tr("msg_network_error"), "err");
+      } finally {
+        btn.disabled = false;
+      }
     }
 
     function renderPasskeysList() {

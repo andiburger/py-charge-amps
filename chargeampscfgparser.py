@@ -227,3 +227,115 @@ class ChargeAmpsCfgParser:
 
         self._write()
         return self.get_rfid_aliases()
+
+    def get_oidc_config(self, key: bytes | None = None) -> dict:
+        """Return decrypted OIDC / SSO configuration with environment variable fallbacks and toggle state."""
+        enc_key = key or get_or_create_encryption_key()
+        sec = dict(self.__config.items("OIDC")) if self.__config.has_section("OIDC") else {}
+
+        env_enabled_raw = (os.getenv("OIDC_ENABLED") or "").strip().lower()
+        env_forced_off = env_enabled_raw in ("0", "false", "no")
+
+        if "enabled" in sec and sec["enabled"].strip() not in ("", "None"):
+            cfg_enabled = sec["enabled"].strip().lower() in ("1", "true", "yes")
+        else:
+            cfg_enabled = env_enabled_raw in ("1", "true", "yes")
+
+        enabled = False if env_forced_off else cfg_enabled
+
+        raw_provider = (sec.get("providerName") or "").strip()
+        if not raw_provider or raw_provider == "None":
+            raw_provider = (os.getenv("OIDC_PROVIDER_NAME") or "authentik").strip() or "SSO"
+        provider_name = re.sub(r"[\r\n\t]", " ", raw_provider)[:40]
+
+        raw_issuer = (sec.get("issuerUrl") or "").strip()
+        if not raw_issuer or raw_issuer == "None":
+            raw_issuer = (os.getenv("OIDC_ISSUER_URL") or "").strip()
+        issuer_url = "" if raw_issuer == "None" else raw_issuer
+
+        raw_client_id = (sec.get("clientId") or "").strip()
+        if not raw_client_id or raw_client_id == "None":
+            raw_client_id = (os.getenv("OIDC_CLIENT_ID") or "").strip()
+        client_id = "" if raw_client_id == "None" else raw_client_id
+
+        client_secret = decrypt_or_plain(sec.get("clientSecret"), enc_key)
+        if not client_secret:
+            client_secret = (os.getenv("OIDC_CLIENT_SECRET") or "").strip()
+
+        raw_admin_group = (sec.get("adminGroup") or "").strip()
+        if not raw_admin_group or raw_admin_group == "None":
+            raw_admin_group = (os.getenv("OIDC_ADMIN_GROUP") or "").strip()
+        admin_group = "" if raw_admin_group == "None" else raw_admin_group[:120]
+
+        if "autoCreateUsers" in sec and sec["autoCreateUsers"].strip() not in ("", "None"):
+            auto_create_users = sec["autoCreateUsers"].strip().lower() not in ("0", "false", "no")
+        else:
+            auto_create_users = (os.getenv("OIDC_AUTO_CREATE_USERS", "true").strip().lower() not in ("0", "false", "no"))
+
+        masked_secret = ""
+        if client_secret:
+            if len(client_secret) > 6:
+                masked_secret = f"{client_secret[:2]}{'•' * 8}{client_secret[-4:]}"
+            else:
+                masked_secret = "•" * 8
+
+        is_configured = bool(issuer_url and client_id and client_secret)
+        return {
+            "enabled": enabled,
+            "env_forced_off": env_forced_off,
+            "provider_name": provider_name,
+            "issuer_url": issuer_url,
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "has_client_secret": bool(client_secret),
+            "masked_client_secret": masked_secret,
+            "admin_group": admin_group,
+            "auto_create_users": auto_create_users,
+            "is_configured": is_configured,
+            "is_active": bool(enabled and is_configured),
+        }
+
+    def save_oidc_config(
+        self,
+        enabled: bool,
+        provider_name: str | None = None,
+        issuer_url: str | None = None,
+        client_id: str | None = None,
+        client_secret: str | None = None,
+        admin_group: str | None = None,
+        auto_create_users: bool = True,
+        key: bytes | None = None,
+    ) -> dict:
+        """Persist OIDC / SSO settings atomically (encrypting client_secret) without touching API or price config."""
+        enc_key = key or get_or_create_encryption_key()
+        current = self.get_oidc_config(enc_key)
+        self._ensure_sections()
+        if not self.__config.has_section("OIDC"):
+            self.__config.add_section("OIDC")
+
+        clean_provider = re.sub(r"[\r\n\t]", " ", (provider_name or "").strip())[:40] or (
+            current["provider_name"] or "authentik"
+        )
+        clean_issuer = (issuer_url if issuer_url is not None else current["issuer_url"]).strip()
+        clean_client_id = re.sub(r"[\r\n\t]", "", (client_id if client_id is not None else current["client_id"]).strip())[:160]
+        new_secret = (
+            client_secret.strip()
+            if (client_secret is not None and client_secret.strip() != "")
+            else current["client_secret"]
+        )
+        clean_admin_group = re.sub(
+            r"[\r\n\t]", " ", (admin_group if admin_group is not None else current["admin_group"]).strip()
+        )[:120]
+
+        self.__config.set("OIDC", "enabled", "true" if enabled else "false")
+        self.__config.set("OIDC", "providerName", clean_provider)
+        self.__config.set("OIDC", "issuerUrl", clean_issuer if clean_issuer else "None")
+        self.__config.set("OIDC", "clientId", clean_client_id if clean_client_id else "None")
+        self.__config.set(
+            "OIDC", "clientSecret", encrypt(new_secret, enc_key) if new_secret else "None"
+        )
+        self.__config.set("OIDC", "adminGroup", clean_admin_group if clean_admin_group else "None")
+        self.__config.set("OIDC", "autoCreateUsers", "true" if auto_create_users else "false")
+
+        self._write()
+        return self.get_oidc_config(enc_key)

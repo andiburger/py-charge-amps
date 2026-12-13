@@ -18,6 +18,13 @@ services:
       # Optional: direct HTTPS inside the container (e.g. for iPhone Face ID over LAN)
       # - TLS_CERT_FILE=/data/tls.crt
       # - TLS_KEY_FILE=/data/tls.key
+      # Optional: OpenID Connect / SSO (e.g. authentik, Keycloak) — can also be configured & toggled in the Admin UI
+      # - OIDC_ENABLED=true
+      # - OIDC_PROVIDER_NAME=authentik
+      # - OIDC_ISSUER_URL=https://sso.example.com/application/o/charge-amps/
+      # - OIDC_CLIENT_ID=your-client-id
+      # - OIDC_CLIENT_SECRET=your-client-secret
+      # - OIDC_ADMIN_GROUP=authentik Admins
     healthcheck:
       test: ["CMD", "python", "-c", "import os, ssl, urllib.request; s = 'https' if os.getenv('TLS_CERT_FILE') else 'http'; ctx = ssl._create_unverified_context() if s == 'https' else None; urllib.request.urlopen(f'{s}://127.0.0.1:5000/healthz', timeout=3, context=ctx)"]
       interval: 30s
