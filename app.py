@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hmac
 import os
 import re
@@ -51,6 +51,12 @@ from utils.oidc import (
     exchange_code_and_verify,
     fetch_oidc_discovery,
     generate_pkce_pair,
+)
+from utils.power_telemetry import (
+    PowerTelemetryStore,
+    extract_connector_power_metrics,
+    resolve_telemetry_path,
+    start_background_telemetry_poller,
 )
 from utils.utils import (
     build_export_filename,
@@ -133,6 +139,18 @@ def _get_cfg() -> ChargeAmpsCfgParser:
 
 def _get_user_store() -> UserStore:
     return UserStore(resolve_users_path())
+
+
+def _get_telemetry_store() -> PowerTelemetryStore:
+    return PowerTelemetryStore(resolve_telemetry_path())
+
+
+start_background_telemetry_poller(
+    _get_cfg,
+    get_or_create_encryption_key,
+    _get_telemetry_store,
+    Client,
+)
 
 
 def _request_data() -> dict:
@@ -1347,28 +1365,26 @@ async def api_wallbox_status():
                 if not requested_cp_id or str(cp.id) == requested_cp_id
             ] or [charge_points[0]]
 
+            telemetry_store = _get_telemetry_store()
             stations = []
             for cp in targets:
                 cp_status = await client.get_chargepoint_status(cp.id)
+                telemetry_store.record_chargepoint_status(cp.id, cp.name or cp.id, cp_status)
                 connectors_out = []
                 station_power_kw = 0.0
                 for cs in cp_status.connector_statuses or []:
-                    power_w = 0.0
-                    phases_active = 0
-                    for m in cs.measurements or []:
-                        current = float(m.current or 0.0)
-                        voltage = float(m.voltage or 0.0)
-                        if current > 0:
-                            phases_active += 1
-                        power_w += current * voltage
-                    power_kw = round(power_w / 1000.0, 2)
+                    m = extract_connector_power_metrics(cs)
+                    power_kw = round(m["power_kw"], 2)
                     station_power_kw += power_kw
                     connectors_out.append({
-                        "connector_id": cs.connector_id,
-                        "status": cs.status or "Unknown",
+                        "connector_id": m["connector_id"],
+                        "status": m["status"],
                         "power_kw": power_kw,
-                        "phases": phases_active,
-                        "session_kwh": round(float(cs.total_consumption_kwh or 0.0), 3),
+                        "l1_kw": round(m["l1_kw"], 2),
+                        "l2_kw": round(m["l2_kw"], 2),
+                        "l3_kw": round(m["l3_kw"], 2),
+                        "phases": m["phases"],
+                        "session_kwh": m["session_kwh"],
                         "start_time": cs.start_time.isoformat() if cs.start_time else None,
                     })
                 stations.append({
@@ -1382,6 +1398,113 @@ async def api_wallbox_status():
 
             log.debug("Wallbox status fetched for %d station(s)", len(stations))
             return jsonify({"ok": True, "stations": stations})
+    except Exception as exc:
+        msg, status = _format_api_error(exc, lang)
+        return jsonify({"ok": False, "error": msg}), status
+
+
+@app.route("/api/power-curve", methods=["GET", "POST"])
+async def api_power_curve():
+    """Return recorded and recent charging session power curves (kW over time) for a station/connector."""
+    data = _request_data()
+    cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg, data)
+    key = get_or_create_encryption_key()
+    conn = cfg.get_connection_config(key)
+    if not conn["is_configured"]:
+        return jsonify({"ok": False, "error": translate("err_not_configured", lang)}), 400
+
+    raw_conn_id = data.get("connector_id")
+    parsed_conn_id: int | None = None
+    if raw_conn_id not in (None, "", "all"):
+        try:
+            parsed_conn_id = int(raw_conn_id)
+            if parsed_conn_id < 1:
+                raise ValueError("connector < 1")
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": translate("err_invalid_connector", lang)}), 400
+
+    try:
+        lookback_days = max(1, min(90, int(data.get("lookback_days") or 30)))
+    except (TypeError, ValueError):
+        lookback_days = 30
+
+    requested_cp_id = str(data.get("charge_point_id") or "").strip()
+    try:
+        async with Client(
+            conn["email"], conn["password"], conn["api_key"], conn["base_url"]
+        ) as client:
+            charge_points = await client.get_chargepoints()
+            if not charge_points:
+                return jsonify({"ok": True, "chargepoint": None, "connectors": [], "sessions": []})
+
+            target_cp = next(
+                (cp for cp in charge_points if requested_cp_id and str(cp.id) == requested_cp_id),
+                charge_points[0],
+            )
+            cp_status = await client.get_chargepoint_status(target_cp.id)
+            telemetry_store = _get_telemetry_store()
+            telemetry_store.record_chargepoint_status(target_cp.id, target_cp.name or target_cp.id, cp_status)
+
+            connectors_out = []
+            for cs in cp_status.connector_statuses or []:
+                m = extract_connector_power_metrics(cs)
+                connectors_out.append({
+                    "connector_id": m["connector_id"],
+                    "status": m["status"],
+                    "power_kw": round(m["power_kw"], 2),
+                    "l1_kw": round(m["l1_kw"], 2),
+                    "l2_kw": round(m["l2_kw"], 2),
+                    "l3_kw": round(m["l3_kw"], 2),
+                    "phases": m["phases"],
+                    "session_kwh": m["session_kwh"],
+                    "is_active": m["is_active"],
+                })
+            if not connectors_out and target_cp.connectors:
+                connectors_out = [
+                    {
+                        "connector_id": c.connector_id,
+                        "status": "Unknown",
+                        "power_kw": 0.0,
+                        "l1_kw": 0.0,
+                        "l2_kw": 0.0,
+                        "l3_kw": 0.0,
+                        "phases": 0,
+                        "session_kwh": 0.0,
+                        "is_active": False,
+                    }
+                    for c in target_cp.connectors
+                ]
+
+            now_utc = datetime.now(timezone.utc)
+            try:
+                cloud_sessions = await client.get_chargingsessions(
+                    target_cp.id,
+                    start_time=now_utc - timedelta(days=lookback_days),
+                    end_time=now_utc + timedelta(minutes=5),
+                )
+            except Exception as sess_exc:
+                log.warning("Could not fetch cloud session history for power curve (%s)", type(sess_exc).__name__)
+                cloud_sessions = []
+
+            merged_sessions = telemetry_store.build_sessions_payload(
+                target_cp.id,
+                connector_id=parsed_conn_id,
+                cloud_sessions=cloud_sessions,
+                limit=30,
+            )
+
+            return jsonify({
+                "ok": True,
+                "chargepoint": {
+                    "id": target_cp.id,
+                    "name": target_cp.name or target_cp.id,
+                    "type": target_cp.type,
+                    "status": cp_status.status or "Unknown",
+                },
+                "connectors": connectors_out,
+                "sessions": merged_sessions,
+            })
     except Exception as exc:
         msg, status = _format_api_error(exc, lang)
         return jsonify({"ok": False, "error": msg}), status

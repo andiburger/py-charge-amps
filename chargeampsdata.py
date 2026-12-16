@@ -101,7 +101,7 @@ class ChargePointConnectorStatus:
     measurements: list[ChargePointMeasurement] | None = None
     start_time: datetime | None = datetime_field()
     end_time: datetime | None = datetime_field()
-    session_id: str | None = None
+    session_id: int | str | None = None
 
 
 @dataclass_json(letter_case=LetterCase.CAMEL)

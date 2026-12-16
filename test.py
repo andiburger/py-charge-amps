@@ -1,6 +1,7 @@
+import asyncio
 import base64
 import configparser
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
@@ -72,6 +73,14 @@ from utils.oidc import (
     exchange_code_and_verify,
     fetch_oidc_discovery,
     generate_pkce_pair,
+)
+from utils.power_telemetry import (
+    PowerTelemetryStore,
+    _downsample_points,
+    extract_connector_power_metrics,
+    poll_telemetry_once,
+    resolve_telemetry_path,
+    start_background_telemetry_poller,
 )
 from utils.utils import (
     MAX_EXPORT_FILENAME_LEN,
@@ -2201,6 +2210,355 @@ class TestUserManagementAndWebAuthnPasskeys(unittest.TestCase):
                 self.client.post("/api/config/oidc", json={"enabled": True}).status_code,
                 400,
             )
+
+
+class TestPowerTelemetryAndCurveEndpoint(unittest.TestCase):
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.env_file = os.path.join(self.tmpdir.name, ".env")
+        self.cfg_file = os.path.join(self.tmpdir.name, "cfg.ini")
+        self.users_file = os.path.join(self.tmpdir.name, "users.json")
+        self.telemetry_file = os.path.join(self.tmpdir.name, "power_telemetry.json")
+        self.env_patcher = patch.dict(
+            os.environ,
+            {
+                "ENV_PATH": self.env_file,
+                "CFG_PATH": self.cfg_file,
+                "USERS_PATH": self.users_file,
+                "TELEMETRY_PATH": self.telemetry_file,
+            },
+        )
+        self.env_patcher.start()
+        os.environ.pop("EMAIL_ENCRYPTION_KEY", None)
+        flask_app.login_limiter._failures.clear()
+        flask_app.app.config["TESTING"] = True
+        self.client = flask_app.app.test_client()
+        self.client.post(
+            "/api/auth/setup",
+            json={"username": "admin", "password": "AdminPassword123!"},
+        )
+
+    def tearDown(self):
+        self.env_patcher.stop()
+        self.tmpdir.cleanup()
+
+    def test_telemetry_store_lifecycle_downsampling_and_poller(self):
+        self.assertEqual(resolve_telemetry_path(), self.telemetry_file)
+        with patch.dict(os.environ, {"TELEMETRY_PATH": ""}):
+            self.assertTrue(resolve_telemetry_path(self.cfg_file).endswith("power_telemetry.json"))
+
+        store = PowerTelemetryStore(self.telemetry_file)
+
+        # 1. Idle status snapshot produces zero disk writes
+        t0 = datetime(2026, 12, 16, 17, 0, 0, tzinfo=timezone.utc)
+        idle_status = ChargePointStatus(
+            id="CP-1",
+            status="Online",
+            connector_statuses=[
+                ChargePointConnectorStatus(
+                    charge_point_id="CP-1",
+                    connector_id=1,
+                    total_consumption_kwh=0.0,
+                    status="Available",
+                    measurements=None,
+                )
+            ],
+        )
+        self.assertFalse(store.record_chargepoint_status("CP-1", "Carport", idle_status, now=t0))
+        self.assertFalse(os.path.exists(self.telemetry_file))
+
+        # 2. Charging starts with 3-phase measurements -> creates session & anchor point
+        session_start = datetime(2026, 12, 16, 18, 0, 0, tzinfo=timezone.utc)
+        t1 = session_start + timedelta(minutes=2)
+        three_phase = [
+            ChargePointMeasurement(phase="L1", current=16.0, voltage=230.0),
+            ChargePointMeasurement(phase="L2", current=16.0, voltage=230.0),
+            ChargePointMeasurement(phase="3", current=16.0, voltage=230.0),
+        ]
+        charging_status_1 = ChargePointStatus(
+            id="CP-1",
+            status="Online",
+            connector_statuses=[
+                ChargePointConnectorStatus(
+                    charge_point_id="CP-1",
+                    connector_id=1,
+                    total_consumption_kwh=0.37,
+                    status="Charging",
+                    measurements=three_phase,
+                    start_time=session_start,
+                    session_id=501,
+                )
+            ],
+        )
+        self.assertTrue(store.record_chargepoint_status("CP-1", "Carport", charging_status_1, now=t1))
+        self.assertTrue(os.path.exists(self.telemetry_file))
+
+        # Rapid duplicate <10s updates kWh without bloating point array
+        charging_dup = ChargePointStatus(
+            id="CP-1",
+            status="Online",
+            connector_statuses=[
+                ChargePointConnectorStatus(
+                    charge_point_id="CP-1",
+                    connector_id=1,
+                    total_consumption_kwh=0.40,
+                    status="Charging",
+                    measurements=three_phase,
+                    start_time=session_start,
+                    session_id=501,
+                )
+            ],
+        )
+        store.record_chargepoint_status("CP-1", "Carport", charging_dup, now=t1 + timedelta(seconds=4))
+
+        # OCPP-style tick without measurements derives kW from kWh delta
+        t2 = t1 + timedelta(minutes=5)
+        ocpp_tick = ChargePointStatus(
+            id="CP-1",
+            status="Online",
+            connector_statuses=[
+                ChargePointConnectorStatus(
+                    charge_point_id="CP-1",
+                    connector_id=1,
+                    total_consumption_kwh=1.32,
+                    status="Charging",
+                    measurements=None,
+                    start_time=session_start,
+                    session_id=501,
+                )
+            ],
+        )
+        store.record_chargepoint_status("CP-1", "Carport", ocpp_tick, now=t2)
+
+        # Connector returns to Available -> closes active session with 0 kW endpoint
+        t3 = t2 + timedelta(minutes=10)
+        store.record_chargepoint_status("CP-1", "Carport", idle_status, now=t3)
+
+        # Merge with Cloud sessions (1 matching session 501 + 1 older historical session 499)
+        cloud_sessions = [
+            ChargingSession(
+                id=501,
+                charge_point_id="CP-1",
+                connector_id=1,
+                user_id="u1",
+                rfid="9C8BE8DF",
+                rfidDec="1",
+                rfidDecReverse="1",
+                organisationId=None,
+                session_type="Owner",
+                total_consumption_kwh=3.20,
+                externalTransactionId=None,
+                externalId=None,
+                start_time=session_start,
+                end_time=t3,
+            ),
+            ChargingSession(
+                id=499,
+                charge_point_id="CP-1",
+                connector_id=1,
+                user_id="u1",
+                rfid="9C8BE8DF",
+                rfidDec="1",
+                rfidDecReverse="1",
+                organisationId=None,
+                session_type="Owner",
+                total_consumption_kwh=22.0,
+                externalTransactionId=None,
+                externalId=None,
+                start_time=session_start - timedelta(days=2),
+                end_time=session_start - timedelta(days=2) + timedelta(hours=2),
+            ),
+        ]
+        merged = store.build_sessions_payload("CP-1", connector_id=1, cloud_sessions=cloud_sessions)
+        self.assertEqual(len(merged), 2)
+        self.assertTrue(merged[0]["has_telemetry"])
+        self.assertTrue(merged[0]["has_phase_data"])
+        self.assertEqual(merged[0]["rfid"], "9C8BE8DF")
+        self.assertAlmostEqual(merged[0]["kwh"], 3.20)
+        self.assertGreaterEqual(merged[0]["peak_kw"], 11.0)
+
+        self.assertFalse(merged[1]["has_telemetry"])
+        self.assertAlmostEqual(merged[1]["avg_kw"], 11.0)
+        self.assertGreaterEqual(len(merged[1]["points"]), 2)
+
+        # Downsampling preserves first, peak, and last points
+        raw_pts = [{"ts": f"t{i}", "kw": 5.0 if i != 8 else 22.0} for i in range(30)]
+        compact = _downsample_points(raw_pts, max_points=20)
+        self.assertLessEqual(len(compact), 20)
+        self.assertTrue(any(p["kw"] == 22.0 for p in compact))
+        self.assertEqual(compact[-1]["ts"], "t29")
+
+        # Unknown phase name positional fallback + corrupted file recovery
+        pos_m = extract_connector_power_metrics(
+            ChargePointConnectorStatus(
+                charge_point_id="CP-1",
+                connector_id=2,
+                total_consumption_kwh=1.0,
+                status="Charging",
+                measurements=[ChargePointMeasurement(phase="P_A", current=10.0, voltage=230.0)],
+            )
+        )
+        self.assertAlmostEqual(pos_m["l1_kw"], 2.3)
+
+        with open(self.telemetry_file, "w", encoding="utf-8") as fh:
+            fh.write("{corrupted-json")
+        self.assertEqual(store.build_sessions_payload("CP-1"), [])
+
+        # Background poller unit helpers
+        self.assertFalse(
+            start_background_telemetry_poller(
+                flask_app._get_cfg,
+                flask_app.get_or_create_encryption_key,
+                flask_app._get_telemetry_store,
+                Client,
+            )
+        )
+        with patch.dict(os.environ, {"TELEMETRY_POLLER_ENABLED": "false"}):
+            self.assertFalse(
+                start_background_telemetry_poller(
+                    flask_app._get_cfg,
+                    flask_app.get_or_create_encryption_key,
+                    flask_app._get_telemetry_store,
+                    Client,
+                )
+            )
+
+        # poll_telemetry_once when unconfigured returns False immediately
+        self.assertFalse(
+            asyncio.run(
+                poll_telemetry_once(
+                    flask_app._get_cfg,
+                    flask_app.get_or_create_encryption_key,
+                    flask_app._get_telemetry_store,
+                    Client,
+                )
+            )
+        )
+
+    @patch("app.Client")
+    def test_api_power_curve_endpoint_and_poller_configured(self, mock_client_cls):
+        # Unconfigured -> 400
+        self.assertEqual(self.client.get("/api/power-curve").status_code, 400)
+
+        # Configure credentials
+        self.client.post(
+            "/api/config/connection",
+            json={
+                "email": "ev@example.com",
+                "password": "pw123",
+                "api_key": "tok_abcdef1234",
+                "base_url": "https://eapi.charge.space",
+            },
+        )
+
+        # Invalid connector_id -> 400
+        self.assertEqual(
+            self.client.get("/api/power-curve?connector_id=bad").status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.get("/api/power-curve?connector_id=0").status_code,
+            400,
+        )
+
+        cp = ChargePoint(
+            id="CP-42",
+            name="Garage",
+            password="x",
+            type="Dawn",
+            is_loadbalanced=False,
+            firmware_version="1",
+            hardware_version="1",
+            connectors=[
+                ChargePointConnector("CP-42", 1, "Type2"),
+                ChargePointConnector("CP-42", 2, "Type2"),
+            ],
+        )
+        now_utc = datetime.now(timezone.utc)
+        live_status = ChargePointStatus(
+            id="CP-42",
+            status="Online",
+            connector_statuses=[
+                ChargePointConnectorStatus(
+                    charge_point_id="CP-42",
+                    connector_id=1,
+                    total_consumption_kwh=6.45,
+                    status="Charging",
+                    measurements=[
+                        ChargePointMeasurement(phase="L1", current=15.5, voltage=231.0),
+                        ChargePointMeasurement(phase="L2", current=15.6, voltage=230.0),
+                        ChargePointMeasurement(phase="L3", current=15.4, voltage=231.0),
+                    ],
+                    start_time=now_utc - timedelta(minutes=35),
+                    session_id="9901",
+                ),
+                ChargePointConnectorStatus(
+                    charge_point_id="CP-42",
+                    connector_id=2,
+                    total_consumption_kwh=0.0,
+                    status="Available",
+                    measurements=None,
+                ),
+            ],
+        )
+
+        inst = MagicMock()
+        inst.__aenter__ = AsyncMock(return_value=inst)
+        inst.__aexit__ = AsyncMock(return_value=None)
+        inst.get_chargepoints = AsyncMock(return_value=[cp])
+        inst.get_chargepoint_status = AsyncMock(return_value=live_status)
+        inst.get_chargingsessions = AsyncMock(return_value=[])
+        mock_client_cls.return_value = inst
+
+        # Background poll_telemetry_once when configured & charging returns True
+        self.assertTrue(
+            asyncio.run(
+                poll_telemetry_once(
+                    flask_app._get_cfg,
+                    flask_app.get_or_create_encryption_key,
+                    flask_app._get_telemetry_store,
+                    mock_client_cls,
+                )
+            )
+        )
+
+        # GET /api/power-curve returns live curve + connectors + station info
+        res = self.client.get("/api/power-curve?charge_point_id=CP-42&connector_id=1&lookback_days=bad")
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["chargepoint"]["id"], "CP-42")
+        self.assertEqual(len(body["connectors"]), 2)
+        self.assertEqual(len(body["sessions"]), 1)
+        self.assertTrue(body["sessions"][0]["active"])
+        self.assertTrue(body["sessions"][0]["has_telemetry"])
+        self.assertGreater(body["sessions"][0]["current_kw"], 10.5)
+
+        # Empty connector_statuses falls back to cp.connectors & cloud history error degrades gracefully
+        inst.get_chargepoint_status = AsyncMock(
+            return_value=ChargePointStatus(id="CP-42", status="Online", connector_statuses=[])
+        )
+        inst.get_chargingsessions = AsyncMock(side_effect=ClientConnectionError("history timeout"))
+        r_degraded = self.client.get("/api/power-curve")
+        self.assertEqual(r_degraded.status_code, 200)
+        self.assertEqual(len(r_degraded.get_json()["connectors"]), 2)
+
+        # Empty chargepoints branch
+        inst.get_chargepoints = AsyncMock(return_value=[])
+        r_empty = self.client.get("/api/power-curve")
+        self.assertEqual(r_empty.status_code, 200)
+        self.assertIsNone(r_empty.get_json()["chargepoint"])
+
+        # Upstream connection error on get_chargepoints returns 502
+        inst.get_chargepoints = AsyncMock(side_effect=ClientConnectionError("api down"))
+        self.assertEqual(self.client.get("/api/power-curve").status_code, 502)
+
+        # Dashboard HTML exposes clickable power graph modal & buttons
+        dash_html = self.client.get("/").get_data(as_text=True)
+        self.assertIn('id="powerModalBackdrop"', dash_html)
+        self.assertIn('id="wbStationBtn"', dash_html)
+        self.assertIn('id="wbGraphBtn"', dash_html)
 
 
 if __name__ == "__main__":

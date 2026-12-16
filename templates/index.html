@@ -618,6 +618,28 @@
       min-width: 0;
     }
 
+    .wb-station-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      padding: 0.2rem 0.45rem;
+      margin: -0.2rem -0.45rem;
+      color: inherit;
+      font-family: inherit;
+      text-align: left;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+
+    .wb-station-btn:hover {
+      background: var(--primary-soft);
+      border-color: var(--primary-border);
+    }
+
+    .wb-station-btn:hover .wb-name {
+      color: var(--primary);
+    }
+
     .wb-name {
       font-size: 0.88rem;
       font-weight: 700;
@@ -670,11 +692,20 @@
       gap: 0.35rem;
       font-size: 0.76rem;
       font-weight: 500;
-      padding: 0.24rem 0.6rem;
+      font-family: inherit;
+      padding: 0.26rem 0.62rem;
       border-radius: 6px;
       background: var(--surface-subtle);
       border: 1px solid var(--border);
       color: var(--text);
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+
+    .wb-conn-pill:hover {
+      border-color: var(--primary);
+      background: var(--primary-soft);
+      color: var(--primary);
     }
 
     .wb-conn-pill.charging {
@@ -682,6 +713,15 @@
       border-color: var(--primary-border);
       color: var(--primary);
       font-weight: 600;
+    }
+
+    .wb-conn-pill .pill-chart-ico {
+      font-size: 0.74rem;
+      opacity: 0.72;
+    }
+
+    .wb-conn-pill:hover .pill-chart-ico {
+      opacity: 1;
     }
 
     .refresh-icon-btn {
@@ -915,6 +955,103 @@
     .modal.modal-panel {
       max-width: 560px;
       height: min(680px, calc(100dvh - 2.5rem));
+    }
+
+    .modal.modal-graph {
+      max-width: 640px;
+      height: min(700px, calc(100dvh - 2.5rem));
+    }
+
+    .power-kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 0.55rem;
+      margin-bottom: 0.85rem;
+    }
+
+    .power-kpi-card {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 0.55rem 0.7rem;
+      min-width: 0;
+    }
+
+    .power-kpi-card.highlight {
+      background: var(--primary-soft);
+      border-color: var(--primary-border);
+    }
+
+    .power-kpi-lbl {
+      font-size: 0.69rem;
+      font-weight: 600;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.025em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .power-kpi-val {
+      font-size: 1.02rem;
+      font-weight: 700;
+      margin-top: 0.14rem;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .power-kpi-card.highlight .power-kpi-val {
+      color: var(--primary);
+    }
+
+    .power-chart-box {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 0.75rem 0.85rem 0.65rem;
+    }
+
+    .power-readout-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+      min-height: 26px;
+      margin-bottom: 0.45rem;
+      font-size: 0.78rem;
+      color: var(--text-muted);
+    }
+
+    .power-svg {
+      width: 100%;
+      height: auto;
+      display: block;
+      touch-action: pan-y;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    .phase-legend {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+      margin-top: 0.45rem;
+      font-size: 0.74rem;
+      color: var(--text-muted);
+    }
+
+    .phase-dot {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 999px;
+      margin-right: 0.28rem;
+      vertical-align: middle;
     }
 
     .modal-tabs-bar {
@@ -1260,10 +1397,15 @@
       }
 
       .modal.modal-tabbed,
-      .modal.modal-panel {
+      .modal.modal-panel,
+      .modal.modal-graph {
         max-width: 100%;
         height: 86dvh;
         max-height: 86dvh;
+      }
+
+      .power-kpi-grid {
+        grid-template-columns: 1fr 1fr;
       }
 
       .modal-header,
@@ -1352,18 +1494,34 @@
       <!-- 0. Slim Live Wallbox Status Strip -->
       <section id="wallboxStrip" class="card wallbox-strip" aria-label="Wallbox Status">
         <div class="wb-top">
-          <div class="wb-station">
-            <span id="wbName" class="wb-name">Wallbox</span>
-            <span id="wbStatusBadge" class="wb-badge">–</span>
-          </div>
           <button
             type="button"
-            id="wbRefreshBtn"
-            class="refresh-icon-btn"
-            onclick="loadWallboxStatus()"
-            title="{{ t['wallbox_refresh_title'] }}"
-            aria-label="{{ t['wallbox_refresh_title'] }}"
-          >↻</button>
+            id="wbStationBtn"
+            class="wb-station wb-station-btn"
+            onclick="openPowerGraphModal()"
+            title="{{ t['wallbox_graph_title'] }}"
+          >
+            <span id="wbName" class="wb-name">Wallbox</span>
+            <span id="wbStatusBadge" class="wb-badge">–</span>
+          </button>
+          <div style="display:flex; align-items:center; gap:0.38rem; flex-shrink:0;">
+            <button
+              type="button"
+              id="wbGraphBtn"
+              class="refresh-icon-btn"
+              onclick="openPowerGraphModal()"
+              title="{{ t['wallbox_graph_title'] }}"
+              aria-label="{{ t['wallbox_graph_title'] }}"
+            >📈</button>
+            <button
+              type="button"
+              id="wbRefreshBtn"
+              class="refresh-icon-btn"
+              onclick="loadWallboxStatus()"
+              title="{{ t['wallbox_refresh_title'] }}"
+              aria-label="{{ t['wallbox_refresh_title'] }}"
+            >↻</button>
+          </div>
         </div>
         <div id="wbConnectors" class="wb-connectors"></div>
       </section>
@@ -1447,11 +1605,22 @@
 
         <div class="date-grid field" id="cpRow" style="display: none;">
           <div>
-            <label for="cpSelect" data-i18n="label_chargepoint" style="display:block; margin-bottom:0.3rem;">{{ t['label_chargepoint'] }}</label>
+            <div class="label-row" style="margin-bottom:0.3rem;">
+              <label for="cpSelect" data-i18n="label_chargepoint">{{ t['label_chargepoint'] }}</label>
+              <button
+                type="button"
+                class="chip"
+                style="padding: 0.08rem 0.45rem; font-size: 0.72rem;"
+                onclick="openPowerGraphFromFilter()"
+                title="{{ t['wallbox_graph_title'] }}"
+              >📈</button>
+            </div>
             <select id="cpSelect" onchange="onChargePointChange()"></select>
           </div>
           <div>
-            <label for="connectorSelect" data-i18n="label_connector" style="display:block; margin-bottom:0.3rem;">{{ t['label_connector'] }}</label>
+            <div class="label-row" style="margin-bottom:0.3rem;">
+              <label for="connectorSelect" data-i18n="label_connector">{{ t['label_connector'] }}</label>
+            </div>
             <select id="connectorSelect">
               <option value="all">{{ t['all_connectors'] }}</option>
             </select>
@@ -1690,6 +1859,68 @@
           <button type="button" id="mobileSaveNowBtn" class="btn btn-secondary" data-i18n="btn_save_device" onclick="confirmMobileDownload()">
             {{ t['btn_save_device'] }}
           </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Charging Session Power Curve Modal -->
+  <div id="powerModalBackdrop" class="modal-backdrop" onclick="if(event.target===this) closePowerGraphModal()">
+    <div class="modal modal-graph" role="dialog" aria-modal="true" aria-labelledby="powerModalTitle">
+      <div class="modal-header">
+        <div style="display:flex; align-items:center; gap:0.55rem; min-width:0;">
+          <h2 id="powerModalTitle" data-i18n="power_modal_title" style="white-space:nowrap;">{{ t['power_modal_title'] }}</h2>
+          <span id="powerStationSubtitle" class="hint-badge" style="overflow:hidden; text-overflow:ellipsis;">Wallbox</span>
+        </div>
+        <div style="display:flex; align-items:center; gap:0.35rem; flex-shrink:0;">
+          <button
+            type="button"
+            id="powerRefreshBtn"
+            class="refresh-icon-btn"
+            onclick="refreshPowerGraph()"
+            title="{{ t['wallbox_refresh_title'] }}"
+            aria-label="{{ t['wallbox_refresh_title'] }}"
+          >↻</button>
+          <button type="button" class="icon-btn" onclick="closePowerGraphModal()" aria-label="Close">✕</button>
+        </div>
+      </div>
+
+      <div id="powerConnectorTabsBar" class="modal-tabs-bar" style="display:none;">
+        <div id="powerConnectorTabs" class="seg-control" style="width:100%;"></div>
+      </div>
+
+      <div id="powerModalBody" class="modal-body">
+        <div id="powerAlert" class="alert"></div>
+
+        <div class="field" id="powerSessionPickerWrap" style="margin-bottom:0.85rem;">
+          <div class="label-row">
+            <label for="powerSessionSelect" data-i18n="power_session_label">{{ t['power_session_label'] }}</label>
+            <span id="powerSourceBadge" class="hint-badge">–</span>
+          </div>
+          <select id="powerSessionSelect" onchange="onPowerSessionSelectChange()"></select>
+        </div>
+
+        <div id="powerContentWrap">
+          <div class="power-kpi-grid">
+            <div class="power-kpi-card highlight">
+              <div id="powerKpiPeakLabel" class="power-kpi-lbl" data-i18n="power_kpi_peak">{{ t['power_kpi_peak'] }}</div>
+              <div id="powerKpiPeakVal" class="power-kpi-val">–</div>
+            </div>
+            <div class="power-kpi-card">
+              <div class="power-kpi-lbl" data-i18n="power_kpi_avg">{{ t['power_kpi_avg'] }}</div>
+              <div id="powerKpiAvgVal" class="power-kpi-val">–</div>
+            </div>
+            <div class="power-kpi-card">
+              <div class="power-kpi-lbl" data-i18n="power_kpi_energy">{{ t['power_kpi_energy'] }}</div>
+              <div id="powerKpiEnergyVal" class="power-kpi-val">–</div>
+            </div>
+            <div class="power-kpi-card">
+              <div class="power-kpi-lbl" data-i18n="power_kpi_duration">{{ t['power_kpi_duration'] }}</div>
+              <div id="powerKpiDurationVal" class="power-kpi-val">–</div>
+            </div>
+          </div>
+
+          <div id="powerChartContainer"></div>
         </div>
       </div>
     </div>
@@ -2032,6 +2263,12 @@
       renderPasskeysList();
       if (state.adminUsers.length) renderAdminUsersList();
       document.getElementById("wbRefreshBtn").title = tr("wallbox_refresh_title");
+      document.getElementById("wbGraphBtn").title = tr("wallbox_graph_title");
+      document.getElementById("wbStationBtn").title = tr("wallbox_graph_title");
+      document.getElementById("powerRefreshBtn").title = tr("wallbox_refresh_title");
+      if (document.getElementById("powerModalBackdrop").classList.contains("open")) {
+        renderPowerGraphView();
+      }
 
       if (state.hasQueriedSessions) {
         renderSessionsTable();
@@ -2333,19 +2570,38 @@
         badge.textContent = `● ${station.status || tr("wb_offline")}`;
       }
 
+      const stationBtn = document.getElementById("wbStationBtn");
+      if (stationBtn) {
+        stationBtn.onclick = () => openPowerGraphModal(station.id, null);
+      }
+
+      const graphBtn = document.getElementById("wbGraphBtn");
+      if (graphBtn) {
+        graphBtn.onclick = () => openPowerGraphModal(station.id, null);
+      }
+
       const connWrap = document.getElementById("wbConnectors");
       connWrap.innerHTML = "";
       (station.connectors || []).forEach(c => {
-        const pill = document.createElement("span");
+        const pill = document.createElement("button");
+        pill.type = "button";
         const stInfo = translateConnectorState(c.status);
         const activeCharging = stInfo.cls === "charging" || c.power_kw > 0.05;
         pill.className = `wb-conn-pill ${activeCharging ? "charging" : ""}`;
+        pill.title = tr("wallbox_graph_title");
+        pill.onclick = () => openPowerGraphModal(station.id, c.connector_id);
         let details = `#${c.connector_id} ${stInfo.text}`;
         if (activeCharging) {
           details += ` · ${formatNumber(c.power_kw, 2)} kW`;
           if (c.session_kwh > 0) details += ` (${formatNumber(c.session_kwh, 2)} kWh)`;
         }
-        pill.textContent = details;
+        const txtSpan = document.createElement("span");
+        txtSpan.textContent = details;
+        const icoSpan = document.createElement("span");
+        icoSpan.className = "pill-chart-ico";
+        icoSpan.textContent = "📈";
+        pill.appendChild(txtSpan);
+        pill.appendChild(icoSpan);
         connWrap.appendChild(pill);
       });
     }
@@ -2624,7 +2880,17 @@
             <td data-label="${escapeHtml(tr("col_no"))}">${idx + 1}</td>
             <td data-label="${escapeHtml(tr("col_start"))}">${escapeHtml(formatIsoDateTime(s.start_time))}</td>
             <td data-label="${escapeHtml(tr("col_end"))}">${endDisplay}</td>
-            <td data-label="${escapeHtml(tr("col_conn_short"))}">#${escapeHtml(s.connector_id)}</td>
+            <td data-label="${escapeHtml(tr("col_conn_short"))}">
+              <button
+                type="button"
+                class="chip"
+                style="padding:0.12rem 0.48rem; font-size:0.74rem;"
+                title="${escapeHtml(tr("wallbox_graph_title"))}"
+                data-conn-id="${escapeHtml(s.connector_id)}"
+                data-sess-id="${escapeHtml(s.id || "")}"
+                onclick="openPowerGraphModal(null, Number(this.dataset.connId) || 1, this.dataset.sessId)"
+              >#${escapeHtml(s.connector_id)} 📈</button>
+            </td>
             <td data-label="${escapeHtml(tr("col_rfid"))}"><span class="rfid-mono">${escapeHtml(formatRfidDisplay(s.rfid))}</span></td>
             <td class="num" data-label="${escapeHtml(tr("col_consumption"))}">${formatNumber(kwh, 3)} kWh</td>
             <td class="num" data-label="${costColHeader}"><strong>${formatNumber(costEur, 2)} €</strong></td>
@@ -2964,8 +3230,491 @@
         closeConnModal();
         closeAccountModal();
         closeMobileShareModal();
+        closePowerGraphModal();
       }
     });
+
+    /* Charging Session Power Curve Graph Modal */
+    const powerGraphState = {
+      chargePointId: null,
+      chargePointName: "",
+      connectorId: 1,
+      connectors: [],
+      sessions: [],
+      selectedSessionKey: null,
+      preferredSessionId: null,
+      showPhases: false,
+      liveTimer: null,
+    };
+
+    function formatDurationCompact(seconds) {
+      const total = Math.max(0, Math.round(Number(seconds) || 0));
+      const h = Math.floor(total / 3600);
+      const m = Math.floor((total % 3600) / 60);
+      if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+      if (m > 0) return `${m} min`;
+      return `${total} s`;
+    }
+
+    function openPowerGraphFromFilter() {
+      const cpId = document.getElementById("cpSelect").value || null;
+      const rawConn = document.getElementById("connectorSelect").value;
+      const connId = rawConn && rawConn !== "all" ? Number(rawConn) : null;
+      openPowerGraphModal(cpId, connId, null);
+    }
+
+    async function openPowerGraphModal(chargePointId = null, connectorId = null, preferredSessionId = null) {
+      if (!state.isConfigured) {
+        openConnModal();
+        showToast(tr("msg_configure_first"), "err");
+        return;
+      }
+
+      const fallbackCpId =
+        chargePointId ||
+        document.getElementById("cpSelect").value ||
+        (state.wallboxStations[0] && state.wallboxStations[0].id) ||
+        null;
+
+      powerGraphState.chargePointId = fallbackCpId;
+      powerGraphState.preferredSessionId = preferredSessionId ? String(preferredSessionId) : null;
+      if (connectorId) {
+        powerGraphState.connectorId = Number(connectorId);
+        powerGraphState.selectedSessionKey = null;
+      }
+
+      document.getElementById("powerAlert").className = "alert";
+      document.getElementById("powerModalBackdrop").classList.add("open");
+      await loadPowerCurveData(false, Boolean(connectorId));
+    }
+
+    function closePowerGraphModal() {
+      document.getElementById("powerModalBackdrop").classList.remove("open");
+      if (powerGraphState.liveTimer) {
+        clearInterval(powerGraphState.liveTimer);
+        powerGraphState.liveTimer = null;
+      }
+    }
+
+    async function refreshPowerGraph() {
+      await loadPowerCurveData(false, true);
+    }
+
+    async function loadPowerCurveData(silent = false, keepConnector = false) {
+      const refreshBtn = document.getElementById("powerRefreshBtn");
+      if (!silent && refreshBtn) {
+        refreshBtn.disabled = true;
+        refreshBtn.classList.add("spinning");
+      }
+
+      try {
+        const params = new URLSearchParams();
+        if (powerGraphState.chargePointId) {
+          params.set("charge_point_id", String(powerGraphState.chargePointId));
+        }
+        const res = await fetch(`/api/power-curve?${params.toString()}`, {
+          headers: apiHeaders(false),
+        });
+        const data = await res.json();
+        if (checkSessionExpired(res, data)) return;
+        if (!res.ok || !data.ok) {
+          const al = document.getElementById("powerAlert");
+          al.textContent = data.error || tr("msg_network_error");
+          al.className = "alert show err";
+          return;
+        }
+
+        const cp = data.chargepoint || {};
+        powerGraphState.chargePointId = cp.id || powerGraphState.chargePointId;
+        powerGraphState.chargePointName = cp.name ? `${cp.name}${cp.type ? " · " + cp.type : ""}` : "Wallbox";
+        powerGraphState.connectors = data.connectors || [];
+        powerGraphState.sessions = data.sessions || [];
+
+        const availableIds = powerGraphState.connectors.map(c => Number(c.connector_id));
+        if (!keepConnector || !availableIds.includes(Number(powerGraphState.connectorId))) {
+          const activeConn = powerGraphState.connectors.find(c => c.is_active || c.power_kw > 0.05);
+          if (activeConn && !keepConnector) {
+            powerGraphState.connectorId = Number(activeConn.connector_id);
+          } else if (availableIds.length && !availableIds.includes(Number(powerGraphState.connectorId))) {
+            powerGraphState.connectorId = availableIds[0];
+          }
+        }
+
+        renderPowerGraphView();
+        syncPowerLiveTimer();
+      } catch (_) {
+        if (!silent) {
+          const al = document.getElementById("powerAlert");
+          al.textContent = tr("msg_network_error");
+          al.className = "alert show err";
+        }
+      } finally {
+        if (refreshBtn) {
+          refreshBtn.disabled = false;
+          refreshBtn.classList.remove("spinning");
+        }
+      }
+    }
+
+    function syncPowerLiveTimer() {
+      if (powerGraphState.liveTimer) {
+        clearInterval(powerGraphState.liveTimer);
+        powerGraphState.liveTimer = null;
+      }
+      if (!document.getElementById("powerModalBackdrop").classList.contains("open")) return;
+      const anyActive = powerGraphState.sessions.some(s => s.active) ||
+        powerGraphState.connectors.some(c => c.is_active);
+      if (anyActive) {
+        powerGraphState.liveTimer = setInterval(() => {
+          if (document.getElementById("powerModalBackdrop").classList.contains("open")) {
+            loadPowerCurveData(true, true);
+          }
+        }, 15000);
+      }
+    }
+
+    function selectPowerConnector(connId) {
+      powerGraphState.connectorId = Number(connId);
+      powerGraphState.selectedSessionKey = null;
+      renderPowerGraphView();
+    }
+
+    function onPowerSessionSelectChange() {
+      powerGraphState.selectedSessionKey = document.getElementById("powerSessionSelect").value;
+      renderPowerGraphView();
+    }
+
+    function togglePowerPhases() {
+      powerGraphState.showPhases = !powerGraphState.showPhases;
+      renderPowerGraphView();
+    }
+
+    function renderPowerGraphView() {
+      document.getElementById("powerStationSubtitle").textContent = powerGraphState.chargePointName || "Wallbox";
+
+      // 1. Connector tabs
+      const tabsBar = document.getElementById("powerConnectorTabsBar");
+      const tabsWrap = document.getElementById("powerConnectorTabs");
+      if (powerGraphState.connectors.length > 1) {
+        tabsBar.style.display = "block";
+        tabsWrap.innerHTML = "";
+        powerGraphState.connectors.forEach(c => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          const isSelected = Number(c.connector_id) === Number(powerGraphState.connectorId);
+          btn.className = `seg-btn ${isSelected ? "active" : ""}`;
+          btn.style.flex = "1";
+          const liveTag = (c.is_active || c.power_kw > 0.05) ? ` ⚡ ${formatNumber(c.power_kw, 2)} kW` : "";
+          btn.textContent = `${tr("connector_n", { id: c.connector_id })}${liveTag}`;
+          btn.onclick = () => selectPowerConnector(c.connector_id);
+          tabsWrap.appendChild(btn);
+        });
+      } else {
+        tabsBar.style.display = "none";
+      }
+
+      // 2. Filter sessions for selected connector
+      const connSessions = powerGraphState.sessions.filter(
+        s => Number(s.connector_id) === Number(powerGraphState.connectorId)
+      );
+
+      const pickerWrap = document.getElementById("powerSessionPickerWrap");
+      const selectEl = document.getElementById("powerSessionSelect");
+      const chartContainer = document.getElementById("powerChartContainer");
+      const srcBadge = document.getElementById("powerSourceBadge");
+
+      if (!connSessions.length) {
+        pickerWrap.style.display = "none";
+        document.getElementById("powerKpiPeakLabel").textContent = tr("power_kpi_peak");
+        document.getElementById("powerKpiPeakVal").textContent = "0,00 kW";
+        document.getElementById("powerKpiAvgVal").textContent = "0,00 kW";
+        document.getElementById("powerKpiEnergyVal").textContent = "0,000 kWh";
+        document.getElementById("powerKpiDurationVal").textContent = "–";
+        chartContainer.innerHTML = `
+          <div class="empty-state" style="padding:2.1rem 1rem;">
+            <strong>${escapeHtml(tr("power_empty_title"))}</strong>
+            <p>${escapeHtml(tr("power_empty_desc"))}</p>
+          </div>
+        `;
+        return;
+      }
+
+      pickerWrap.style.display = "block";
+
+      // Honour preferredSessionId once if requested from table row click
+      if (powerGraphState.preferredSessionId) {
+        const matchedPref = connSessions.find(s => String(s.session_id || "") === powerGraphState.preferredSessionId);
+        if (matchedPref) {
+          powerGraphState.selectedSessionKey = matchedPref.key;
+        }
+        powerGraphState.preferredSessionId = null;
+      }
+
+      if (!connSessions.some(s => s.key === powerGraphState.selectedSessionKey)) {
+        powerGraphState.selectedSessionKey = connSessions[0].key;
+      }
+
+      selectEl.innerHTML = "";
+      connSessions.forEach(s => {
+        const opt = document.createElement("option");
+        opt.value = s.key;
+        const startFmt = formatIsoDateTime(s.start_time);
+        const kwhFmt = formatNumber(s.kwh, 2);
+        const rfidSuffix = (s.rfid && s.rfid !== "-") ? ` · ${formatRfidDisplay(s.rfid)}` : "";
+        opt.textContent = (s.active
+          ? tr("power_session_active_opt", { time: startFmt, kwh: kwhFmt })
+          : tr("power_session_past_opt", { time: startFmt, kwh: kwhFmt })) + rfidSuffix;
+        if (s.key === powerGraphState.selectedSessionKey) opt.selected = true;
+        selectEl.appendChild(opt);
+      });
+
+      const sess = connSessions.find(s => s.key === powerGraphState.selectedSessionKey) || connSessions[0];
+
+      // 3. Source badge & KPIs
+      if (sess.active && sess.has_telemetry) {
+        srcBadge.className = "hint-badge saved";
+        srcBadge.textContent = tr("power_badge_live", { count: sess.points_count });
+      } else if (sess.has_telemetry) {
+        srcBadge.className = "hint-badge saved";
+        srcBadge.textContent = tr("power_badge_recorded", { count: sess.points_count });
+      } else {
+        srcBadge.className = "hint-badge";
+        srcBadge.textContent = tr("power_badge_estimated");
+      }
+
+      if (sess.active) {
+        document.getElementById("powerKpiPeakLabel").textContent = tr("power_kpi_current");
+        document.getElementById("powerKpiPeakVal").textContent =
+          `${formatNumber(sess.current_kw, 2)} / ${formatNumber(sess.peak_kw, 2)} kW`;
+      } else {
+        document.getElementById("powerKpiPeakLabel").textContent = tr("power_kpi_peak");
+        document.getElementById("powerKpiPeakVal").textContent = `${formatNumber(sess.peak_kw, 2)} kW`;
+      }
+      document.getElementById("powerKpiAvgVal").textContent = `${formatNumber(sess.avg_kw, 2)} kW`;
+      document.getElementById("powerKpiEnergyVal").textContent = `${formatNumber(sess.kwh, 3)} kWh`;
+      document.getElementById("powerKpiDurationVal").textContent = formatDurationCompact(sess.duration_seconds);
+
+      // 4. Interactive SVG Power Chart
+      renderPowerSvgChart(chartContainer, sess);
+    }
+
+    function chooseNiceKwCeiling(maxVal) {
+      const v = Math.max(0.5, Number(maxVal) || 0);
+      const presets = [1.5, 2.5, 3.8, 4.5, 7.6, 11.5, 12.5, 17.0, 22.5, 25.0];
+      for (const p of presets) {
+        if (v <= p * 0.94) return p;
+      }
+      return Math.ceil(v * 1.15);
+    }
+
+    function formatChartTickTime(epochMs, spanMs) {
+      const d = new Date(epochMs);
+      if (spanMs > 20 * 3600 * 1000) {
+        return d.toLocaleString(localeCode(), { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+      }
+      return d.toLocaleTimeString(localeCode(), { hour: "2-digit", minute: "2-digit" });
+    }
+
+    function renderPowerSvgChart(container, sess) {
+      const rawPoints = Array.isArray(sess.points) ? sess.points : [];
+      const parsed = rawPoints
+        .map(p => {
+          const t = new Date(p.ts).getTime();
+          return Number.isFinite(t)
+            ? {
+                t,
+                ts: p.ts,
+                kw: Math.max(0, Number(p.kw) || 0),
+                l1: Math.max(0, Number(p.l1) || 0),
+                l2: Math.max(0, Number(p.l2) || 0),
+                l3: Math.max(0, Number(p.l3) || 0),
+                kwh: Math.max(0, Number(p.kwh) || 0),
+                st: String(p.st || ""),
+              }
+            : null;
+        })
+        .filter(Boolean)
+        .sort((a, b) => a.t - b.t);
+
+      if (!parsed.length) {
+        container.innerHTML = `
+          <div class="empty-state" style="padding:1.8rem 1rem;">
+            <strong>${escapeHtml(tr("power_empty_title"))}</strong>
+          </div>
+        `;
+        return;
+      }
+
+      // Guarantee non-zero horizontal span when session just started with a single sample
+      const plotPts = parsed.length === 1
+        ? [parsed[0], { ...parsed[0], t: parsed[0].t + 60000 }]
+        : parsed;
+
+      const tMin = plotPts[0].t;
+      const tMax = Math.max(tMin + 1000, plotPts[plotPts.length - 1].t);
+      const tSpan = tMax - tMin;
+
+      const maxKw = Math.max(...plotPts.map(p => p.kw), sess.peak_kw || 0, 0.5);
+      const yMax = chooseNiceKwCeiling(maxKw);
+
+      const W = 560;
+      const H = 225;
+      const padL = 44;
+      const padR = 14;
+      const padT = 14;
+      const padB = 30;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+
+      const xOf = t => padL + ((t - tMin) / tSpan) * plotW;
+      const yOf = kw => padT + plotH - Math.min(1, Math.max(0, kw / yMax)) * plotH;
+
+      const coords = plotPts.map(p => ({ ...p, x: xOf(p.t), y: yOf(p.kw) }));
+      const lineD = coords.map((c, idx) => `${idx === 0 ? "M" : "L"}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
+      const baseY = (padT + plotH).toFixed(1);
+      const areaD = `${lineD} L${coords[coords.length - 1].x.toFixed(1)},${baseY} L${coords[0].x.toFixed(1)},${baseY} Z`;
+
+      // Y-axis gridlines (4 steps)
+      let gridSvg = "";
+      for (let i = 0; i <= 4; i++) {
+        const val = (yMax * i) / 4;
+        const y = yOf(val).toFixed(1);
+        const label = val >= 10 ? formatNumber(val, 1) : formatNumber(val, 1);
+        gridSvg += `
+          <line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-dasharray="${i === 0 ? "none" : "3 3"}" stroke-width="1" />
+          <text x="${padL - 6}" y="${(Number(y) + 3.5).toFixed(1)}" text-anchor="end" fill="var(--text-muted)" font-size="10.5" font-weight="500">${escapeHtml(label)}</text>
+        `;
+      }
+
+      // X-axis time ticks
+      let xTicksSvg = "";
+      const tickCount = 4;
+      for (let i = 0; i <= tickCount; i++) {
+        const ratio = i / tickCount;
+        const tickT = tMin + ratio * tSpan;
+        const x = (padL + ratio * plotW).toFixed(1);
+        const anchor = i === 0 ? "start" : (i === tickCount ? "end" : "middle");
+        xTicksSvg += `
+          <text x="${x}" y="${H - 8}" text-anchor="${anchor}" fill="var(--text-muted)" font-size="10.5" font-weight="500">${escapeHtml(formatChartTickTime(tickT, tSpan))}</text>
+        `;
+      }
+
+      // Optional per-phase paths (L1, L2, L3)
+      const showPhases = Boolean(powerGraphState.showPhases && sess.has_phase_data);
+      let phasesSvg = "";
+      if (showPhases) {
+        const mkPhasePath = key =>
+          plotPts.map((p, idx) => `${idx === 0 ? "M" : "L"}${xOf(p.t).toFixed(1)},${yOf(p[key]).toFixed(1)}`).join(" ");
+        phasesSvg = `
+          <path d="${mkPhasePath("l1")}" fill="none" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="4 2" opacity="0.92" />
+          <path d="${mkPhasePath("l2")}" fill="none" stroke="#38bdf8" stroke-width="1.6" stroke-dasharray="4 2" opacity="0.92" />
+          <path d="${mkPhasePath("l3")}" fill="none" stroke="#a855f7" stroke-width="1.6" stroke-dasharray="4 2" opacity="0.92" />
+        `;
+      }
+
+      const lastCoord = coords[coords.length - 1];
+      const phaseBtnHtml = sess.has_phase_data
+        ? `<button type="button" class="chip ${showPhases ? "active" : ""}" style="padding:0.15rem 0.52rem; font-size:0.73rem;" onclick="togglePowerPhases()">${escapeHtml(tr("power_toggle_phases"))}</button>`
+        : "";
+
+      const legendHtml = showPhases
+        ? `<div class="phase-legend">
+             <span><span class="phase-dot" style="background:var(--primary);"></span>Σ kW</span>
+             <span><span class="phase-dot" style="background:#f59e0b;"></span>L1</span>
+             <span><span class="phase-dot" style="background:#38bdf8;"></span>L2</span>
+             <span><span class="phase-dot" style="background:#a855f7;"></span>L3</span>
+           </div>`
+        : "";
+
+      container.innerHTML = `
+        <div class="power-chart-box">
+          <div class="power-readout-row">
+            <span id="powerHoverText">${escapeHtml(tr("power_hover_hint"))}</span>
+            ${phaseBtnHtml}
+          </div>
+          <svg id="powerSvg" class="power-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Charging Power Chart (kW)">
+            <defs>
+              <linearGradient id="powerAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="var(--primary)" stop-opacity="0.30" />
+                <stop offset="100%" stop-color="var(--primary)" stop-opacity="0.02" />
+              </linearGradient>
+            </defs>
+            ${gridSvg}
+            <text x="${padL}" y="10" fill="var(--text-muted)" font-size="9.5" font-weight="600">kW</text>
+            <path d="${areaD}" fill="url(#powerAreaGrad)" />
+            ${phasesSvg}
+            <path d="${lineD}" fill="none" stroke="var(--primary)" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" />
+            <circle cx="${lastCoord.x.toFixed(1)}" cy="${lastCoord.y.toFixed(1)}" r="3.6" fill="var(--primary)" />
+            <line id="powerCrosshair" x1="${lastCoord.x.toFixed(1)}" y1="${padT}" x2="${lastCoord.x.toFixed(1)}" y2="${padT + plotH}" stroke="var(--text-muted)" stroke-width="1" stroke-dasharray="2 2" style="display:none;" />
+            <circle id="powerHoverDot" cx="${lastCoord.x.toFixed(1)}" cy="${lastCoord.y.toFixed(1)}" r="5" fill="var(--primary)" stroke="var(--surface)" stroke-width="2" style="display:none;" />
+            ${xTicksSvg}
+            <rect id="powerHitRect" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair;" />
+          </svg>
+          ${legendHtml}
+        </div>
+      `;
+
+      // Attach pointer & touch inspection on #powerSvg
+      const svgEl = document.getElementById("powerSvg");
+      const hitRect = document.getElementById("powerHitRect");
+      const crosshair = document.getElementById("powerCrosshair");
+      const hoverDot = document.getElementById("powerHoverDot");
+      const hoverText = document.getElementById("powerHoverText");
+
+      function inspectAtClientX(clientX) {
+        const rect = svgEl.getBoundingClientRect();
+        if (!rect.width) return;
+        const svgX = ((clientX - rect.left) / rect.width) * W;
+        let nearest = coords[0];
+        let bestDist = Math.abs(coords[0].x - svgX);
+        for (let i = 1; i < coords.length; i++) {
+          const d = Math.abs(coords[i].x - svgX);
+          if (d < bestDist) {
+            bestDist = d;
+            nearest = coords[i];
+          }
+        }
+        crosshair.setAttribute("x1", nearest.x.toFixed(1));
+        crosshair.setAttribute("x2", nearest.x.toFixed(1));
+        crosshair.style.display = "block";
+        hoverDot.setAttribute("cx", nearest.x.toFixed(1));
+        hoverDot.setAttribute("cy", nearest.y.toFixed(1));
+        hoverDot.style.display = "block";
+
+        const timeLabel = new Date(nearest.t).toLocaleTimeString(localeCode(), {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        });
+        const stInfo = translateConnectorState(nearest.st);
+        let readout = `${timeLabel} · ${formatNumber(nearest.kw, 2)} kW`;
+        if (sess.has_phase_data && (nearest.l1 + nearest.l2 + nearest.l3) > 0.05) {
+          readout += ` (L1 ${formatNumber(nearest.l1, 1)} · L2 ${formatNumber(nearest.l2, 1)} · L3 ${formatNumber(nearest.l3, 1)})`;
+        }
+        if (nearest.kwh > 0) {
+          readout += ` · ${formatNumber(nearest.kwh, 2)} kWh`;
+        }
+        if (stInfo && stInfo.text && stInfo.text !== "–") {
+          readout += ` · ${stInfo.text}`;
+        }
+        hoverText.textContent = readout;
+      }
+
+      function clearInspection() {
+        crosshair.style.display = "none";
+        hoverDot.style.display = "none";
+        hoverText.textContent = tr("power_hover_hint");
+      }
+
+      hitRect.addEventListener("mousemove", ev => inspectAtClientX(ev.clientX));
+      hitRect.addEventListener("mouseleave", clearInspection);
+      hitRect.addEventListener("touchstart", ev => {
+        if (ev.touches && ev.touches[0]) inspectAtClientX(ev.touches[0].clientX);
+      }, { passive: true });
+      hitRect.addEventListener("touchmove", ev => {
+        if (ev.touches && ev.touches[0]) inspectAtClientX(ev.touches[0].clientX);
+      }, { passive: true });
+    }
 
     /* Auth, Passkeys (Face ID / Touch ID) & User Management JS */
     function b64urlToBytes(b64url) {
