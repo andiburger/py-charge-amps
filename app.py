@@ -1476,6 +1476,22 @@ async def api_power_curve():
                     for c in target_cp.connectors
                 ]
 
+            conn_type_map = {
+                int(c.connector_id): str(c.type or "").lower()
+                for c in (target_cp.connectors or [])
+            }
+            connector_max_kw: dict[int, float] = {}
+            for c_info in connectors_out:
+                cid = int(c_info["connector_id"])
+                try:
+                    c_settings = await client.get_chargepoint_connector_settings(target_cp.id, cid)
+                    max_cur = getattr(c_settings, "max_current", None)
+                    if isinstance(max_cur, (int, float)) and max_cur > 0:
+                        phases_cnt = 1 if "schuko" in conn_type_map.get(cid, "") else 3
+                        connector_max_kw[cid] = round(( float(max_cur) * 230.0 * phases_cnt ) / 1000.0, 2)
+                except Exception:
+                    pass
+
             now_utc = datetime.now(timezone.utc)
             try:
                 cloud_sessions = await client.get_chargingsessions(
@@ -1491,6 +1507,7 @@ async def api_power_curve():
                 target_cp.id,
                 connector_id=parsed_conn_id,
                 cloud_sessions=cloud_sessions,
+                connector_max_kw=connector_max_kw,
                 limit=30,
             )
 

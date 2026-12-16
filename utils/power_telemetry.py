@@ -33,6 +33,8 @@ MAX_POINTS_PER_SESSION = 720
 MAX_STORED_SESSIONS = 40
 ACTIVE_POLL_INTERVAL_S = 45
 IDLE_POLL_INTERVAL_S = 180
+DEFAULT_WALLBOX_NOMINAL_KW = 11.0
+MIN_IDLE_TAIL_SECONDS = 300
 
 _TELEMETRY_LOCK = threading.RLock()
 _POLLER_STARTED = False
@@ -348,24 +350,61 @@ class PowerTelemetryStore:
         charge_point_id: str,
         connector_id: int | None = None,
         cloud_sessions: list[Any] | None = None,
+        connector_max_kw: dict[int, float] | None = None,
         limit: int = 25,
     ) -> list[dict[str, Any]]:
         """Return merged power-curve sessions (live + recorded + cloud fallback) newest first."""
         cp_id = str(charge_point_id)
+        all_cloud = list(cloud_sessions or [])
         with _TELEMETRY_LOCK:
-            recorded = [
+            all_recorded = [
                 s for s in self._load()
                 if str(s.get("charge_point_id")) == cp_id
-                and (connector_id is None or int(s.get("connector_id", 0)) == int(connector_id))
             ]
+
+        recorded = [
+            s for s in all_recorded
+            if connector_id is None or int(s.get("connector_id", 0)) == int(connector_id)
+        ]
+        cloud_list = [
+            cs for cs in all_cloud
+            if connector_id is None or int(getattr(cs, "connector_id", 0) or 0) == int(connector_id)
+        ]
+
+        # Collect observed peak charging rates per RFID and per connector across all station sessions
+        rfid_recorded_kw: dict[str, float] = {}
+        conn_recorded_kw: dict[int, float] = {}
+        for rec_item in all_recorded:
+            r_conn = int(rec_item.get("connector_id", 1) or 1)
+            r_peak = max(
+                [float(rec_item.get("peak_kw", 0.0) or 0.0)]
+                + [float(p.get("kw", 0.0) or 0.0) for p in (rec_item.get("points") or [])]
+            )
+            if r_peak >= 1.38:
+                conn_recorded_kw[r_conn] = max(conn_recorded_kw.get(r_conn, 0.0), r_peak)
+                r_tag = str(rec_item.get("rfid") or "").strip()
+                if r_tag and r_tag not in ("-", "00000000000000"):
+                    rfid_recorded_kw[r_tag] = max(rfid_recorded_kw.get(r_tag, 0.0), r_peak)
+
+        rfid_cloud_max_kw: dict[str, float] = {}
+        conn_cloud_max_kw: dict[int, float] = {}
+        for cs_item in all_cloud:
+            c_start = _ensure_utc(getattr(cs_item, "start_time", None))
+            c_end = _ensure_utc(getattr(cs_item, "end_time", None)) or datetime.now(timezone.utc)
+            if c_start is None:
+                continue
+            dur_s = (c_end - c_start).total_seconds()
+            c_kwh = float(getattr(cs_item, "total_consumption_kwh", 0.0) or 0.0)
+            if dur_s >= 180 and c_kwh >= 0.5:
+                obs_kw = min(50.0, c_kwh / (dur_s / 3600.0))
+                c_conn = int(getattr(cs_item, "connector_id", 1) or 1)
+                conn_cloud_max_kw[c_conn] = max(conn_cloud_max_kw.get(c_conn, 0.0), obs_kw)
+                c_rfid = str(getattr(cs_item, "rfid", "") or "").strip()
+                if c_rfid and c_rfid != "00000000000000":
+                    rfid_cloud_max_kw[c_rfid] = max(rfid_cloud_max_kw.get(c_rfid, 0.0), obs_kw)
 
         matched_cloud_ids: set[str] = set()
         results: list[dict[str, Any]] = []
-
-        cloud_list = [
-            cs for cs in (cloud_sessions or [])
-            if connector_id is None or int(getattr(cs, "connector_id", 0) or 0) == int(connector_id)
-        ]
 
         for rec in recorded:
             rec_sid = str(rec.get("session_id") or "").strip()
@@ -407,14 +446,31 @@ class PowerTelemetryStore:
                 if not rec.get("active") and getattr(matched_cs, "end_time", None):
                     end_iso = _to_utc_iso(matched_cs.end_time) or end_iso
 
-            results.append(_format_recorded_session(rec, session_id, rfid, kwh, end_iso))
+            formatted_rec = _format_recorded_session(rec, session_id, rfid, kwh, end_iso)
+            if rfid and rfid != "-" and formatted_rec["peak_kw"] >= 1.38:
+                rfid_recorded_kw[rfid] = max(rfid_recorded_kw.get(rfid, 0.0), formatted_rec["peak_kw"])
+            results.append(formatted_rec)
 
-        # Include unmatched historical Cloud sessions with synthesized average power profile
+        # Include unmatched historical Cloud sessions separating active charging phase vs idle parked time
+        settings_kw_map = connector_max_kw or {}
         for cs in cloud_list:
             cs_id_str = str(getattr(cs, "id", "")).strip()
             if cs_id_str and cs_id_str in matched_cloud_ids:
                 continue
-            fallback = _format_cloud_fallback_session(cp_id, cs)
+            c_conn = int(getattr(cs, "connector_id", 1) or 1)
+            raw_rfid = str(getattr(cs, "rfid", "") or "").strip()
+            clean_rfid = raw_rfid if (raw_rfid and raw_rfid != "00000000000000") else "-"
+            nominal_kw = _resolve_session_nominal_kw(
+                cs=cs,
+                rfid=clean_rfid,
+                conn_id=c_conn,
+                rfid_recorded_kw=rfid_recorded_kw,
+                rfid_cloud_max_kw=rfid_cloud_max_kw,
+                conn_recorded_kw=conn_recorded_kw,
+                conn_cloud_max_kw=conn_cloud_max_kw,
+                connector_settings_kw=settings_kw_map,
+            )
+            fallback = _format_cloud_fallback_session(cp_id, cs, nominal_kw=nominal_kw)
             if fallback is not None:
                 results.append(fallback)
 
@@ -426,6 +482,62 @@ class PowerTelemetryStore:
             reverse=True,
         )
         return results[: max(1, limit)]
+
+
+def _snap_nominal_kw(raw_kw: float) -> float:
+    """Snap observed uninterrupted average kW to standard European AC wallbox tiers when close."""
+    if 9.8 <= raw_kw <= 11.4:
+        return 11.0
+    if 3.3 <= raw_kw <= 3.85:
+        return 3.7
+    if 6.8 <= raw_kw <= 7.6:
+        return 7.4
+    if 19.8 <= raw_kw <= 22.5:
+        return 22.0
+    return round(raw_kw, 2)
+
+
+def _resolve_session_nominal_kw(
+    cs: Any,
+    rfid: str,
+    conn_id: int,
+    rfid_recorded_kw: dict[str, float],
+    rfid_cloud_max_kw: dict[str, float],
+    conn_recorded_kw: dict[int, float],
+    conn_cloud_max_kw: dict[int, float],
+    connector_settings_kw: dict[int, float],
+) -> float:
+    """Estimate nominal charging power (kW) of a historical session so overnight idle time is separated."""
+    sess_type = str(getattr(cs, "session_type", "") or "").strip().lower()
+    is_single_phase = "singlephase" in sess_type
+    phase_cap = 7.4 if is_single_phase else 50.0
+
+    if rfid != "-" and rfid_recorded_kw.get(rfid, 0.0) >= 1.38:
+        return round(min(phase_cap, rfid_recorded_kw[rfid]), 2)
+
+    if rfid != "-" and rfid_cloud_max_kw.get(rfid, 0.0) >= 3.2:
+        return round(min(phase_cap, _snap_nominal_kw(rfid_cloud_max_kw[rfid])), 2)
+
+    if conn_recorded_kw.get(conn_id, 0.0) >= 3.2:
+        base_kw = _snap_nominal_kw(conn_recorded_kw[conn_id])
+        if is_single_phase and base_kw > 7.5:
+            base_kw = _snap_nominal_kw(base_kw / 3.0)
+        return round(min(phase_cap, base_kw), 2)
+
+    if conn_cloud_max_kw.get(conn_id, 0.0) >= 3.2:
+        base_kw = _snap_nominal_kw(conn_cloud_max_kw[conn_id])
+        if is_single_phase and base_kw > 7.5:
+            base_kw = _snap_nominal_kw(base_kw / 3.0)
+        return round(min(phase_cap, base_kw), 2)
+
+    cfg_kw = connector_settings_kw.get(conn_id, 0.0)
+    if cfg_kw >= 1.38:
+        if is_single_phase:
+            return round(min(phase_cap, cfg_kw / 3.0 if cfg_kw > 7.5 else cfg_kw), 2)
+        # Default vehicle OBC on 22 kW wallboxes is typically 11 kW unless higher rate was observed
+        return round(min(cfg_kw, DEFAULT_WALLBOX_NOMINAL_KW), 2)
+
+    return 3.7 if is_single_phase else DEFAULT_WALLBOX_NOMINAL_KW
 
 
 def _format_recorded_session(
@@ -456,10 +568,29 @@ def _format_recorded_session(
     )
     current_kw = round(float(points[-1].get("kw", 0.0) or 0.0), 2) if (active and points) else 0.0
 
-    if duration_s >= 30 and kwh > 0:
-        avg_kw = round(min(max(peak_kw, kwh / (duration_s / 3600.0)) if peak_kw == 0 else (kwh / (duration_s / 3600.0)), 50.0), 2)
+    # Integrate active power-transfer time (excluding 0 kW SuspendedEV / overnight parked intervals)
+    active_s = 0.0
+    for idx in range(1, len(points)):
+        t_prev = _parse_utc_ts(points[idx - 1].get("ts"))
+        t_cur = _parse_utc_ts(points[idx].get("ts"))
+        if t_prev and t_cur and t_cur > t_prev:
+            p_prev = float(points[idx - 1].get("kw", 0.0) or 0.0)
+            p_cur = float(points[idx].get("kw", 0.0) or 0.0)
+            if max(p_prev, p_cur) > 0.2:
+                active_s += t_cur - t_prev
+    if len(points) <= 1 and peak_kw > 0.2:
+        active_s = float(duration_s)
+
+    charging_duration_s = min(duration_s, max(0, int(round(active_s))))
+    if charging_duration_s == 0 and kwh > 0 and duration_s > 0:
+        charging_duration_s = duration_s
+    idle_s = max(0, duration_s - charging_duration_s)
+
+    if charging_duration_s >= 30 and kwh > 0:
+        raw_avg = min(50.0, kwh / (charging_duration_s / 3600.0))
+        avg_kw = round(min(peak_kw, raw_avg) if peak_kw > 0 else raw_avg, 2)
     elif points:
-        non_zero = [float(p.get("kw", 0.0) or 0.0) for p in points if float(p.get("kw", 0.0) or 0.0) > 0]
+        non_zero = [float(p.get("kw", 0.0) or 0.0) for p in points if float(p.get("kw", 0.0) or 0.0) > 0.2]
         avg_kw = round(sum(non_zero) / len(non_zero), 2) if non_zero else 0.0
     else:
         avg_kw = 0.0
@@ -480,6 +611,8 @@ def _format_recorded_session(
         "start_time": start_iso,
         "end_time": effective_end_iso,
         "duration_seconds": duration_s,
+        "charging_duration_seconds": charging_duration_s,
+        "idle_seconds": idle_s,
         "kwh": round(kwh, 3),
         "current_kw": current_kw,
         "peak_kw": peak_kw,
@@ -490,7 +623,11 @@ def _format_recorded_session(
     }
 
 
-def _format_cloud_fallback_session(cp_id: str, cs: Any) -> dict[str, Any] | None:
+def _format_cloud_fallback_session(
+    cp_id: str,
+    cs: Any,
+    nominal_kw: float = DEFAULT_WALLBOX_NOMINAL_KW,
+) -> dict[str, Any] | None:
     start_dt = _ensure_utc(getattr(cs, "start_time", None))
     if start_dt is None:
         return None
@@ -500,38 +637,76 @@ def _format_cloud_fallback_session(cp_id: str, cs: Any) -> dict[str, Any] | None
     duration_s = max(0, int(round((end_ref - start_dt).total_seconds())))
     kwh = round(max(0.0, float(getattr(cs, "total_consumption_kwh", 0.0) or 0.0)), 3)
 
-    if duration_s >= 60 and kwh > 0:
-        avg_kw = round(min(50.0, kwh / (duration_s / 3600.0)), 2)
-    else:
-        avg_kw = 0.0
-
     start_iso = start_dt.isoformat(timespec="seconds")
     end_iso = end_ref.isoformat(timespec="seconds")
+    eff_nom_kw = max(1.38, float(nominal_kw or DEFAULT_WALLBOX_NOMINAL_KW))
 
-    # Synthesize clean plateau profile from session summary when live telemetry predates recording
-    points = [
-        {"ts": start_iso, "kw": avg_kw, "l1": 0.0, "l2": 0.0, "l3": 0.0, "kwh": 0.0, "st": "Charging"},
-        {
-            "ts": end_iso,
-            "kw": avg_kw if active else 0.0,
-            "l1": 0.0,
-            "l2": 0.0,
-            "l3": 0.0,
-            "kwh": kwh,
-            "st": "Charging" if active else "Finishing",
-        },
-    ]
-    if not active and duration_s > 120 and avg_kw > 0:
-        plateau_end = datetime.fromtimestamp(end_ref.timestamp() - 1, tz=timezone.utc).isoformat(timespec="seconds")
-        points.insert(
-            1,
-            {"ts": plateau_end, "kw": avg_kw, "l1": 0.0, "l2": 0.0, "l3": 0.0, "kwh": kwh, "st": "Charging"},
-        )
+    if kwh <= 0 or duration_s <= 0:
+        charge_kw = 0.0
+        charging_duration_s = 0
+        idle_s = duration_s
+        points = [
+            {"ts": start_iso, "kw": 0.0, "l1": 0.0, "l2": 0.0, "l3": 0.0, "kwh": 0.0, "st": "Preparing"},
+            {"ts": end_iso, "kw": 0.0, "l1": 0.0, "l2": 0.0, "l3": 0.0, "kwh": 0.0, "st": "Finishing"},
+        ]
+    else:
+        raw_conn_kw = min(50.0, kwh / max(duration_s / 3600.0, 1.0 / 3600.0))
+        est_charge_s = min(duration_s, max(1, int(round((kwh / eff_nom_kw) * 3600.0))))
+        has_idle_tail = (duration_s - est_charge_s) >= MIN_IDLE_TAIL_SECONDS and raw_conn_kw < (eff_nom_kw * 0.92)
+
+        if has_idle_tail:
+            # Separate active charging block (at nominal kW) from subsequent 0 kW parked/idle duration
+            charge_kw = round(eff_nom_kw, 2)
+            charging_duration_s = est_charge_s
+            idle_s = max(0, duration_s - charging_duration_s)
+            charge_end_ts = start_dt.timestamp() + charging_duration_s
+            charge_end_iso = datetime.fromtimestamp(charge_end_ts, tz=timezone.utc).isoformat(timespec="seconds")
+            taper_ts = min(end_ref.timestamp() - 1, charge_end_ts + min(60.0, max(1.0, idle_s * 0.05)))
+            taper_iso = datetime.fromtimestamp(max(charge_end_ts, taper_ts), tz=timezone.utc).isoformat(timespec="seconds")
+
+            points = [
+                {"ts": start_iso, "kw": charge_kw, "l1": 0.0, "l2": 0.0, "l3": 0.0, "kwh": 0.0, "st": "Charging"},
+                {"ts": charge_end_iso, "kw": charge_kw, "l1": 0.0, "l2": 0.0, "l3": 0.0, "kwh": kwh, "st": "Charging"},
+                {"ts": taper_iso, "kw": 0.0, "l1": 0.0, "l2": 0.0, "l3": 0.0, "kwh": kwh, "st": "SuspendedEV"},
+                {
+                    "ts": end_iso,
+                    "kw": 0.0,
+                    "l1": 0.0,
+                    "l2": 0.0,
+                    "l3": 0.0,
+                    "kwh": kwh,
+                    "st": "SuspendedEV" if active else "Finishing",
+                },
+            ]
+        else:
+            # Uninterrupted charging session (unplugged right after or during charging)
+            charge_kw = round(raw_conn_kw, 2)
+            charging_duration_s = duration_s
+            idle_s = 0
+            points = [
+                {"ts": start_iso, "kw": charge_kw, "l1": 0.0, "l2": 0.0, "l3": 0.0, "kwh": 0.0, "st": "Charging"},
+                {
+                    "ts": end_iso,
+                    "kw": charge_kw if active else 0.0,
+                    "l1": 0.0,
+                    "l2": 0.0,
+                    "l3": 0.0,
+                    "kwh": kwh,
+                    "st": "Charging" if active else "Finishing",
+                },
+            ]
+            if not active and duration_s > 120 and charge_kw > 0:
+                plateau_end = datetime.fromtimestamp(end_ref.timestamp() - 1, tz=timezone.utc).isoformat(timespec="seconds")
+                points.insert(
+                    1,
+                    {"ts": plateau_end, "kw": charge_kw, "l1": 0.0, "l2": 0.0, "l3": 0.0, "kwh": kwh, "st": "Charging"},
+                )
 
     raw_rfid = str(getattr(cs, "rfid", "") or "").strip()
     rfid = raw_rfid if (raw_rfid and raw_rfid != "00000000000000") else "-"
     sid = str(getattr(cs, "id", "")).strip() or None
     conn_id = int(getattr(cs, "connector_id", 1) or 1)
+    current_kw = (0.0 if idle_s >= MIN_IDLE_TAIL_SECONDS else charge_kw) if active else 0.0
 
     return {
         "key": f"{cp_id}:{conn_id}:cloud:{sid or start_iso}",
@@ -544,10 +719,12 @@ def _format_cloud_fallback_session(cp_id: str, cs: Any) -> dict[str, Any] | None
         "start_time": start_iso,
         "end_time": None if active else end_iso,
         "duration_seconds": duration_s,
+        "charging_duration_seconds": charging_duration_s,
+        "idle_seconds": idle_s,
         "kwh": kwh,
-        "current_kw": avg_kw if active else 0.0,
-        "peak_kw": avg_kw,
-        "avg_kw": avg_kw,
+        "current_kw": current_kw,
+        "peak_kw": charge_kw,
+        "avg_kw": charge_kw,
         "phases": 0,
         "points_count": 0,
         "points": points,

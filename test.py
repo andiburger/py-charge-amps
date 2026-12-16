@@ -2369,18 +2369,82 @@ class TestPowerTelemetryAndCurveEndpoint(unittest.TestCase):
                 start_time=session_start - timedelta(days=2),
                 end_time=session_start - timedelta(days=2) + timedelta(hours=2),
             ),
+            # Second RFID tag that ONLY ever charges overnight (14.7 kWh over 14h plugged-in time -> raw 1.05 kW)
+            ChargingSession(
+                id=498,
+                charge_point_id="CP-1",
+                connector_id=1,
+                user_id="u2",
+                rfid="AABBCCDD",
+                rfidDec="2",
+                rfidDecReverse="2",
+                organisationId=None,
+                session_type="ThreePhase",
+                total_consumption_kwh=14.7,
+                externalTransactionId=None,
+                externalId=None,
+                start_time=session_start - timedelta(days=3),
+                end_time=session_start - timedelta(days=3) + timedelta(hours=14),
+            ),
+            # Single-phase overnight session -> separates 3.7 kW charging block from 0 kW idle tail
+            ChargingSession(
+                id=497,
+                charge_point_id="CP-1",
+                connector_id=1,
+                user_id="u3",
+                rfid="11223344",
+                rfidDec="3",
+                rfidDecReverse="3",
+                organisationId=None,
+                session_type="SinglePhase",
+                total_consumption_kwh=7.4,
+                externalTransactionId=None,
+                externalId=None,
+                start_time=session_start - timedelta(days=4),
+                end_time=session_start - timedelta(days=4) + timedelta(hours=10),
+            ),
         ]
         merged = store.build_sessions_payload("CP-1", connector_id=1, cloud_sessions=cloud_sessions)
-        self.assertEqual(len(merged), 2)
+        self.assertEqual(len(merged), 4)
         self.assertTrue(merged[0]["has_telemetry"])
         self.assertTrue(merged[0]["has_phase_data"])
         self.assertEqual(merged[0]["rfid"], "9C8BE8DF")
         self.assertAlmostEqual(merged[0]["kwh"], 3.20)
         self.assertGreaterEqual(merged[0]["peak_kw"], 11.0)
 
+        # RFID 1 (22 kWh in 2h): uninterrupted 11.0 kW, no idle tail
         self.assertFalse(merged[1]["has_telemetry"])
+        self.assertAlmostEqual(merged[1]["peak_kw"], 11.0)
         self.assertAlmostEqual(merged[1]["avg_kw"], 11.0)
-        self.assertGreaterEqual(len(merged[1]["points"]), 2)
+        self.assertEqual(merged[1]["idle_seconds"], 0)
+
+        # RFID 2 (14.7 kWh over 14h overnight): MUST resolve to 11.0 kW active block + ~12h 40m 0 kW Standzeit (NEVER 1.05 kW!)
+        overnight_ev = merged[2]
+        self.assertEqual(overnight_ev["rfid"], "AABBCCDD")
+        self.assertAlmostEqual(overnight_ev["peak_kw"], 11.0)
+        self.assertAlmostEqual(overnight_ev["avg_kw"], 11.0)
+        self.assertLess(overnight_ev["charging_duration_seconds"], 5400)  # ~1h 20m active charging
+        self.assertGreater(overnight_ev["idle_seconds"], 40000)            # ~12h 40m 0 kW Standzeit
+        self.assertEqual(overnight_ev["points"][0]["kw"], 11.0)
+        self.assertEqual(overnight_ev["points"][-1]["kw"], 0.0)
+        self.assertEqual(overnight_ev["points"][-2]["st"], "SuspendedEV")
+
+        # SinglePhase overnight session: resolves to 3.7 kW active block (~2h) + ~8h 0 kW Standzeit
+        single_phase_ev = merged[3]
+        self.assertAlmostEqual(single_phase_ev["peak_kw"], 3.7)
+        self.assertGreater(single_phase_ev["idle_seconds"], 25000)
+
+        # Also verify brand-new empty telemetry store (before any live session recorded) resolves overnight 14.7 kWh / 14h to 11.0 kW
+        fresh_store = PowerTelemetryStore(os.path.join(self.tmpdir.name, "empty_telemetry.json"))
+        fresh_only_overnight = fresh_store.build_sessions_payload(
+            "CP-1",
+            connector_id=1,
+            cloud_sessions=[cloud_sessions[2]],
+            connector_max_kw={1: 11.04},
+        )
+        self.assertEqual(len(fresh_only_overnight), 1)
+        self.assertAlmostEqual(fresh_only_overnight[0]["peak_kw"], 11.0)
+        self.assertGreater(fresh_only_overnight[0]["idle_seconds"], 40000)
 
         # Downsampling preserves first, peak, and last points
         raw_pts = [{"ts": f"t{i}", "kw": 5.0 if i != 8 else 22.0} for i in range(30)]

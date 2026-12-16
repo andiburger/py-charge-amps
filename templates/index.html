@@ -1917,6 +1917,7 @@
             <div class="power-kpi-card">
               <div class="power-kpi-lbl" data-i18n="power_kpi_duration">{{ t['power_kpi_duration'] }}</div>
               <div id="powerKpiDurationVal" class="power-kpi-val">–</div>
+              <div id="powerKpiDurationSub" style="display:none; font-size:0.68rem; color:var(--text-muted); margin-top:0.1rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;"></div>
             </div>
           </div>
 
@@ -3430,6 +3431,7 @@
         document.getElementById("powerKpiAvgVal").textContent = "0,00 kW";
         document.getElementById("powerKpiEnergyVal").textContent = "0,000 kWh";
         document.getElementById("powerKpiDurationVal").textContent = "–";
+        document.getElementById("powerKpiDurationSub").style.display = "none";
         chartContainer.innerHTML = `
           <div class="empty-state" style="padding:2.1rem 1rem;">
             <strong>${escapeHtml(tr("power_empty_title"))}</strong>
@@ -3492,7 +3494,17 @@
       }
       document.getElementById("powerKpiAvgVal").textContent = `${formatNumber(sess.avg_kw, 2)} kW`;
       document.getElementById("powerKpiEnergyVal").textContent = `${formatNumber(sess.kwh, 3)} kWh`;
-      document.getElementById("powerKpiDurationVal").textContent = formatDurationCompact(sess.duration_seconds);
+      const activeDur = Number.isFinite(Number(sess.charging_duration_seconds))
+        ? Number(sess.charging_duration_seconds)
+        : Number(sess.duration_seconds || 0);
+      document.getElementById("powerKpiDurationVal").textContent = formatDurationCompact(activeDur);
+      const durSubEl = document.getElementById("powerKpiDurationSub");
+      if (Number(sess.idle_seconds || 0) >= 300) {
+        durSubEl.textContent = tr("power_plugged_sub", { time: formatDurationCompact(sess.duration_seconds) });
+        durSubEl.style.display = "block";
+      } else {
+        durSubEl.style.display = "none";
+      }
 
       // 4. Interactive SVG Power Chart
       renderPowerSvgChart(chartContainer, sess);
