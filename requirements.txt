@@ -1,6 +1,6 @@
 flask[async]==3.1.3
 XlsxWriter==3.3.5
-aiohttp==3.11.16
+aiohttp==3.14.5
 hypercorn==0.17.3
 PyJWT==2.10.1
 ciso8601==2.4.1
