@@ -2,7 +2,7 @@ from io import BytesIO
 import xlsxwriter
 from chargeampsdata import ChargingSession
 from utils.i18n import normalize_language, translate
-from utils.utils import parse_price_value, to_local_naive
+from utils.utils import parse_price_value, resolve_price_for_date, to_local_naive
 
 
 def _sanitize_spreadsheet_text(value: str | None) -> str:
@@ -41,6 +41,7 @@ class XlsxResult:
         kwh_price: float | str,
         lang: str = "de",
         rfid_aliases: dict[str, str] | None = None,
+        price_history: list[dict] | None = None,
     ) -> BytesIO:
         """
         Generates an xlsx file with the charging sessions data.
@@ -158,7 +159,8 @@ class XlsxResult:
             worksheet.write_number(
                 row, 4, float(csession.total_consumption_kwh or 0.0), kwh_format
             )
-            worksheet.write_number(row, 5, price_cents, cents_format)
+            row_price = resolve_price_for_date(csession.start_time, price_cents, price_history)
+            worksheet.write_number(row, 5, row_price, cents_format)
             excel_row = row + 1
             worksheet.write_formula(
                 row, 6, f"=E{excel_row}*F{excel_row}/100", euros

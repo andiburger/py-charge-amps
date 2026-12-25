@@ -65,6 +65,7 @@ from utils.utils import (
     get_or_create_encryption_key,
     parse_price_value,
     resolve_config_paths,
+    resolve_price_for_date,
     sanitize_filename_token,
     validate_base_url,
 )
@@ -574,8 +575,19 @@ async def index():
                 charge_point_id=request.form.get("charge_point_id"),
                 connector_id=request.form.get("connector_id"),
             )
+            raw_use_history = request.form.get("use_price_history")
+            use_history = (
+                True
+                if raw_use_history is None
+                else str(raw_use_history).strip().lower() not in ("0", "false", "no")
+            )
+            active_history = cfg.get_price_history() if use_history else None
             output = XlsxResult().gen_output_file(
-                sessions, price_kwh, lang=lang, rfid_aliases=cfg.get_rfid_aliases()
+                sessions,
+                price_kwh,
+                lang=lang,
+                rfid_aliases=cfg.get_rfid_aliases(),
+                price_history=active_history,
             )
             rfid_tok = sanitize_filename_token(rfid, fallback=translate("xlsx_filename_all", lang))
             dl_name = build_export_filename(
@@ -605,6 +617,7 @@ async def index():
         oidc=_safe_oidc_payload(oidc_cfg, include_admin_details=is_admin),
         mqtt=_safe_mqtt_payload(mqtt_cfg, include_admin_details=is_admin),
         price_kwh=saved_price,
+        price_history=cfg.get_price_history(),
         rfid_aliases=cfg.get_rfid_aliases(),
         default_base_url=DEFAULT_BASE_URL,
         current_lang=lang,
@@ -1138,6 +1151,8 @@ def api_get_config():
         "mqtt": _safe_mqtt_payload(mqtt_cfg),
         "pricing": {
             "price_kwh": price_kwh,
+            "effective_price_kwh": cfg.get_effective_price_kwh(),
+            "history": cfg.get_price_history(),
             "is_configured": price_kwh is not None,
         },
         "rfid_aliases": cfg.get_rfid_aliases(),
@@ -1364,6 +1379,7 @@ def api_save_rfid_alias():
     raw_alias = data.get("alias", "")
     try:
         aliases = cfg.save_rfid_alias(raw_rfid, raw_alias)
+        mqtt_bridge.trigger_sync(force_discovery=True)
         log.info("RFID alias updated (total aliases=%d)", len(aliases))
         return jsonify({
             "ok": True,
@@ -1402,6 +1418,46 @@ def api_save_price():
         })
     except ValueError:
         return jsonify({"ok": False, "error": translate("err_invalid_price", lang)}), 400
+
+
+@app.route("/api/config/price-history", methods=["POST"])
+def api_save_price_history():
+    data = _request_data()
+    cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg, data)
+    eff_date = str(data.get("effective_date") or "").strip()
+    raw_price = data.get("price_kwh")
+    try:
+        history = cfg.save_price_history_entry(eff_date, raw_price)
+        mqtt_bridge.trigger_sync()
+        log.info("Tariff history entry saved: %s", eff_date)
+        return jsonify({
+            "ok": True,
+            "price_history": history,
+            "effective_price_kwh": cfg.get_effective_price_kwh(),
+            "message": translate("ok_price_history_saved", lang),
+        })
+    except ValueError as exc:
+        err_key = "err_invalid_price_date" if "date" in str(exc).lower() else "err_invalid_price"
+        return jsonify({"ok": False, "error": translate(err_key, lang)}), 400
+
+
+@app.route("/api/config/price-history/<effective_date>", methods=["DELETE"])
+def api_delete_price_history(effective_date: str):
+    cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg)
+    try:
+        history = cfg.delete_price_history_entry(effective_date)
+        mqtt_bridge.trigger_sync()
+        log.info("Tariff history entry deleted: %s", effective_date)
+        return jsonify({
+            "ok": True,
+            "price_history": history,
+            "effective_price_kwh": cfg.get_effective_price_kwh(),
+            "message": translate("ok_price_history_deleted", lang),
+        })
+    except ValueError:
+        return jsonify({"ok": False, "error": translate("err_invalid_price_date", lang)}), 400
 
 
 @app.route("/api/config/connection", methods=["POST"])
@@ -1774,6 +1830,8 @@ async def api_sessions():
             charge_point_id=data.get("charge_point_id"),
             connector_id=data.get("connector_id"),
         )
+        price_history = cfg.get_price_history()
+        default_rate = cfg.get_price_kwh() or 0.0
         items = []
         total_kwh = 0.0
         for s in sessions:
@@ -1784,6 +1842,7 @@ async def api_sessions():
                 "connector_id": s.connector_id,
                 "rfid": s.rfid or "-",
                 "kwh": round(kwh, 3),
+                "price_kwh": round(resolve_price_for_date(s.start_time, default_rate, price_history), 4),
                 "start_time": s.start_time.isoformat() if s.start_time else None,
                 "end_time": s.end_time.isoformat() if s.end_time else None,
             })
@@ -1798,6 +1857,7 @@ async def api_sessions():
             "chargepoint": {"id": cp.id, "name": cp.name},
             "count": len(items),
             "total_kwh": round(total_kwh, 3),
+            "price_history": price_history,
             "sessions": items,
         })
     except LookupError as exc:
@@ -1833,6 +1893,20 @@ async def _run_export(fmt: str):
         except ValueError:
             return jsonify({"error": translate("err_invalid_price", lang)}), 400
 
+        raw_use_history = data.get("use_price_history")
+        use_history = (
+            raw_use_history
+            if isinstance(raw_use_history, bool)
+            else (
+                True
+                if raw_use_history is None
+                else str(raw_use_history).strip().lower() not in ("0", "false", "no")
+            )
+        )
+        active_history = cfg.get_price_history() if use_history else None
+        if price_kwh is None and active_history:
+            price_kwh = cfg.get_effective_price_kwh()
+
         if price_kwh is None or price_kwh < 0:
             return jsonify({"error": translate("err_invalid_price", lang)}), 400
 
@@ -1867,6 +1941,7 @@ async def _run_export(fmt: str):
                 period_end=end_dt,
                 station_name=cp.name or cp.id,
                 rfid_filter=(data.get("rfid") or "").strip() or None,
+                price_history=active_history,
             )
             return send_file(
                 output,
@@ -1877,7 +1952,11 @@ async def _run_export(fmt: str):
 
         if fmt == "csv":
             output = CsvResult().gen_output_file(
-                sessions, price_kwh, lang=lang, rfid_aliases=aliases
+                sessions,
+                price_kwh,
+                lang=lang,
+                rfid_aliases=aliases,
+                price_history=active_history,
             )
             return send_file(
                 output,
@@ -1887,7 +1966,11 @@ async def _run_export(fmt: str):
             )
 
         output = XlsxResult().gen_output_file(
-            sessions, price_kwh, lang=lang, rfid_aliases=aliases
+            sessions,
+            price_kwh,
+            lang=lang,
+            rfid_aliases=aliases,
+            price_history=active_history,
         )
         return send_file(
             output,

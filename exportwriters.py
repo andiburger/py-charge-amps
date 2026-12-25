@@ -6,7 +6,7 @@ from io import BytesIO, StringIO
 
 from chargeampsdata import ChargingSession
 from utils.i18n import normalize_language, translate
-from utils.utils import get_app_timezone, parse_price_value, to_local_naive
+from utils.utils import get_app_timezone, parse_price_value, resolve_price_for_date, to_local_naive
 from xlsxresultwriter import _sanitize_spreadsheet_text, format_rfid_with_alias
 
 
@@ -19,6 +19,7 @@ class CsvResult:
         kwh_price: float | str,
         lang: str = "de",
         rfid_aliases: dict[str, str] | None = None,
+        price_history: list[dict] | None = None,
     ) -> BytesIO:
         lang_code = normalize_language(lang)
         price_cents = parse_price_value(kwh_price)
@@ -41,10 +42,13 @@ class CsvResult:
 
         active_label = translate("status_active_session", lang_code)
         total_kwh = 0.0
+        total_cost = 0.0
         for idx, s in enumerate(charge_sessions, start=1):
             kwh = float(s.total_consumption_kwh or 0.0)
+            row_price = resolve_price_for_date(s.start_time, price_cents, price_history)
             total_kwh += kwh
-            cost_eur = (kwh * price_cents) / 100.0
+            cost_eur = (kwh * row_price) / 100.0
+            total_cost += cost_eur
             local_start = to_local_naive(s.start_time)
             local_end = to_local_naive(s.end_time)
             start_str = local_start.strftime("%Y-%m-%d %H:%M") if local_start else "-"
@@ -58,11 +62,10 @@ class CsvResult:
                 end_str,
                 display_rfid,
                 f"{kwh:.3f}",
-                f"{price_cents:.2f}",
+                f"{row_price:.2f}",
                 f"{cost_eur:.2f}",
             ])
 
-        total_cost = (total_kwh * price_cents) / 100.0
         writer.writerow([
             "",
             "",
@@ -107,18 +110,30 @@ class PdfResult:
         period_end: datetime | None = None,
         station_name: str | None = None,
         rfid_filter: str | None = None,
+        price_history: list[dict] | None = None,
     ) -> BytesIO:
         lang_code = normalize_language(lang)
         price_cents = parse_price_value(kwh_price)
         if price_cents is None or price_cents < 0:
             raise ValueError(translate("err_invalid_price", lang_code))
 
+        row_prices = [
+            resolve_price_for_date(s.start_time, price_cents, price_history)
+            for s in charge_sessions
+        ]
         total_kwh = sum(float(s.total_consumption_kwh or 0.0) for s in charge_sessions)
-        total_cost = (total_kwh * price_cents) / 100.0
+        total_cost = sum(
+            (float(s.total_consumption_kwh or 0.0) * p) / 100.0
+            for s, p in zip(charge_sessions, row_prices)
+        )
+        distinct_prices = sorted({round(p, 4) for p in row_prices}) if row_prices else [round(price_cents, 4)]
 
         # Split rows across pages
-        pages_rows: list[list[tuple[int, ChargingSession]]] = []
-        indexed = list(enumerate(charge_sessions, start=1))
+        pages_rows: list[list[tuple[int, ChargingSession, float]]] = []
+        indexed = [
+            (idx, sess, row_price)
+            for idx, (sess, row_price) in enumerate(zip(charge_sessions, row_prices), start=1)
+        ]
         if not indexed:
             pages_rows.append([])
         else:
@@ -143,7 +158,7 @@ class PdfResult:
                 total_count=len(charge_sessions),
                 total_kwh=total_kwh,
                 total_cost=total_cost,
-                price_cents=price_cents,
+                distinct_prices=distinct_prices,
                 lang_code=lang_code,
                 rfid_aliases=rfid_aliases,
                 period_start=period_start,
@@ -157,7 +172,7 @@ class PdfResult:
 
     def _render_page_stream(
         self,
-        rows_chunk: list[tuple[int, ChargingSession]],
+        rows_chunk: list[tuple[int, ChargingSession, float]],
         page_idx: int,
         total_pages: int,
         is_first: bool,
@@ -165,7 +180,7 @@ class PdfResult:
         total_count: int,
         total_kwh: float,
         total_cost: float,
-        price_cents: float,
+        distinct_prices: list[float],
         lang_code: str,
         rfid_aliases: dict[str, str] | None,
         period_start: datetime | None,
@@ -210,7 +225,17 @@ class PdfResult:
 
         if is_first:
             # Metadata line
-            meta_parts = [f"{translate('pdf_tariff', lang_code)}: {price_cents:.2f} ct/kWh ({price_cents/100:.4f} €/kWh)"]
+            if len(distinct_prices) > 1:
+                tariff_label = translate(
+                    "pdf_tariff_historic",
+                    lang_code,
+                    min=f"{distinct_prices[0]:.2f}",
+                    max=f"{distinct_prices[-1]:.2f}",
+                )
+            else:
+                single_rate = distinct_prices[0]
+                tariff_label = f"{translate('pdf_tariff', lang_code)}: {single_rate:.2f} ct/kWh ({single_rate/100:.4f} €/kWh)"
+            meta_parts = [tariff_label]
             if station_name:
                 meta_parts.append(f"{translate('pdf_station', lang_code)}: {station_name}")
             if rfid_filter and rfid_filter.lower() != "all":
@@ -267,12 +292,12 @@ class PdfResult:
             draw_text(m + 12, y - 18, translate("empty_no_results_title", lang_code), font="F1", size=9, rgb=(0.4, 0.45, 0.52))
             y -= 28
         else:
-            for idx, sess in rows_chunk:
+            for idx, sess, row_price in rows_chunk:
                 bg = (0.980, 0.986, 0.992) if idx % 2 == 0 else (1.0, 1.0, 1.0)
                 draw_rect(m, y - row_h, content_w, row_h, rgb_fill=bg, rgb_stroke=(0.91, 0.93, 0.96))
 
                 kwh = float(sess.total_consumption_kwh or 0.0)
-                cost = (kwh * price_cents) / 100.0
+                cost = (kwh * row_price) / 100.0
                 local_start = to_local_naive(sess.start_time)
                 local_end = to_local_naive(sess.end_time)
                 start_s = local_start.strftime("%Y-%m-%d %H:%M") if local_start else "-"
@@ -285,7 +310,7 @@ class PdfResult:
                     end_s,
                     rfid_s,
                     f"{kwh:.3f}",
-                    f"{price_cents:.2f}",
+                    f"{row_price:.2f}",
                     f"{cost:.2f} €",
                 ]
                 for c_i, (cx, val) in enumerate(zip(col_x, vals)):

@@ -79,6 +79,7 @@ from utils.mqtt_ha import (
     ChargeAmpsMqttBridge,
     DIMMER_TO_BRIGHTNESS,
     build_discovery_messages,
+    build_rfid_month_payloads,
     build_state_payloads,
     test_mqtt_connection,
 )
@@ -104,6 +105,7 @@ from utils.utils import (
     get_or_create_encryption_key,
     parse_price_value,
     resolve_config_paths,
+    resolve_price_for_date,
     sanitize_filename_token,
     to_local_naive,
     validate_base_url,
@@ -3442,6 +3444,412 @@ class TestMqttHomeAssistantIntegration(unittest.TestCase):
         viewer_html = viewer.get("/").get_data(as_text=True)
         self.assertNotIn("mqtt-secret.internal.lan", viewer_html)
         self.assertNotIn('id="connPaneMqtt"', viewer_html)
+
+
+class TestTariffHistoryAndRfidMqttSensors(unittest.TestCase):
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.env_file = os.path.join(self.tmpdir.name, ".env")
+        self.cfg_file = os.path.join(self.tmpdir.name, "cfg.ini")
+        self.users_file = os.path.join(self.tmpdir.name, "users.json")
+        self.telemetry_file = os.path.join(self.tmpdir.name, "power_telemetry.json")
+        self.env_patcher = patch.dict(
+            os.environ,
+            {
+                "ENV_PATH": self.env_file,
+                "CFG_PATH": self.cfg_file,
+                "USERS_PATH": self.users_file,
+                "TELEMETRY_PATH": self.telemetry_file,
+                "TZ": "Europe/Berlin",
+            },
+        )
+        self.env_patcher.start()
+        os.environ.pop("EMAIL_ENCRYPTION_KEY", None)
+        flask_app.login_limiter._failures.clear()
+        flask_app.app.config["TESTING"] = True
+        self.client = flask_app.app.test_client()
+        self.client.post(
+            "/api/auth/setup",
+            json={"username": "admin", "password": "AdminPassword123!"},
+        )
+
+    def tearDown(self):
+        self.env_patcher.stop()
+        self.tmpdir.cleanup()
+
+    def test_resolve_price_for_date_and_cfg_history_crud(self):
+        history = [
+            {"effective_date": "2025-01-01", "price_kwh": 32.0},
+            {"effective_date": "2025-07-01", "price_kwh": 26.5},
+        ]
+        # Empty history falls back to default
+        self.assertEqual(resolve_price_for_date("2025-06-15", 30.0, []), 30.0)
+        # Before earliest history falls back to default
+        self.assertEqual(resolve_price_for_date("2024-12-31", 30.0, history), 30.0)
+        # UTC midnight boundary: 2025-06-30 22:30 UTC is 2025-07-01 00:30 CEST in Europe/Berlin
+        self.assertEqual(
+            resolve_price_for_date(datetime(2025, 6, 30, 22, 30, tzinfo=timezone.utc), 30.0, history),
+            26.5,
+        )
+        self.assertEqual(
+            resolve_price_for_date(datetime(2025, 6, 30, 21, 30, tzinfo=timezone.utc), 30.0, history),
+            32.0,
+        )
+        self.assertEqual(resolve_price_for_date("2025-07-01", 30.0, history), 26.5)
+
+        cfg = ChargeAmpsCfgParser(self.cfg_file)
+        self.assertEqual(cfg.get_price_history(), [])
+        self.assertIsNone(cfg.get_effective_price_kwh(datetime(2025, 7, 5, tzinfo=timezone.utc)))
+
+        saved = cfg.save_price_history_entry("2025-07-01", "26,5")
+        self.assertEqual(saved, [{"effective_date": "2025-07-01", "price_kwh": 26.5}])
+        cfg.save_price_history_entry("2025-01-01", 32)
+        sorted_hist = cfg.get_price_history()
+        self.assertEqual([h["effective_date"] for h in sorted_hist], ["2025-01-01", "2025-07-01"])
+        self.assertEqual(cfg.get_effective_price_kwh(datetime(2025, 8, 1, tzinfo=timezone.utc)), 26.5)
+
+        with self.assertRaises(ValueError):
+            cfg.save_price_history_entry("2025-13-01", 30.0)
+        with self.assertRaises(ValueError):
+            cfg.save_price_history_entry("01.07.2025", 30.0)
+        with self.assertRaises(ValueError):
+            cfg.save_price_history_entry("2025-08-01", -2.0)
+
+        after_del = cfg.delete_price_history_entry("2025-07-01")
+        self.assertEqual(len(after_del), 1)
+        self.assertEqual(after_del[0]["effective_date"], "2025-01-01")
+
+    def test_exports_and_api_apply_tariff_history(self):
+        sessions = [
+            ChargingSession(
+                id=1,
+                charge_point_id="CP1",
+                connector_id=1,
+                user_id="U1",
+                rfid="9C8BE8DF",
+                rfidDec="1",
+                rfidDecReverse="1",
+                organisationId=None,
+                session_type="RFID",
+                total_consumption_kwh=10.0,
+                externalTransactionId=None,
+                externalId=None,
+                start_time=datetime(2025, 6, 10, 8, 0, tzinfo=timezone.utc),
+                end_time=datetime(2025, 6, 10, 9, 0, tzinfo=timezone.utc),
+            ),
+            ChargingSession(
+                id=2,
+                charge_point_id="CP1",
+                connector_id=1,
+                user_id="U1",
+                rfid="9C8BE8DF",
+                rfidDec="1",
+                rfidDecReverse="1",
+                organisationId=None,
+                session_type="RFID",
+                total_consumption_kwh=20.0,
+                externalTransactionId=None,
+                externalId=None,
+                start_time=datetime(2025, 7, 10, 8, 0, tzinfo=timezone.utc),
+                end_time=datetime(2025, 7, 10, 10, 0, tzinfo=timezone.utc),
+            ),
+        ]
+        history = [
+            {"effective_date": "2025-01-01", "price_kwh": 30.0},
+            {"effective_date": "2025-07-01", "price_kwh": 25.0},
+        ]
+        # Total = 10*0.30 + 20*0.25 = 3.00 + 5.00 = 8.00 EUR
+        csv_text = CsvResult().gen_output_file(
+            sessions, 40.0, lang="de", price_history=history
+        ).getvalue().decode("utf-8")
+        self.assertIn("30.00;3.00", csv_text)
+        self.assertIn("25.00;5.00", csv_text)
+        self.assertIn("30.000;;8.00", csv_text)
+
+        xlsx_io = XlsxResult().gen_output_file(
+            sessions, 40.0, lang="en", price_history=history
+        )
+        with zipfile.ZipFile(xlsx_io, "r") as zf:
+            sheet_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        self.assertIn("<v>30</v>", sheet_xml)
+        self.assertIn("<v>25</v>", sheet_xml)
+
+        pdf_raw = PdfResult().gen_output_file(
+            sessions, 40.0, lang="de", price_history=history
+        ).getvalue()
+        self.assertIn(b"Tarifhistorie \\(25.00", pdf_raw)
+        self.assertIn(b"8.00 ", pdf_raw)
+
+        # Admin API CRUD + RBAC
+        self.assertEqual(
+            self.client.post("/api/config/price-history", json={"effective_date": "bad", "price_kwh": "30"}).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post("/api/config/price-history", json={"effective_date": "2025-01-01", "price_kwh": "-1"}).status_code,
+            400,
+        )
+        with patch.object(flask_app.mqtt_bridge, "trigger_sync") as mock_wake:
+            r_add1 = self.client.post(
+                "/api/config/price-history",
+                json={"effective_date": "2025-01-01", "price_kwh": "30,0"},
+            )
+            r_add2 = self.client.post(
+                "/api/config/price-history",
+                json={"effective_date": "2025-07-01", "price_kwh": "25.0"},
+            )
+            self.assertEqual(r_add1.status_code, 200)
+            self.assertEqual(r_add2.status_code, 200)
+            self.assertEqual(len(r_add2.get_json()["price_history"]), 2)
+            self.assertEqual(mock_wake.call_count, 2)
+
+            r_del = self.client.delete("/api/config/price-history/2025-07-01")
+            self.assertEqual(r_del.status_code, 200)
+            self.assertEqual(len(r_del.get_json()["price_history"]), 1)
+            self.assertEqual(mock_wake.call_count, 3)
+
+        self.assertEqual(self.client.delete("/api/config/price-history/not-a-date").status_code, 400)
+        cfg_api = self.client.get("/api/config").get_json()
+        self.assertEqual(len(cfg_api["pricing"]["history"]), 1)
+
+        # Viewer gets 403 on tariff history mutations
+        self.client.post("/api/users", json={"username": "viewer", "password": "ViewerPassword1!", "role": "user"})
+        viewer = flask_app.app.test_client()
+        viewer.post("/api/auth/login", json={"username": "viewer", "password": "ViewerPassword1!"})
+        self.assertEqual(
+            viewer.post("/api/config/price-history", json={"effective_date": "2025-08-01", "price_kwh": "20"}).status_code,
+            403,
+        )
+        self.assertEqual(viewer.delete("/api/config/price-history/2025-01-01").status_code, 403)
+
+    def test_mqtt_offline_session_kwh_guard_rfid_last_session_and_monthly_sensors(self):
+        cp = ChargePoint(
+            id="CA-HALO",
+            name="Zuhause",
+            password="x",
+            type="Halo",
+            is_loadbalanced=False,
+            firmware_version="v120",
+            hardware_version="rev3",
+            connectors=[ChargePointConnector("CA-HALO", 1, "Charger")],
+            owner_read_only=False,
+            ocpp_version=None,
+        )
+        prev_c1 = {
+            1: {
+                "session_kwh": 40.82,
+                "session_id": "555",
+                "start_time": "2026-12-24T18:00:00+00:00",
+                "is_charging": "OFF",
+            }
+        }
+        # 1. Offline station with empty connector_statuses -> keeps 40.82 (NO 0.0 spike!)
+        offline_status = ChargePointStatus(id="CA-HALO", status="Offline", connector_statuses=[])
+        _, conn_off = build_state_payloads(
+            cp=cp,
+            cp_status=offline_status,
+            cp_settings=None,
+            connector_settings_map={},
+            override_map={},
+            schedules=[],
+            price_kwh=30.0,
+            previous_connector_states=prev_c1,
+        )
+        self.assertAlmostEqual(conn_off[1]["session_kwh"], 40.82)
+
+        # 2. Available with same session_id and 0.0 kWh -> keeps 40.82
+        avail_zero = ChargePointStatus(
+            id="CA-HALO",
+            status="Online",
+            connector_statuses=[
+                ChargePointConnectorStatus(
+                    charge_point_id="CA-HALO",
+                    connector_id=1,
+                    total_consumption_kwh=0.0,
+                    status="Available",
+                    measurements=None,
+                    session_id=555,
+                    start_time=datetime(2026, 12, 24, 18, 0, tzinfo=timezone.utc),
+                )
+            ],
+        )
+        _, conn_av = build_state_payloads(
+            cp=cp,
+            cp_status=avail_zero,
+            cp_settings=None,
+            connector_settings_map={},
+            override_map={},
+            schedules=[],
+            price_kwh=30.0,
+            previous_connector_states=prev_c1,
+        )
+        self.assertAlmostEqual(conn_av[1]["session_kwh"], 40.82)
+
+        # 3. Genuine new charging session (new session_id + Charging + 0.0 kWh) -> resets cleanly to 0.0!
+        new_sess_status = ChargePointStatus(
+            id="CA-HALO",
+            status="Online",
+            connector_statuses=[
+                ChargePointConnectorStatus(
+                    charge_point_id="CA-HALO",
+                    connector_id=1,
+                    total_consumption_kwh=0.0,
+                    status="Charging",
+                    measurements=[ChargePointMeasurement(phase="L1", current=16.0, voltage=230.0)],
+                    session_id=556,
+                    start_time=datetime(2026, 12, 25, 16, 0, tzinfo=timezone.utc),
+                )
+            ],
+        )
+        aliases = {"9C8BE8DF": "Dienstwagen", "AABB1122": "Privat"}
+        history = [
+            {"effective_date": "2026-12-01", "price_kwh": 30.0},
+            {"effective_date": "2026-12-20", "price_kwh": 25.0},
+        ]
+        cloud_sessions = [
+            # Prior month session (excluded from month_kwh)
+            ChargingSession(
+                id=500, charge_point_id="CA-HALO", connector_id=1, user_id="U1",
+                rfid="9C8BE8DF", rfidDec="1", rfidDecReverse="1", organisationId=None,
+                session_type="RFID", total_consumption_kwh=50.0,
+                externalTransactionId=None, externalId=None,
+                start_time=datetime(2026, 11, 20, 10, 0, tzinfo=timezone.utc),
+                end_time=datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc),
+            ),
+            # Current month session @ 30 ct
+            ChargingSession(
+                id=554, charge_point_id="CA-HALO", connector_id=1, user_id="U1",
+                rfid="9C8BE8DF", rfidDec="1", rfidDecReverse="1", organisationId=None,
+                session_type="RFID", total_consumption_kwh=20.0,
+                externalTransactionId=None, externalId=None,
+                start_time=datetime(2026, 12, 10, 8, 0, tzinfo=timezone.utc),
+                end_time=datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc),
+            ),
+            # Latest completed session @ 25 ct (2h 30m = 150 min)
+            ChargingSession(
+                id=555, charge_point_id="CA-HALO", connector_id=1, user_id="U1",
+                rfid="9C8BE8DF", rfidDec="1", rfidDecReverse="1", organisationId=None,
+                session_type="RFID", total_consumption_kwh=40.82,
+                externalTransactionId=None, externalId=None,
+                start_time=datetime(2026, 12, 24, 18, 0, tzinfo=timezone.utc),
+                end_time=datetime(2026, 12, 24, 20, 30, tzinfo=timezone.utc),
+            ),
+            # Active ongoing session
+            ChargingSession(
+                id=556, charge_point_id="CA-HALO", connector_id=1, user_id="U1",
+                rfid="AABB1122", rfidDec="2", rfidDecReverse="2", organisationId=None,
+                session_type="RFID", total_consumption_kwh=5.0,
+                externalTransactionId=None, externalId=None,
+                start_time=datetime(2026, 12, 25, 16, 0, tzinfo=timezone.utc),
+                end_time=None,
+            ),
+        ]
+
+        _, conn_new = build_state_payloads(
+            cp=cp,
+            cp_status=new_sess_status,
+            cp_settings=None,
+            connector_settings_map={},
+            override_map={},
+            schedules=[],
+            price_kwh=30.0,
+            price_history=history,
+            cloud_sessions=cloud_sessions,
+            rfid_aliases=aliases,
+            previous_connector_states=prev_c1,
+        )
+        c1 = conn_new[1]
+        self.assertEqual(c1["session_kwh"], 0.0)
+        self.assertEqual(c1["active_rfid"], "Privat")
+        self.assertEqual(c1["last_session_rfid"], "Dienstwagen")
+        self.assertAlmostEqual(c1["last_session_kwh"], 40.82)
+        self.assertAlmostEqual(c1["last_session_cost_eur"], 10.21)  # 40.82 * 0.25 = 10.205 -> 10.21
+        self.assertEqual(c1["last_session_duration_min"], 150)
+        self.assertEqual(c1["last_session_end"], "2026-12-24T20:30:00+00:00")
+
+        # Per-RFID monthly aggregation (no double counting of session 556!)
+        rfid_entries, rfid_states = build_rfid_month_payloads(
+            cloud_sessions=cloud_sessions,
+            rfid_aliases=aliases,
+            price_kwh=30.0,
+            price_history=history,
+            connector_states=conn_new,
+            now_local=datetime(2026, 12, 25, 16, 30),
+        )
+        self.assertEqual(rfid_entries, [("9C8BE8DF", "Dienstwagen"), ("AABB1122", "Privat")])
+        dw = rfid_states["9c8be8df"]
+        self.assertAlmostEqual(dw["month_kwh"], 60.82)  # 20.0 + 40.82 (Nov 50.0 excluded)
+        self.assertAlmostEqual(dw["month_cost_eur"], 16.20, places=2)  # round(20*0.30 + 40.82*0.25, 2) = round(16.205, 2)
+        self.assertEqual(dw["month_sessions"], 2)
+        priv = rfid_states["aabb1122"]
+        self.assertAlmostEqual(priv["month_kwh"], 5.0)
+        self.assertEqual(priv["month_sessions"], 1)
+
+        # Discovery includes all new active RFID, last-session, and per-RFID monthly sensors
+        msgs = dict(build_discovery_messages(cp=cp, rfid_entries=rfid_entries))
+        for oid in (
+            "homeassistant/sensor/chargeamps_ca-halo/c1_active_rfid/config",
+            "homeassistant/sensor/chargeamps_ca-halo/c1_last_session_rfid/config",
+            "homeassistant/sensor/chargeamps_ca-halo/c1_last_session_energy/config",
+            "homeassistant/sensor/chargeamps_ca-halo/c1_last_session_cost/config",
+            "homeassistant/sensor/chargeamps_ca-halo/c1_last_session_duration/config",
+            "homeassistant/sensor/chargeamps_ca-halo/c1_last_session_end/config",
+            "homeassistant/sensor/chargeamps_ca-halo/rfid_9c8be8df_month_energy/config",
+            "homeassistant/sensor/chargeamps_ca-halo/rfid_9c8be8df_month_cost/config",
+            "homeassistant/sensor/chargeamps_ca-halo/rfid_9c8be8df_month_sessions/config",
+        ):
+            self.assertIn(oid, msgs)
+        self.assertEqual(
+            msgs["homeassistant/sensor/chargeamps_ca-halo/rfid_9c8be8df_month_energy/config"]["state_class"],
+            "total_increasing",
+        )
+        self.assertEqual(
+            msgs["homeassistant/sensor/chargeamps_ca-halo/rfid_9c8be8df_month_cost/config"]["state_class"],
+            "total",
+        )
+
+        # Smart session fetching inside ChargeAmpsMqttBridge caches sessions for 300s
+        cfg = ChargeAmpsCfgParser(self.cfg_file)
+        key = flask_app.get_or_create_encryption_key(self.env_file)
+        cfg.save_connection_config("ev@example.com", "pw", "api-1234", "https://eapi.charge.space", key=key)
+        cfg.save_price_kwh("30")
+        cfg.save_rfid_alias("9C8BE8DF", "Dienstwagen")
+
+        api_inst = MagicMock()
+        api_inst.__aenter__ = AsyncMock(return_value=api_inst)
+        api_inst.__aexit__ = AsyncMock(return_value=None)
+        api_inst.get_chargepoints = AsyncMock(return_value=[cp])
+        api_inst.get_chargepoint_status = AsyncMock(return_value=new_sess_status)
+        api_inst.get_chargepoint_settings = AsyncMock(return_value=None)
+        api_inst.get_chargepoint_connector_settings = AsyncMock(return_value=None)
+        api_inst.get_chargepoint_override_statuses = AsyncMock(return_value=[])
+        api_inst.get_chargepoint_schedules = AsyncMock(return_value=[])
+        api_inst.get_chargingsessions = AsyncMock(return_value=cloud_sessions)
+
+        bridge = ChargeAmpsMqttBridge(
+            flask_app._get_cfg,
+            flask_app.get_or_create_encryption_key,
+            flask_app._get_telemetry_store,
+            MagicMock(return_value=api_inst),
+        )
+        pub_log: list[tuple[str, str, bool]] = []
+        asyncio.run(bridge.poll_and_publish_once(mqtt_publish_fn=lambda t, p, r=False: pub_log.append((t, p, r))))
+        self.assertEqual(api_inst.get_chargingsessions.await_count, 1)
+        self.assertTrue(any(t == "chargeamps/ca-halo/rfid/9c8be8df/state" for t, _, _ in pub_log))
+
+        # Second poll with unchanged session marker skips redundant get_chargingsessions call
+        asyncio.run(bridge.poll_and_publish_once(mqtt_publish_fn=lambda t, p, r=False: pub_log.append((t, p, r))))
+        self.assertEqual(api_inst.get_chargingsessions.await_count, 1)
+
+        # force_discovery triggers immediate refresh
+        asyncio.run(
+            bridge.poll_and_publish_once(
+                mqtt_publish_fn=lambda t, p, r=False: pub_log.append((t, p, r)),
+                force_discovery=True,
+            )
+        )
+        self.assertEqual(api_inst.get_chargingsessions.await_count, 2)
 
 
 if __name__ == "__main__":

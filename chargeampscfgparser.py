@@ -1,4 +1,5 @@
 import configparser
+from datetime import datetime, timezone
 from io import StringIO
 import os
 import re
@@ -12,11 +13,14 @@ from utils.utils import (
     get_or_create_encryption_key,
     parse_price_value,
     resolve_config_paths,
+    resolve_price_for_date,
+    to_local_naive,
 )
 
 DEFAULT_BASE_URL = "https://eapi.charge.space"
 log = get_logger("config")
 RFID_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+PRICE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _CFG_LOCK = threading.RLock()
 
 
@@ -179,6 +183,79 @@ class ChargeAmpsCfgParser:
 
         self._write()
         return parsed
+
+    def get_price_history(self) -> list[dict]:
+        """Return historical tariff entries sorted ascending by `effective_date` (`YYYY-MM-DD`)."""
+        if not self.__config.has_section("PRICE_HISTORY"):
+            return []
+        entries: list[dict] = []
+        for raw_date, raw_price in self.__config.items("PRICE_HISTORY"):
+            eff_date = (raw_date or "").strip()
+            if not PRICE_DATE_RE.match(eff_date):
+                continue
+            try:
+                datetime.strptime(eff_date, "%Y-%m-%d")
+                parsed = parse_price_value(raw_price)
+                if parsed is None or parsed < 0:
+                    continue
+            except ValueError:
+                continue
+            entries.append({"effective_date": eff_date, "price_kwh": parsed})
+        entries.sort(key=lambda item: item["effective_date"])
+        return entries
+
+    def save_price_history_entry(self, effective_date: str, price_kwh: str | float | int) -> list[dict]:
+        """Add or update a tariff entry effective from `YYYY-MM-DD` (ct/kWh)."""
+        eff_date = (effective_date or "").strip()
+        if not PRICE_DATE_RE.match(eff_date):
+            raise ValueError("Invalid tariff effective date.")
+        try:
+            datetime.strptime(eff_date, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError("Invalid tariff effective date.") from exc
+
+        parsed = parse_price_value(price_kwh)
+        if parsed is None or parsed < 0:
+            raise ValueError("Invalid electricity price.")
+
+        if not self.__config.has_section("PRICE_HISTORY"):
+            self.__config.add_section("PRICE_HISTORY")
+        formatted = f"{parsed:.4f}".rstrip("0").rstrip(".")
+        self.__config.set("PRICE_HISTORY", eff_date, formatted)
+        self._write()
+        return self.get_price_history()
+
+    def delete_price_history_entry(self, effective_date: str) -> list[dict]:
+        """Delete a tariff history entry for `YYYY-MM-DD` if present."""
+        eff_date = (effective_date or "").strip()
+        if not PRICE_DATE_RE.match(eff_date):
+            raise ValueError("Invalid tariff effective date.")
+        try:
+            datetime.strptime(eff_date, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError("Invalid tariff effective date.") from exc
+
+        if self.__config.has_section("PRICE_HISTORY") and self.__config.has_option("PRICE_HISTORY", eff_date):
+            self.__config.remove_option("PRICE_HISTORY", eff_date)
+            self._write()
+        return self.get_price_history()
+
+    def get_effective_price_kwh(self, dt: datetime | None = None) -> float | None:
+        """Return effective electricity price (ct/kWh) for `dt` (defaults to now), using history then fallback."""
+        default_price = self.get_price_kwh()
+        history = self.get_price_history()
+        ref_dt = dt or datetime.now(timezone.utc)
+        if not history:
+            return default_price
+        if default_price is not None:
+            return resolve_price_for_date(ref_dt, default_price, history)
+
+        target_date = to_local_naive(ref_dt).date().isoformat()
+        matched: float | None = None
+        for entry in history:
+            if entry["effective_date"] <= target_date:
+                matched = float(entry["price_kwh"])
+        return matched
 
     def get_language(self) -> str | None:
         """Return persisted UI language code if explicitly saved, otherwise None."""

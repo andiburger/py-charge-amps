@@ -1,5 +1,5 @@
 from dataclasses import field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import ipaddress
 import math
 import os
@@ -156,6 +156,53 @@ def parse_price_value(raw_value: str | float | int | None) -> float | None:
     if not math.isfinite(parsed) or parsed > MAX_PRICE_CENTS:
         raise ValueError("Price out of valid finite range.")
     return parsed
+
+
+def resolve_price_for_date(
+    dt_or_date: datetime | date | str | None,
+    default_price: float,
+    price_history: list[dict] | None = None,
+) -> float:
+    """Resolve the active tariff (ct/kWh) for a local calendar date from sorted `price_history`."""
+    if not price_history:
+        return float(default_price)
+
+    target_date: str
+    if isinstance(dt_or_date, datetime):
+        local_dt = to_local_naive(dt_or_date)
+        target_date = local_dt.date().isoformat() if local_dt is not None else datetime.now(get_app_timezone()).date().isoformat()
+    elif isinstance(dt_or_date, date):
+        target_date = dt_or_date.isoformat()
+    elif isinstance(dt_or_date, str) and dt_or_date.strip():
+        raw = dt_or_date.strip()
+        parsed_dt = None
+        try:
+            parsed_dt = parse_datetime(raw)
+        except ValueError:
+            parsed_dt = None
+        if parsed_dt is not None:
+            target_date = to_local_naive(parsed_dt).date().isoformat()
+        elif re.match(r"^\d{4}-\d{2}-\d{2}", raw):
+            target_date = raw[:10]
+        else:
+            target_date = datetime.now(get_app_timezone()).date().isoformat()
+    else:
+        target_date = datetime.now(get_app_timezone()).date().isoformat()
+
+    matched_price: float | None = None
+    matched_date = ""
+    for entry in price_history:
+        eff_date = str(entry.get("effective_date") or "").strip()
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", eff_date):
+            continue
+        if eff_date <= target_date and eff_date >= matched_date:
+            raw_p = entry.get("price_kwh")
+            if raw_p is None:
+                continue
+            matched_date = eff_date
+            matched_price = float(raw_p)
+
+    return matched_price if matched_price is not None else float(default_price)
 
 
 def validate_base_url(

@@ -9,7 +9,7 @@ override, reboot) using Home Assistant MQTT Discovery.
 
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
@@ -28,9 +28,12 @@ from chargeampsdata import (
     StartAuth,
 )
 from utils.logging_setup import get_logger
+from utils.utils import get_app_timezone, resolve_price_for_date, to_local_naive
 
 log = get_logger("mqtt_ha")
 
+_UNUSED_RFID_SLOT = "00000000000000"
+SESSIONS_REFRESH_INTERVAL_S = 300.0
 DIMMER_VALUES = ("Off", "Low", "Medium", "High")
 DIMMER_TO_BRIGHTNESS = {"Off": 0, "Low": 1, "Medium": 2, "High": 3}
 BRIGHTNESS_TO_DIMMER = {0: "Off", 1: "Low", 2: "Medium", 3: "High"}
@@ -91,6 +94,41 @@ def _iso_utc(dt: datetime | None) -> str | None:
     return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
+def _format_rfid_label(raw_rfid: str | None, aliases: dict[str, str] | None = None) -> str | None:
+    cleaned = str(raw_rfid or "").strip()
+    if not cleaned or cleaned in ("-", _UNUSED_RFID_SLOT):
+        return None
+    upper = cleaned.upper()
+    if aliases:
+        alias = aliases.get(upper)
+        if alias:
+            return str(alias).strip()
+    return upper
+
+
+def _session_start_ts(sess: Any) -> float:
+    st = getattr(sess, "start_time", None)
+    if st is None:
+        return 0.0
+    if st.tzinfo is None:
+        st = st.replace(tzinfo=timezone.utc)
+    return st.timestamp()
+
+
+def _resolve_effective_rate(
+    dt: datetime | None,
+    price_kwh: float | None,
+    price_history: list[dict] | None,
+) -> float | None:
+    if price_kwh is not None:
+        return resolve_price_for_date(dt, float(price_kwh), price_history)
+    if price_history:
+        sentinel = -1.0
+        resolved = resolve_price_for_date(dt, sentinel, price_history)
+        return resolved if resolved >= 0 else None
+    return None
+
+
 def build_discovery_messages(
     cp: Any,
     cp_settings: Any | None = None,
@@ -98,6 +136,7 @@ def build_discovery_messages(
     base_topic: str = "chargeamps",
     discovery_prefix: str = "homeassistant",
     has_price: bool = True,
+    rfid_entries: list[tuple[str, str]] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     """Build Home Assistant MQTT Discovery `(topic, payload)` pairs for a ChargePoint."""
     cp_id = str(getattr(cp, "id", ""))
@@ -512,6 +551,92 @@ def build_discovery_messages(
         })
         _add("button", f"{c_prefix}_schedule_override", p)
 
+        # Active RFID & Last Session sensors
+        p = _base_cfg(f"{c_prefix}_active_rfid", f"{c_label} Active RFID", c_state_topic)
+        p.update({
+            "icon": "mdi:card-account-details-outline",
+            "value_template": "{{ value_json.active_rfid }}",
+        })
+        _add("sensor", f"{c_prefix}_active_rfid", p)
+
+        p = _base_cfg(f"{c_prefix}_last_session_rfid", f"{c_label} Last Session RFID", c_state_topic)
+        p.update({
+            "icon": "mdi:card-account-details",
+            "value_template": "{{ value_json.last_session_rfid }}",
+        })
+        _add("sensor", f"{c_prefix}_last_session_rfid", p)
+
+        p = _base_cfg(f"{c_prefix}_last_session_energy", f"{c_label} Last Session Energy", c_state_topic)
+        p.update({
+            "unit_of_measurement": "kWh",
+            "device_class": "energy",
+            "suggested_display_precision": 3,
+            "value_template": "{{ value_json.last_session_kwh }}",
+        })
+        _add("sensor", f"{c_prefix}_last_session_energy", p)
+
+        if has_price:
+            p = _base_cfg(f"{c_prefix}_last_session_cost", f"{c_label} Last Session Cost", c_state_topic)
+            p.update({
+                "unit_of_measurement": "EUR",
+                "device_class": "monetary",
+                "suggested_display_precision": 2,
+                "value_template": "{{ value_json.last_session_cost_eur }}",
+            })
+            _add("sensor", f"{c_prefix}_last_session_cost", p)
+
+        p = _base_cfg(f"{c_prefix}_last_session_duration", f"{c_label} Last Session Duration", c_state_topic)
+        p.update({
+            "unit_of_measurement": "min",
+            "device_class": "duration",
+            "suggested_display_precision": 0,
+            "value_template": "{{ value_json.last_session_duration_min }}",
+        })
+        _add("sensor", f"{c_prefix}_last_session_duration", p)
+
+        p = _base_cfg(f"{c_prefix}_last_session_end", f"{c_label} Last Session End", c_state_topic)
+        p.update({
+            "device_class": "timestamp",
+            "value_template": "{{ value_json.last_session_end }}",
+        })
+        _add("sensor", f"{c_prefix}_last_session_end", p)
+
+    # --- Per-RFID monthly sensors ---
+    for tag_upper, label in rfid_entries or []:
+        rfid_slug = _sanitize_id(tag_upper)
+        r_state_topic = f"{clean_base}/{cp_slug}/rfid/{rfid_slug}/state"
+
+        p = _base_cfg(f"rfid_{rfid_slug}_month_energy", f"RFID {label} Month Energy", r_state_topic)
+        p.update({
+            "unit_of_measurement": "kWh",
+            "device_class": "energy",
+            "state_class": "total_increasing",
+            "suggested_display_precision": 3,
+            "icon": "mdi:ev-station",
+            "value_template": "{{ value_json.month_kwh }}",
+        })
+        _add("sensor", f"rfid_{rfid_slug}_month_energy", p)
+
+        if has_price:
+            p = _base_cfg(f"rfid_{rfid_slug}_month_cost", f"RFID {label} Month Cost", r_state_topic)
+            p.update({
+                "unit_of_measurement": "EUR",
+                "device_class": "monetary",
+                "state_class": "total",
+                "suggested_display_precision": 2,
+                "icon": "mdi:currency-eur",
+                "value_template": "{{ value_json.month_cost_eur }}",
+            })
+            _add("sensor", f"rfid_{rfid_slug}_month_cost", p)
+
+        p = _base_cfg(f"rfid_{rfid_slug}_month_sessions", f"RFID {label} Month Sessions", r_state_topic)
+        p.update({
+            "state_class": "measurement",
+            "icon": "mdi:counter",
+            "value_template": "{{ value_json.month_sessions }}",
+        })
+        _add("sensor", f"rfid_{rfid_slug}_month_sessions", p)
+
     return msgs
 
 
@@ -523,14 +648,23 @@ def build_state_payloads(
     override_map: dict[int, bool] | None,
     schedules: list[Any] | None,
     price_kwh: float | None,
+    price_history: list[dict] | None = None,
+    cloud_sessions: list[Any] | None = None,
+    rfid_aliases: dict[str, str] | None = None,
+    previous_connector_states: dict[int, dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[int, dict[str, Any]]]:
     """Build retained JSON state dictionaries for a station and each connector."""
     c_settings_map = connector_settings_map or {}
     ovr_map = override_map or {}
+    prev_map = previous_connector_states or {}
+    sessions_list = list(cloud_sessions or [])
     status_by_conn = {
         int(getattr(cs, "connector_id", 1) or 1): cs
         for cs in (getattr(cp_status, "connector_statuses", None) or [])
     }
+
+    station_status = str(getattr(cp_status, "status", None) or "Offline") if cp_status else "Offline"
+    station_offline = station_status.strip().lower() == "offline"
 
     connector_states: dict[int, dict[str, Any]] = {}
     total_power_kw = 0.0
@@ -540,6 +674,7 @@ def build_state_payloads(
         ctype = str(getattr(conn, "type", "Charger") or "Charger")
         cs = status_by_conn.get(cid)
         c_set = c_settings_map.get(cid)
+        prev_c = prev_map.get(cid) or {}
 
         phases_data = {
             1: {"current": 0.0, "voltage": 0.0, "power_kw": 0.0},
@@ -579,13 +714,93 @@ def build_state_payloads(
         status_norm = conn_status_str.strip().lower()
         is_charging = status_norm == "charging" or power_kw > 0.05
         is_connected = status_norm in CONNECTED_STATES or power_kw > 0.05
-        session_kwh = round(max(0.0, float(getattr(cs, "total_consumption_kwh", 0.0) or 0.0)), 3) if cs else 0.0
+
+        raw_sid = getattr(cs, "session_id", None) if cs else None
+        sid_str = str(raw_sid) if raw_sid is not None else None
+        start_iso = _iso_utc(getattr(cs, "start_time", None)) if cs else None
+
+        # Offline / Reboot / missing-connector spike guard for `total_increasing` session_kwh
+        prev_kwh = prev_c.get("session_kwh")
+        prev_sid = prev_c.get("session_id")
+        prev_start = prev_c.get("start_time")
+        raw_kwh = getattr(cs, "total_consumption_kwh", None) if cs is not None else None
+
+        if cs is None or raw_kwh is None:
+            session_kwh = round(float(prev_kwh), 3) if prev_kwh is not None else 0.0
+        else:
+            cand_kwh = round(max(0.0, float(raw_kwh)), 3)
+            is_new_session = bool(
+                (sid_str and prev_sid and sid_str != prev_sid)
+                or (start_iso and prev_start and start_iso > prev_start)
+                or (status_norm in ("preparing", "charging") and prev_c.get("is_charging") != "ON")
+            )
+            if (
+                cand_kwh == 0.0
+                and prev_kwh is not None
+                and float(prev_kwh) > 0.0
+                and not is_new_session
+                and (
+                    station_offline
+                    or (not is_charging and status_norm in ("unknown", "offline", "unavailable", "available"))
+                )
+            ):
+                session_kwh = round(float(prev_kwh), 3)
+            else:
+                session_kwh = cand_kwh
+
+        eff_session_rate = _resolve_effective_rate(
+            getattr(cs, "start_time", None) if cs else None,
+            price_kwh,
+            price_history,
+        )
         session_cost = (
-            round((session_kwh * float(price_kwh)) / 100.0, 2)
-            if price_kwh is not None
+            round((session_kwh * float(eff_session_rate)) / 100.0, 2)
+            if eff_session_rate is not None
             else None
         )
-        raw_sid = getattr(cs, "session_id", None) if cs else None
+
+        # Match cloud sessions for Active RFID & Last Session sensors
+        conn_sessions = sorted(
+            [s for s in sessions_list if int(getattr(s, "connector_id", 1) or 1) == cid],
+            key=_session_start_ts,
+            reverse=True,
+        )
+        active_rfid: str | None = None
+        if is_charging or is_connected:
+            active_match = None
+            if sid_str:
+                active_match = next(
+                    (s for s in conn_sessions if str(getattr(s, "id", "")) == sid_str),
+                    None,
+                )
+            if active_match is None:
+                active_match = next(
+                    (s for s in conn_sessions if getattr(s, "end_time", None) is None),
+                    None,
+                )
+            if active_match is not None:
+                active_rfid = _format_rfid_label(getattr(active_match, "rfid", None), rfid_aliases)
+
+        completed_sessions = [s for s in conn_sessions if getattr(s, "end_time", None) is not None]
+        last_sess = completed_sessions[0] if completed_sessions else (conn_sessions[0] if conn_sessions else None)
+
+        last_session_rfid: str | None = None
+        last_session_kwh: float | None = None
+        last_session_cost_eur: float | None = None
+        last_session_duration_min: int | None = None
+        last_session_end: str | None = None
+        if last_sess is not None:
+            last_session_rfid = _format_rfid_label(getattr(last_sess, "rfid", None), rfid_aliases) or "-"
+            last_session_kwh = round(max(0.0, float(getattr(last_sess, "total_consumption_kwh", 0.0) or 0.0)), 3)
+            last_rate = _resolve_effective_rate(getattr(last_sess, "start_time", None), price_kwh, price_history)
+            if last_rate is not None:
+                last_session_cost_eur = round((last_session_kwh * float(last_rate)) / 100.0, 2)
+            ls_start = getattr(last_sess, "start_time", None)
+            ls_end = getattr(last_sess, "end_time", None)
+            if ls_start is not None and ls_end is not None:
+                last_session_duration_min = int(round(max(0.0, (ls_end - ls_start).total_seconds() / 60.0)))
+            last_session_end = _iso_utc(ls_end)
+
         mode = _normalize_mode(getattr(c_set, "mode", "Off")) if c_set else "Off"
         max_cur_raw = getattr(c_set, "max_current", None) if c_set else None
         inst_cur_raw = getattr(c_set, "installation_current", None) if c_set else None
@@ -600,8 +815,8 @@ def build_state_payloads(
             "session_cost_eur": session_cost,
             "phases": phases_active,
             "session_type": getattr(cs, "session_type", None) if cs else None,
-            "session_id": str(raw_sid) if raw_sid is not None else None,
-            "start_time": _iso_utc(getattr(cs, "start_time", None)) if cs else None,
+            "session_id": sid_str,
+            "start_time": start_iso,
             "connector_type": ctype,
             "installation_current": int(inst_cur_raw) if inst_cur_raw is not None else None,
             "l1_current": round(phases_data[1]["current"], 2),
@@ -618,9 +833,14 @@ def build_state_payloads(
             "rfid_lock": "ON" if (c_set and bool(getattr(c_set, "rfid_lock", False))) else "OFF",
             "cable_lock": "ON" if (c_set and bool(getattr(c_set, "cable_lock", False))) else "OFF",
             "max_current": round(float(max_cur_raw), 1) if max_cur_raw is not None else None,
+            "active_rfid": active_rfid,
+            "last_session_rfid": last_session_rfid,
+            "last_session_kwh": last_session_kwh,
+            "last_session_cost_eur": last_session_cost_eur,
+            "last_session_duration_min": last_session_duration_min,
+            "last_session_end": last_session_end,
         }
 
-    station_status = str(getattr(cp_status, "status", None) or "Offline") if cp_status else "Offline"
     dimmer_str = _normalize_dimmer(getattr(cp_settings, "dimmer", "Off")) if cp_settings else "Off"
     brightness = DIMMER_TO_BRIGHTNESS.get(dimmer_str, 0)
     down_light = bool(getattr(cp_settings, "down_light", False)) if cp_settings else False
@@ -644,6 +864,89 @@ def build_state_payloads(
         "max_current": round(float(cp_max_cur), 1) if cp_max_cur is not None else None,
     }
     return station_state, connector_states
+
+
+def build_rfid_month_payloads(
+    cloud_sessions: list[Any] | None,
+    rfid_aliases: dict[str, str] | None,
+    price_kwh: float | None,
+    price_history: list[dict] | None = None,
+    connector_states: dict[int, dict[str, Any]] | None = None,
+    now_local: datetime | None = None,
+) -> tuple[list[tuple[str, str]], dict[str, dict[str, Any]]]:
+    """Compute per-RFID monthly kWh, EUR cost (with tariff history), and session count."""
+    aliases_upper = {
+        str(k).strip().upper(): str(v).strip()
+        for k, v in (rfid_aliases or {}).items()
+        if str(k).strip() and str(k).strip() != _UNUSED_RFID_SLOT and str(v).strip()
+    }
+    ref_now = now_local or datetime.now(get_app_timezone())
+    target_ym = (ref_now.year, ref_now.month)
+
+    tags_map: dict[str, str] = dict(aliases_upper)
+    seen_session_ids: set[str] = set()
+    totals: dict[str, dict[str, Any]] = {}
+
+    def _bucket(tag_u: str) -> dict[str, Any]:
+        return totals.setdefault(
+            tag_u, {"month_kwh": 0.0, "month_cost_eur": 0.0, "month_sessions": 0, "has_cost": False}
+        )
+
+    for sess in cloud_sessions or []:
+        sid = str(getattr(sess, "id", "") or "").strip()
+        if sid:
+            seen_session_ids.add(sid)
+        raw_rfid = str(getattr(sess, "rfid", "") or "").strip()
+        if not raw_rfid or raw_rfid in ("-", _UNUSED_RFID_SLOT):
+            continue
+        tag_u = raw_rfid.upper()
+        st = getattr(sess, "start_time", None)
+        local_st = to_local_naive(st) if st is not None else None
+        if local_st is None or (local_st.year, local_st.month) != target_ym:
+            continue
+        tags_map.setdefault(tag_u, aliases_upper.get(tag_u, tag_u))
+        b = _bucket(tag_u)
+        kwh = max(0.0, float(getattr(sess, "total_consumption_kwh", 0.0) or 0.0))
+        b["month_kwh"] += kwh
+        b["month_sessions"] += 1
+        eff_rate = _resolve_effective_rate(st, price_kwh, price_history)
+        if eff_rate is not None:
+            b["month_cost_eur"] += (kwh * float(eff_rate)) / 100.0
+            b["has_cost"] = True
+
+    # Include any active live session not yet present in cloud_sessions without double counting
+    label_to_tag = {lbl.lower(): tag_u for tag_u, lbl in tags_map.items()}
+    for c_state in (connector_states or {}).values():
+        if c_state.get("is_charging") != "ON":
+            continue
+        c_sid = str(c_state.get("session_id") or "").strip()
+        if c_sid and c_sid in seen_session_ids:
+            continue
+        act_label = str(c_state.get("active_rfid") or "").strip()
+        if not act_label:
+            continue
+        tag_u = label_to_tag.get(act_label.lower()) or (act_label.upper() if act_label.upper() in tags_map else None)
+        if tag_u:
+            b = _bucket(tag_u)
+            b["month_kwh"] += max(0.0, float(c_state.get("session_kwh") or 0.0))
+            b["month_sessions"] += 1
+            if c_state.get("session_cost_eur") is not None:
+                b["month_cost_eur"] += float(c_state["session_cost_eur"])
+                b["has_cost"] = True
+
+    rfid_entries = sorted(tags_map.items(), key=lambda kv: kv[0])
+    rfid_states: dict[str, dict[str, Any]] = {}
+    for tag_u, label in rfid_entries:
+        b = totals.get(tag_u) or {"month_kwh": 0.0, "month_cost_eur": 0.0, "month_sessions": 0, "has_cost": price_kwh is not None}
+        slug = _sanitize_id(tag_u)
+        rfid_states[slug] = {
+            "rfid": tag_u,
+            "label": label,
+            "month_kwh": round(b["month_kwh"], 3),
+            "month_cost_eur": round(b["month_cost_eur"], 2) if (b["has_cost"] or price_kwh is not None or price_history) else None,
+            "month_sessions": int(b["month_sessions"]),
+        }
+    return rfid_entries, rfid_states
 
 
 def _create_paho_client(client_id: str, username: str, password: str, use_tls: bool):
@@ -750,6 +1053,10 @@ class ChargeAmpsMqttBridge:
         self._cached_connector_settings: dict[tuple[str, int], Any] = {}
         self._cached_station_state: dict[str, dict[str, Any]] = {}
         self._cached_connector_state: dict[tuple[str, int], dict[str, Any]] = {}
+        self._cached_cloud_sessions: dict[str, list[Any]] = {}
+        self._last_sessions_fetch_mono: dict[str, float] = {}
+        self._last_seen_session_markers: dict[str, dict[int, tuple[str | None, bool]]] = {}
+        self._known_rfid_signatures: dict[str, tuple[tuple[str, str], ...]] = {}
 
         self._running = False
         self._connected = False
@@ -779,8 +1086,12 @@ class ChargeAmpsMqttBridge:
             max_age = max(120.0, float(self._last_poll_interval) * 3.0)
             return (time.monotonic() - self._last_sync_mono) < max_age
 
-    def trigger_sync(self) -> None:
-        """Wake the async MQTT worker loop so updated config/price publishes immediately."""
+    def trigger_sync(self, force_discovery: bool = False) -> None:
+        """Wake the async MQTT worker loop so updated config/price/aliases publish immediately."""
+        if force_discovery:
+            with self._state_lock:
+                self._discovery_published = False
+                self._last_sessions_fetch_mono.clear()
         self._signal_wakeup()
 
     def start_if_enabled(self) -> bool:
@@ -809,6 +1120,10 @@ class ChargeAmpsMqttBridge:
                 self._cached_connector_settings.clear()
                 self._cached_station_state.clear()
                 self._cached_connector_state.clear()
+                self._cached_cloud_sessions.clear()
+                self._last_sessions_fetch_mono.clear()
+                self._last_seen_session_markers.clear()
+                self._known_rfid_signatures.clear()
             self._thread = threading.Thread(
                 target=self._run_worker,
                 args=(mqtt_cfg,),
@@ -1060,7 +1375,9 @@ class ChargeAmpsMqttBridge:
         publish = mqtt_publish_fn or self._publish_with_active_client
         base_topic = mqtt_cfg["base_topic"]
         disc_prefix = mqtt_cfg["discovery_prefix"]
-        price_kwh = cfg.get_price_kwh()
+        price_kwh = cfg.get_effective_price_kwh()
+        price_history = cfg.get_price_history()
+        rfid_aliases = cfg.get_rfid_aliases()
         telemetry_store = self._telemetry_store_getter() if self._telemetry_store_getter else None
 
         publish_discovery = force_discovery or not self._discovery_published
@@ -1160,6 +1477,79 @@ class ChargeAmpsMqttBridge:
                         except Exception as exc:
                             log.debug("MQTT schedules fetch failed for %s (%s)", cp_id, type(exc).__name__)
 
+                        # Smart cloud session fetch (on first poll, force_discovery, session change, or >= 5 min)
+                        curr_markers: dict[int, tuple[str | None, bool]] = {}
+                        for cs_item in (getattr(cp_status, "connector_statuses", None) or []):
+                            cid_m = int(getattr(cs_item, "connector_id", 1) or 1)
+                            sid_m = getattr(cs_item, "session_id", None)
+                            st_m = str(getattr(cs_item, "status", "") or "").strip().lower()
+                            curr_markers[cid_m] = (str(sid_m) if sid_m is not None else None, st_m == "charging")
+
+                        with self._state_lock:
+                            prev_markers = self._last_seen_session_markers.get(cp_id)
+                            last_sess_ts = self._last_sessions_fetch_mono.get(cp_id, 0.0)
+                            cloud_sessions = list(self._cached_cloud_sessions.get(cp_id, []))
+                            prev_conn_states = {
+                                cid_k: dict(val_k)
+                                for (cp_k, cid_k), val_k in self._cached_connector_state.items()
+                                if cp_k == cp_id
+                            }
+
+                        now_mono = time.monotonic()
+                        marker_changed = bool(curr_markers) and (prev_markers is None or curr_markers != prev_markers)
+                        should_fetch_sessions = (
+                            force_discovery
+                            or last_sess_ts <= 0.0
+                            or marker_changed
+                            or (now_mono - last_sess_ts) >= SESSIONS_REFRESH_INTERVAL_S
+                        )
+                        if should_fetch_sessions:
+                            try:
+                                now_utc = datetime.now(timezone.utc)
+                                fetched_sessions = await api_client.get_chargingsessions(
+                                    cp_id,
+                                    start_time=now_utc - timedelta(days=90),
+                                    end_time=now_utc + timedelta(minutes=5),
+                                )
+                                if fetched_sessions is not None:
+                                    cloud_sessions = list(fetched_sessions)
+                                    with self._state_lock:
+                                        self._cached_cloud_sessions[cp_id] = cloud_sessions
+                                        self._last_sessions_fetch_mono[cp_id] = now_mono
+                                        if curr_markers:
+                                            self._last_seen_session_markers[cp_id] = curr_markers
+                            except ClientResponseError as exc:
+                                if exc.status == 401 and attempt == 0 and self._using_persistent_loop(client_cls):
+                                    raise
+                                log.debug("MQTT sessions fetch failed for %s (%s)", cp_id, type(exc).__name__)
+                            except Exception as exc:
+                                log.debug("MQTT sessions fetch failed for %s (%s)", cp_id, type(exc).__name__)
+
+                        station_state_candidate, conn_states_candidate = build_state_payloads(
+                            cp=cp,
+                            cp_status=cp_status,
+                            cp_settings=cp_settings,
+                            connector_settings_map=c_settings_map,
+                            override_map=override_map,
+                            schedules=schedules,
+                            price_kwh=price_kwh,
+                            price_history=price_history,
+                            cloud_sessions=cloud_sessions,
+                            rfid_aliases=rfid_aliases,
+                            previous_connector_states=prev_conn_states,
+                        )
+                        rfid_entries, rfid_states = build_rfid_month_payloads(
+                            cloud_sessions=cloud_sessions,
+                            rfid_aliases=rfid_aliases,
+                            price_kwh=price_kwh,
+                            price_history=price_history,
+                            connector_states=conn_states_candidate if cp_status is not None else prev_conn_states,
+                        )
+                        rfid_sig = tuple(rfid_entries)
+                        with self._state_lock:
+                            rfid_changed = rfid_sig != self._known_rfid_signatures.get(cp_id)
+                            self._known_rfid_signatures[cp_id] = rfid_sig
+
                         disc_msgs = build_discovery_messages(
                             cp=cp,
                             cp_settings=cp_settings,
@@ -1167,9 +1557,10 @@ class ChargeAmpsMqttBridge:
                             base_topic=base_topic,
                             discovery_prefix=disc_prefix,
                             has_price=True,
+                            rfid_entries=rfid_entries,
                         )
                         total_entities += len(disc_msgs)
-                        if publish_discovery:
+                        if publish_discovery or rfid_changed:
                             for disc_topic, disc_payload in disc_msgs:
                                 publish(disc_topic, json.dumps(disc_payload, separators=(",", ":")), True)
 
@@ -1184,15 +1575,7 @@ class ChargeAmpsMqttBridge:
                                 published_states[cp_id] = dict(cached_station)
                                 continue
 
-                        station_state, conn_states = build_state_payloads(
-                            cp=cp,
-                            cp_status=cp_status,
-                            cp_settings=cp_settings,
-                            connector_settings_map=c_settings_map,
-                            override_map=override_map,
-                            schedules=schedules,
-                            price_kwh=price_kwh,
-                        )
+                        station_state, conn_states = station_state_candidate, conn_states_candidate
                         with self._state_lock:
                             if cp_settings is not None:
                                 self._cached_station_settings[cp_id] = cp_settings
@@ -1217,6 +1600,12 @@ class ChargeAmpsMqttBridge:
                                     json.dumps(c_state, separators=(",", ":")),
                                     True,
                                 )
+                        for rfid_slug, r_state in rfid_states.items():
+                            publish(
+                                f"{base_topic}/{cp_slug}/rfid/{rfid_slug}/state",
+                                json.dumps(r_state, separators=(",", ":")),
+                                True,
+                            )
                 break
             except ClientResponseError as exc:
                 if exc.status == 401 and attempt == 0 and self._using_persistent_loop(client_cls):

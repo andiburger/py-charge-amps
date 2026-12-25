@@ -1567,6 +1567,24 @@
           <span id="euroEquivalent">= 0.3000 €/kWh</span>
           <span id="priceDirtyHint">{{ t['price_hint_default'] }}</span>
         </div>
+
+        <div id="priceHistoryBox" style="margin-top:0.85rem; padding-top:0.75rem; border-top:1px solid var(--border);">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.45rem;">
+            <strong style="font-size:0.82rem;" data-i18n="price_history_heading">{{ t['price_history_heading'] }}</strong>
+            <label id="usePriceHistoryWrap" style="display:none; align-items:center; gap:0.35rem; font-size:0.77rem; color:var(--text-muted); cursor:pointer;">
+              <input type="checkbox" id="usePriceHistoryToggle" onchange="onTogglePriceHistory()" checked>
+              <span data-i18n="price_history_use_toggle">{{ t['price_history_use_toggle'] }}</span>
+            </label>
+          </div>
+          <div id="priceHistoryList" style="display:flex; flex-direction:column; gap:0.3rem; margin-bottom:0.5rem;"></div>
+          {% if current_user.role == 'admin' %}
+          <div style="display:flex; gap:0.45rem; flex-wrap:wrap; align-items:center;">
+            <input type="date" id="phDateInput" aria-label="Effective from date" style="flex:1; min-width:135px; padding:0.38rem 0.5rem; font-size:0.82rem;">
+            <input type="text" inputmode="decimal" id="phPriceInput" data-i18n-placeholder="price_placeholder" placeholder="{{ t['price_placeholder'] }}" aria-label="Tariff rate ct/kWh" style="width:96px; padding:0.38rem 0.5rem; font-size:0.82rem;">
+            <button type="button" id="addPriceHistoryBtn" class="btn btn-secondary btn-sm" data-i18n="price_history_add_btn" onclick="addPriceHistoryEntry()">{{ t['price_history_add_btn'] }}</button>
+          </div>
+          {% endif %}
+        </div>
       </section>
 
       <!-- 2. Query & Export Filter Card -->
@@ -2278,6 +2296,8 @@
     const state = {
       lang: {{ current_lang | tojson }},
       savedPrice: {{ price_kwh if price_kwh is not none else 'null' }},
+      priceHistory: {{ price_history | tojson }},
+      usePriceHistory: {{ 'true' if price_history else 'false' }},
       isConfigured: {{ 'true' if connection.is_configured else 'false' }},
       hasPassword: {{ 'true' if connection.has_password else 'false' }},
       hasApiKey: {{ 'true' if connection.has_api_key else 'false' }},
@@ -2385,6 +2405,7 @@
       syncThemeButton();
       renderConnectionState();
       renderSavedPriceBadge();
+      renderPriceHistoryList();
       onPriceInput();
       onChargePointChange();
       renderRfidChips();
@@ -2556,6 +2577,122 @@
         showToast(tr("msg_network_error"), "err");
       } finally {
         btn.disabled = false;
+      }
+    }
+
+    function resolveSessionPriceCents(session) {
+      const fallback = getCurrentPriceCents();
+      if (!state.usePriceHistory || !Array.isArray(state.priceHistory) || !state.priceHistory.length) {
+        return fallback;
+      }
+      let targetDate = "";
+      if (session && session.start_time) {
+        const d = new Date(session.start_time);
+        targetDate = !isNaN(d.getTime()) ? formatDateInput(d) : String(session.start_time).slice(0, 10);
+      } else {
+        targetDate = formatDateInput(new Date());
+      }
+      let matched = null;
+      let matchedDate = "";
+      state.priceHistory.forEach(entry => {
+        const eff = String(entry.effective_date || "").trim();
+        if (eff && eff <= targetDate && eff >= matchedDate) {
+          matchedDate = eff;
+          matched = Number(entry.price_kwh);
+        }
+      });
+      return matched !== null && Number.isFinite(matched) ? matched : fallback;
+    }
+
+    function onTogglePriceHistory() {
+      const cb = document.getElementById("usePriceHistoryToggle");
+      state.usePriceHistory = Boolean(cb && cb.checked);
+      if (state.hasQueriedSessions) renderSessionsTable();
+    }
+
+    function renderPriceHistoryList() {
+      const list = document.getElementById("priceHistoryList");
+      const wrap = document.getElementById("usePriceHistoryWrap");
+      const cb = document.getElementById("usePriceHistoryToggle");
+      if (!list) return;
+      const items = Array.isArray(state.priceHistory) ? state.priceHistory : [];
+      if (wrap) wrap.style.display = items.length ? "inline-flex" : "none";
+      if (cb) cb.checked = Boolean(state.usePriceHistory && items.length);
+
+      if (!items.length) {
+        list.innerHTML = `<div style="font-size:0.78rem; color:var(--text-muted);">${escapeHtml(tr("price_history_empty"))}</div>`;
+        return;
+      }
+      const isAdmin = state.currentUser && state.currentUser.role === "admin";
+      list.innerHTML = items.map(entry => {
+        const eff = String(entry.effective_date || "");
+        const rate = formatNumber(entry.price_kwh, 2);
+        const delBtn = isAdmin
+          ? `<button type="button" class="btn btn-secondary btn-sm" style="padding:0.12rem 0.45rem; font-size:0.72rem;" data-eff="${escapeHtml(eff)}" onclick="deletePriceHistoryEntry(this.dataset.eff)">✕</button>`
+          : "";
+        return `
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; font-size:0.8rem; padding:0.22rem 0.45rem; border-radius:8px; background:var(--surface-2);">
+            <span>${escapeHtml(tr("price_history_from", { date: eff }))} · <strong>${escapeHtml(rate)} ct/kWh</strong></span>
+            ${delBtn}
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function addPriceHistoryEntry() {
+      const dateEl = document.getElementById("phDateInput");
+      const priceEl = document.getElementById("phPriceInput");
+      const btn = document.getElementById("addPriceHistoryBtn");
+      const effective_date = (dateEl.value || "").trim();
+      const price_kwh = (priceEl.value || "").trim();
+      if (!effective_date) {
+        showToast(tr("err_invalid_price_date"), "err");
+        return;
+      }
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/config/price-history", {
+          method: "POST",
+          headers: apiHeaders(true),
+          body: JSON.stringify({ effective_date, price_kwh }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.error || tr("err_invalid_price"), "err");
+          return;
+        }
+        state.priceHistory = data.price_history || [];
+        state.usePriceHistory = state.priceHistory.length > 0;
+        dateEl.value = "";
+        priceEl.value = "";
+        renderPriceHistoryList();
+        if (state.hasQueriedSessions) renderSessionsTable();
+        showToast(data.message, "ok");
+      } catch (_) {
+        showToast(tr("msg_network_error"), "err");
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function deletePriceHistoryEntry(effDate) {
+      try {
+        const res = await fetch(`/api/config/price-history/${encodeURIComponent(effDate)}`, {
+          method: "DELETE",
+          headers: apiHeaders(false),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.error || tr("msg_network_error"), "err");
+          return;
+        }
+        state.priceHistory = data.price_history || [];
+        state.usePriceHistory = state.priceHistory.length > 0 && state.usePriceHistory;
+        renderPriceHistoryList();
+        if (state.hasQueriedSessions) renderSessionsTable();
+        showToast(data.message, "ok");
+      } catch (_) {
+        showToast(tr("msg_network_error"), "err");
       }
     }
 
@@ -2840,6 +2977,7 @@
         charge_point_id: document.getElementById("cpSelect").value || null,
         connector_id: document.getElementById("connectorSelect").value || "all",
         price_kwh: document.getElementById("priceInput").value.trim(),
+        use_price_history: Boolean(state.usePriceHistory && state.priceHistory.length > 0),
         lang: state.lang,
       };
     }
@@ -2899,7 +3037,7 @@
       return d.toLocaleDateString(localeCode(), { month: "short", year: "numeric" });
     }
 
-    function renderMonthlyOverview(container, totalKwh, priceCents, costColHeader) {
+    function renderMonthlyOverview(container, totalKwh, costColHeader) {
       const buckets = new Map();
       state.sessions.forEach(s => {
         let ym = "–";
@@ -2909,9 +3047,12 @@
             ? `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, "0")}`
             : String(s.start_time).slice(0, 7);
         }
-        const cur = buckets.get(ym) || { ym, count: 0, kwh: 0 };
+        const kwh = Number(s.kwh || 0);
+        const rate = resolveSessionPriceCents(s);
+        const cur = buckets.get(ym) || { ym, count: 0, kwh: 0, costEur: 0 };
         cur.count += 1;
-        cur.kwh += Number(s.kwh || 0);
+        cur.kwh += kwh;
+        cur.costEur += (kwh * rate) / 100;
         buckets.set(ym, cur);
       });
 
@@ -2924,7 +3065,7 @@
         const label = m.ym.includes("-") ? formatMonthLabel(m.ym) : m.ym;
         const pctMax = Math.max((m.kwh / maxKwh) * 100, 3);
         const sharePct = totalKwh > 0 ? (m.kwh / totalKwh) * 100 : 0;
-        const costEur = (m.kwh * priceCents) / 100;
+        const costEur = m.costEur;
 
         barsHtml += `
           <div class="v-bar-col" title="${escapeHtml(label)}: ${formatNumber(m.kwh, 2)} kWh (${formatNumber(costEur, 2)} €)">
@@ -2947,7 +3088,7 @@
               </span>
             </td>
             <td class="num" data-label="${escapeHtml(tr("col_consumption"))}">${formatNumber(m.kwh, 3)} kWh</td>
-            <td class="num" data-label="${costColHeader}"><strong>${formatNumber(costEur, 2)} €</strong></td>
+            <td class="num" data-label="${costColHeader}"><strong>${formatNumber(costEur, 2)} €</strong>${rateSuffix}</td>
           </tr>
         `;
       });
@@ -2990,23 +3131,29 @@
         return;
       }
 
-      const costColHeader = escapeHtml(tr("col_cost_with_rate", { rate: formatNumber(priceCents, 2) }));
+      const appliedRates = state.sessions.map(s => resolveSessionPriceCents(s));
+      const distinctRates = Array.from(new Set(appliedRates.map(r => r.toFixed(4))));
+      const costColHeader = distinctRates.length > 1
+        ? escapeHtml(tr("col_cost_historic"))
+        : escapeHtml(tr("col_cost_with_rate", { rate: formatNumber(appliedRates[0] ?? getCurrentPriceCents(), 2) }));
       const totalKwh = state.sessions.reduce((acc, s) => acc + Number(s.kwh || 0), 0);
-      const totalCost = (totalKwh * priceCents) / 100;
+      const totalCost = state.sessions.reduce((acc, s, i) => acc + (Number(s.kwh || 0) * appliedRates[i]) / 100, 0);
       document.getElementById("kpiCount").textContent = String(state.sessions.length);
       document.getElementById("kpiKwh").textContent = `${formatNumber(totalKwh, 3)} kWh`;
       document.getElementById("kpiCost").textContent = `${formatNumber(totalCost, 2)} €`;
 
       if (state.previewMode === "monthly") {
-        renderMonthlyOverview(container, totalKwh, priceCents, costColHeader);
+        renderMonthlyOverview(container, totalKwh, costColHeader);
         return;
       }
 
       let rowsHtml = "";
       state.sessions.forEach((s, idx) => {
         const kwh = Number(s.kwh || 0);
-        const costEur = (kwh * priceCents) / 100;
+        const rowRate = appliedRates[idx];
+        const costEur = (kwh * rowRate) / 100;
         const endDisplay = s.end_time ? escapeHtml(formatIsoDateTime(s.end_time)) : escapeHtml(tr("status_active_session"));
+        const rateSuffix = distinctRates.length > 1 ? ` <span style="font-size:0.72rem; color:var(--text-muted);">(${formatNumber(rowRate, 2)} ct)</span>` : "";
         rowsHtml += `
           <tr>
             <td data-label="${escapeHtml(tr("col_no"))}">${idx + 1}</td>
@@ -3025,7 +3172,7 @@
             </td>
             <td data-label="${escapeHtml(tr("col_rfid"))}"><span class="rfid-mono">${escapeHtml(formatRfidDisplay(s.rfid))}</span></td>
             <td class="num" data-label="${escapeHtml(tr("col_consumption"))}">${formatNumber(kwh, 3)} kWh</td>
-            <td class="num" data-label="${costColHeader}"><strong>${formatNumber(costEur, 2)} €</strong></td>
+            <td class="num" data-label="${costColHeader}"><strong>${formatNumber(costEur, 2)} €</strong>${rateSuffix}</td>
           </tr>
         `;
       });
@@ -4397,6 +4544,7 @@
       } else {
         syncThemeButton();
         renderSavedPriceBadge();
+        renderPriceHistoryList();
         onPriceInput();
         onChargePointChange();
       }
