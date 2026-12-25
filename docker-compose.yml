@@ -25,6 +25,16 @@ services:
       # - OIDC_CLIENT_ID=your-client-id
       # - OIDC_CLIENT_SECRET=your-client-secret
       # - OIDC_ADMIN_GROUP=authentik Admins
+      # Optional: Home Assistant MQTT Auto-Discovery — can also be configured & toggled in the Admin UI
+      # - MQTT_ENABLED=true
+      # - MQTT_HOST=mosquitto
+      # - MQTT_PORT=1883
+      # - MQTT_USERNAME=mqtt-user
+      # - MQTT_PASSWORD=your-mqtt-password
+      # - MQTT_TLS=false
+      # - MQTT_DISCOVERY_PREFIX=homeassistant
+      # - MQTT_BASE_TOPIC=chargeamps
+      # - MQTT_POLL_INTERVAL=30
     healthcheck:
       test: ["CMD", "python", "-c", "import os, ssl, urllib.request; s = 'https' if os.getenv('TLS_CERT_FILE') else 'http'; ctx = ssl._create_unverified_context() if s == 'https' else None; urllib.request.urlopen(f'{s}://127.0.0.1:5000/healthz', timeout=3, context=ctx)"]
       interval: 30s

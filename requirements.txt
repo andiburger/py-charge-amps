@@ -8,3 +8,4 @@ dataclasses-json==0.6.7
 cryptography==51.0.1
 python-dotenv==1.2.4
 marshmallow==3.26.2
+paho-mqtt==2.1.0

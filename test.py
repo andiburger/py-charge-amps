@@ -74,6 +74,14 @@ from utils.oidc import (
     fetch_oidc_discovery,
     generate_pkce_pair,
 )
+from utils.mqtt_ha import (
+    BRIGHTNESS_TO_DIMMER,
+    ChargeAmpsMqttBridge,
+    DIMMER_TO_BRIGHTNESS,
+    build_discovery_messages,
+    build_state_payloads,
+    test_mqtt_connection,
+)
 from utils.power_telemetry import (
     PowerTelemetryStore,
     _downsample_points,
@@ -2623,6 +2631,462 @@ class TestPowerTelemetryAndCurveEndpoint(unittest.TestCase):
         self.assertIn('id="powerModalBackdrop"', dash_html)
         self.assertIn('id="wbStationBtn"', dash_html)
         self.assertIn('id="wbGraphBtn"', dash_html)
+
+
+class TestMqttHomeAssistantIntegration(unittest.TestCase):
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.env_file = os.path.join(self.tmpdir.name, ".env")
+        self.cfg_file = os.path.join(self.tmpdir.name, "cfg.ini")
+        self.users_file = os.path.join(self.tmpdir.name, "users.json")
+        self.telemetry_file = os.path.join(self.tmpdir.name, "power_telemetry.json")
+        self.env_patcher = patch.dict(
+            os.environ,
+            {
+                "ENV_PATH": self.env_file,
+                "CFG_PATH": self.cfg_file,
+                "USERS_PATH": self.users_file,
+                "TELEMETRY_PATH": self.telemetry_file,
+            },
+        )
+        self.env_patcher.start()
+        os.environ.pop("EMAIL_ENCRYPTION_KEY", None)
+        flask_app.login_limiter._failures.clear()
+        flask_app.app.config["TESTING"] = True
+        self.client = flask_app.app.test_client()
+        self.client.post(
+            "/api/auth/setup",
+            json={"username": "admin", "password": "AdminPassword123!"},
+        )
+
+    def tearDown(self):
+        self.env_patcher.stop()
+        self.tmpdir.cleanup()
+
+    def _make_sample_hardware(self):
+        cp = ChargePoint(
+            id="CA-12345",
+            name="Carport Halo",
+            password="x",
+            type="Halo",
+            is_loadbalanced=True,
+            firmware_version="v120",
+            hardware_version="rev3",
+            connectors=[
+                ChargePointConnector("CA-12345", 1, "Charger"),
+                ChargePointConnector("CA-12345", 2, "Schuko"),
+            ],
+            owner_read_only=False,
+            ocpp_version=None,
+        )
+        cp_settings = ChargePointSettings(
+            id="CA-12345",
+            dimmer="Medium",
+            down_light=True,
+            max_current=16.0,
+            installation_current=32,
+        )
+        c_settings = {
+            1: ChargePointConnectorSettings(
+                charge_point_id="CA-12345",
+                connector_id=1,
+                mode="On",
+                rfid_lock=True,
+                cable_lock=False,
+                max_current=16.0,
+                installation_current=32,
+            ),
+            2: ChargePointConnectorSettings(
+                charge_point_id="CA-12345",
+                connector_id=2,
+                mode="Schedule",
+                rfid_lock=False,
+                cable_lock=False,
+                max_current=10.0,
+                installation_current=16,
+            ),
+        }
+        cp_status = ChargePointStatus(
+            id="CA-12345",
+            status="Online",
+            connector_statuses=[
+                ChargePointConnectorStatus(
+                    charge_point_id="CA-12345",
+                    connector_id=1,
+                    total_consumption_kwh=12.345,
+                    status="Charging",
+                    measurements=[
+                        ChargePointMeasurement(phase="L1", current=15.0, voltage=230.0),
+                        ChargePointMeasurement(phase="L2", current=15.0, voltage=231.0),
+                        ChargePointMeasurement(phase="L3", current=15.0, voltage=229.0),
+                    ],
+                    start_time=datetime(2026, 12, 25, 8, 0, 0, tzinfo=timezone.utc),
+                    session_id=777,
+                    charging_power_kw=10.35,
+                    session_type="ThreePhase",
+                ),
+                ChargePointConnectorStatus(
+                    charge_point_id="CA-12345",
+                    connector_id=2,
+                    total_consumption_kwh=0.0,
+                    status="Available",
+                    measurements=None,
+                ),
+            ],
+        )
+        schedules = [
+            ChargePointSchedule(
+                id=1,
+                chargePointId="CA-12345",
+                name="Night",
+                active=True,
+                startHours=22,
+                startMinutes=0,
+                endHours=6,
+                endMinutes=0,
+                timeZone="Europe/Berlin",
+                monday=True,
+                tuesday=True,
+                wednesday=True,
+                thursday=True,
+                friday=True,
+                saturday=True,
+                sunday=True,
+                connectorIdList="1,2",
+            )
+        ]
+        return cp, cp_settings, c_settings, cp_status, schedules
+
+    def test_mqtt_cfg_encryption_and_env_kill_switch(self):
+        key = generate_key()
+        cfg = ChargeAmpsCfgParser(self.cfg_file)
+        initial = cfg.get_mqtt_config(key)
+        self.assertFalse(initial["enabled"])
+        self.assertEqual(initial["port"], 1883)
+        self.assertEqual(initial["discovery_prefix"], "homeassistant")
+        self.assertEqual(initial["base_topic"], "chargeamps")
+
+        saved = cfg.save_mqtt_config(
+            enabled=True,
+            host="mosquitto.local",
+            port=8883,
+            username="ha_user",
+            password="super-secret-mqtt-pw",
+            use_tls=True,
+            discovery_prefix="ha/disc/",
+            base_topic="/ev/chargeamps/",
+            poll_interval=45,
+            client_id="ca-bridge",
+            key=key,
+        )
+        self.assertTrue(saved["is_active"])
+        self.assertTrue(saved["has_password"])
+        self.assertNotIn("super-secret", saved["masked_password"])
+        self.assertEqual(saved["discovery_prefix"], "ha/disc")
+        self.assertEqual(saved["base_topic"], "ev/chargeamps")
+
+        # Partial update without re-entering password preserves encrypted secret
+        updated = cfg.save_mqtt_config(enabled=True, host="mosquitto2.local", password="", key=key)
+        self.assertEqual(updated["password"], "super-secret-mqtt-pw")
+        self.assertEqual(updated["host"], "mosquitto2.local")
+
+        # Raw cfg.ini does NOT contain plaintext MQTT password
+        with open(self.cfg_file, "r", encoding="utf-8") as fh:
+            raw_ini = fh.read()
+        self.assertNotIn("super-secret-mqtt-pw", raw_ini)
+
+        # Invalid port raises ValueError
+        with self.assertRaises(ValueError):
+            cfg.save_mqtt_config(enabled=True, host="h", port=70000, key=key)
+
+        # Env kill-switch forces disabled
+        with patch.dict(os.environ, {"MQTT_ENABLED": "false"}):
+            forced = ChargeAmpsCfgParser(self.cfg_file).get_mqtt_config(key)
+            self.assertFalse(forced["enabled"])
+            self.assertTrue(forced["env_forced_off"])
+            self.assertFalse(forced["is_active"])
+
+        # Settings PUT payloads omit read-only `installationCurrent`
+        cp_set = ChargePointSettings(
+            id="CA-1", dimmer="High", down_light=True, max_current=16.0, installation_current=32
+        )
+        self.assertNotIn("installationCurrent", cp_set.to_put_dict())
+        self.assertEqual(cp_set.to_put_dict()["maxCurrent"], 16.0)
+        c_set = ChargePointConnectorSettings(
+            charge_point_id="CA-1",
+            connector_id=1,
+            mode="Schedule",
+            rfid_lock=True,
+            cable_lock=True,
+            max_current=12.0,
+            installation_current=32,
+        )
+        self.assertNotIn("installationCurrent", c_set.to_put_dict())
+        self.assertEqual(c_set.to_put_dict()["mode"], "Schedule")
+        ovr_v5 = ChargePointScheduleOverrideStatus(connector_id=1, is_overridden=True)
+        self.assertTrue(ovr_v5.overridden)
+
+    def test_discovery_payloads_units_and_state_calculations(self):
+        cp, cp_settings, c_settings, cp_status, schedules = self._make_sample_hardware()
+        msgs = build_discovery_messages(
+            cp=cp,
+            cp_settings=cp_settings,
+            connector_settings_map=c_settings,
+            base_topic="chargeamps",
+            discovery_prefix="homeassistant",
+            has_price=True,
+        )
+        by_topic = dict(msgs)
+        components = {t.split("/")[1] for t, _ in msgs}
+        self.assertEqual(
+            components,
+            {"sensor", "binary_sensor", "light", "switch", "select", "number", "button"},
+        )
+
+        # Station controls & units
+        downlight_cfg = by_topic["homeassistant/light/chargeamps_ca-12345/downlight/config"]
+        self.assertEqual(downlight_cfg["command_topic"], "chargeamps/ca-12345/set/downlight")
+        led_ring_cfg = by_topic["homeassistant/light/chargeamps_ca-12345/led_ring/config"]
+        self.assertEqual(led_ring_cfg["brightness_scale"], 3)
+        self.assertEqual(led_ring_cfg["brightness_command_topic"], "chargeamps/ca-12345/set/led_ring/brightness")
+        dimmer_cfg = by_topic["homeassistant/select/chargeamps_ca-12345/dimmer/config"]
+        self.assertEqual(dimmer_cfg["options"], ["Off", "Low", "Medium", "High"])
+        mode_cfg = by_topic["homeassistant/select/chargeamps_ca-12345/c1_mode/config"]
+        self.assertEqual(mode_cfg["options"], ["Off", "On", "Schedule"])
+
+        # Accurate HA units, device_class, state_class
+        price_cfg = by_topic["homeassistant/sensor/chargeamps_ca-12345/electricity_price/config"]
+        self.assertEqual(price_cfg["unit_of_measurement"], "EUR/kWh")
+        self.assertNotIn("device_class", price_cfg)  # monetary requires total/total_increasing, not measurement
+        self.assertEqual(price_cfg["state_class"], "measurement")
+
+        energy_cfg = by_topic["homeassistant/sensor/chargeamps_ca-12345/c1_session_energy/config"]
+        self.assertEqual(energy_cfg["unit_of_measurement"], "kWh")
+        self.assertEqual(energy_cfg["device_class"], "energy")
+        self.assertEqual(energy_cfg["state_class"], "total_increasing")
+
+        cost_cfg = by_topic["homeassistant/sensor/chargeamps_ca-12345/c1_session_cost/config"]
+        self.assertEqual(cost_cfg["unit_of_measurement"], "EUR")
+        self.assertEqual(cost_cfg["device_class"], "monetary")
+        self.assertEqual(cost_cfg["state_class"], "total")
+
+        pwr_cfg = by_topic["homeassistant/sensor/chargeamps_ca-12345/c1_power/config"]
+        self.assertEqual(pwr_cfg["unit_of_measurement"], "kW")
+        self.assertEqual(pwr_cfg["device_class"], "power")
+        self.assertEqual(pwr_cfg["state_class"], "measurement")
+
+        l1_v_cfg = by_topic["homeassistant/sensor/chargeamps_ca-12345/c1_l1_voltage/config"]
+        self.assertEqual(l1_v_cfg["unit_of_measurement"], "V")
+        l1_a_cfg = by_topic["homeassistant/sensor/chargeamps_ca-12345/c1_l1_current/config"]
+        self.assertEqual(l1_a_cfg["unit_of_measurement"], "A")
+
+        # Schuko connector 2 only creates L1 phase sensors (no L2/L3)
+        self.assertIn("homeassistant/sensor/chargeamps_ca-12345/c2_l1_power/config", by_topic)
+        self.assertNotIn("homeassistant/sensor/chargeamps_ca-12345/c2_l2_power/config", by_topic)
+
+        # Shared device block
+        self.assertEqual(downlight_cfg["device"]["manufacturer"], "Charge Amps")
+        self.assertEqual(downlight_cfg["device"]["model"], "Halo")
+        self.assertEqual(downlight_cfg["device"]["identifiers"], ["chargeamps_CA-12345"])
+
+        # State payload calculations
+        st_state, conn_states = build_state_payloads(
+            cp=cp,
+            cp_status=cp_status,
+            cp_settings=cp_settings,
+            connector_settings_map=c_settings,
+            override_map={1: True, 2: False},
+            schedules=schedules,
+            price_kwh=30.0,
+        )
+        self.assertEqual(st_state["online"], "ON")
+        self.assertEqual(st_state["down_light"], "ON")
+        self.assertEqual(st_state["dimmer"], "Medium")
+        self.assertEqual(st_state["led_ring_state"], "ON")
+        self.assertEqual(st_state["led_ring_brightness"], DIMMER_TO_BRIGHTNESS["Medium"])
+        self.assertEqual(st_state["schedules_count"], 1)
+        self.assertAlmostEqual(st_state["price_eur_kwh"], 0.3)
+        self.assertAlmostEqual(st_state["total_power_kw"], 10.35)
+
+        c1 = conn_states[1]
+        self.assertEqual(c1["is_charging"], "ON")
+        self.assertEqual(c1["is_connected"], "ON")
+        self.assertEqual(c1["schedule_overridden"], "ON")
+        self.assertEqual(c1["phases"], 3)
+        self.assertEqual(c1["mode"], "On")
+        self.assertEqual(c1["enabled"], "ON")
+        self.assertEqual(c1["rfid_lock"], "ON")
+        self.assertEqual(c1["cable_lock"], "OFF")
+        self.assertAlmostEqual(c1["session_cost_eur"], 3.7)
+        self.assertAlmostEqual(c1["l1_power_kw"], 3.45)
+
+    def test_bridge_poll_and_all_mqtt_control_commands(self):
+        cfg = ChargeAmpsCfgParser(self.cfg_file)
+        key = flask_app.get_or_create_encryption_key(self.env_file)
+        cfg.save_connection_config("ev@example.com", "pw", "api-key-1234", "https://eapi.charge.space", key=key)
+        cfg.save_price_kwh("25.0")
+        cfg.save_mqtt_config(enabled=True, host="broker.local", key=key)
+
+        cp, cp_settings, c_settings, cp_status, schedules = self._make_sample_hardware()
+
+        api_inst = MagicMock()
+        api_inst.__aenter__ = AsyncMock(return_value=api_inst)
+        api_inst.__aexit__ = AsyncMock(return_value=None)
+        api_inst.get_chargepoints = AsyncMock(return_value=[cp])
+        api_inst.get_chargepoint_status = AsyncMock(return_value=cp_status)
+        current_cp_settings = {"val": cp_settings}
+        api_inst.get_chargepoint_settings = AsyncMock(side_effect=lambda _cp_id: current_cp_settings["val"])
+        api_inst.get_chargepoint_connector_settings = AsyncMock(
+            side_effect=lambda _cp_id, cid: c_settings[cid]
+        )
+        api_inst.get_chargepoint_override_statuses = AsyncMock(
+            return_value=[ChargePointScheduleOverrideStatus(connector_id=1, is_overridden=True)]
+        )
+        api_inst.get_chargepoint_schedules = AsyncMock(return_value=schedules)
+        async def _save_cp_set(s):
+            current_cp_settings["val"] = ChargePointSettings(
+                id=s.id,
+                dimmer=s.dimmer,
+                down_light=s.down_light,
+                max_current=s.max_current,
+                installation_current=32,
+            )
+        api_inst.set_chargepoint_settings = AsyncMock(side_effect=_save_cp_set)
+        api_inst.set_chargepoint_connector_settings = AsyncMock()
+        api_inst.set_chargepoint_schedule_override = AsyncMock()
+        api_inst.remote_start = AsyncMock()
+        api_inst.remote_stop = AsyncMock()
+        api_inst.reboot = AsyncMock()
+
+        mock_client_cls = MagicMock(return_value=api_inst)
+        published: list[tuple[str, str, bool]] = []
+
+        def _fake_pub(topic: str, payload: str, retain: bool = False):
+            published.append((topic, payload, retain))
+
+        bridge = ChargeAmpsMqttBridge(
+            flask_app._get_cfg,
+            flask_app.get_or_create_encryption_key,
+            flask_app._get_telemetry_store,
+            mock_client_cls,
+        )
+        self.assertFalse(bridge.start_if_enabled())  # skipped under unittest
+
+        poll_res = asyncio.run(bridge.poll_and_publish_once(mqtt_publish_fn=_fake_pub))
+        self.assertTrue(poll_res["ok"])
+        self.assertEqual(poll_res["chargepoints"], 1)
+        self.assertGreater(poll_res["entities"], 30)
+        self.assertTrue(any(t.startswith("homeassistant/light/") and r for t, _, r in published))
+        self.assertTrue(any(t == "chargeamps/ca-12345/state" for t, _, _ in published))
+
+        # Station commands
+        cmds = [
+            ("chargeamps/ca-12345/set/downlight", "OFF"),
+            ("chargeamps/ca-12345/set/dimmer", "High"),
+            ("chargeamps/ca-12345/set/led_ring/state", "OFF"),
+            ("chargeamps/ca-12345/set/led_ring/state", "ON"),
+            ("chargeamps/ca-12345/set/led_ring/brightness", "1"),
+            ("chargeamps/ca-12345/set/max_current", "20"),
+            ("chargeamps/ca-12345/set/reboot", "PRESS"),
+            # Connector commands
+            ("chargeamps/ca-12345/set/connector/1/mode", "Schedule"),
+            ("chargeamps/ca-12345/set/connector/1/enabled", "OFF"),
+            ("chargeamps/ca-12345/set/connector/1/rfid_lock", "OFF"),
+            ("chargeamps/ca-12345/set/connector/1/cable_lock", "ON"),
+            ("chargeamps/ca-12345/set/connector/1/max_current", "14"),
+            ("chargeamps/ca-12345/set/connector/1/remote_start", "PRESS"),
+            ("chargeamps/ca-12345/set/connector/1/remote_stop", "PRESS"),
+            ("chargeamps/ca-12345/set/connector/1/schedule_override", "PRESS"),
+        ]
+        for topic, payload in cmds:
+            ok = asyncio.run(bridge.handle_command_async(topic, payload, mqtt_publish_fn=_fake_pub))
+            self.assertTrue(ok, f"Command failed: {topic}={payload}")
+
+        # Verify LED ring state OFF -> ON remembered "High" level
+        sent_cp_settings = [call.args[0] for call in api_inst.set_chargepoint_settings.call_args_list]
+        self.assertEqual(sent_cp_settings[0].down_light, False)
+        self.assertEqual(sent_cp_settings[1].dimmer, "High")
+        self.assertEqual(sent_cp_settings[2].dimmer, "Off")
+        self.assertEqual(sent_cp_settings[3].dimmer, "High")
+        self.assertEqual(sent_cp_settings[4].dimmer, BRIGHTNESS_TO_DIMMER[1])
+        self.assertEqual(sent_cp_settings[5].max_current, 20.0)
+        api_inst.reboot.assert_awaited_once_with("CA-12345")
+
+        sent_conn_settings = [call.args[0] for call in api_inst.set_chargepoint_connector_settings.call_args_list]
+        self.assertEqual(sent_conn_settings[0].mode, "Schedule")
+        self.assertEqual(sent_conn_settings[1].mode, "Off")
+        self.assertFalse(sent_conn_settings[2].rfid_lock)
+        self.assertTrue(sent_conn_settings[3].cable_lock)
+        self.assertEqual(sent_conn_settings[4].max_current, 14.0)
+        api_inst.remote_start.assert_awaited_once()
+        api_inst.remote_stop.assert_awaited_once_with("CA-12345", 1)
+        api_inst.set_chargepoint_schedule_override.assert_awaited_once_with("CA-12345", 1)
+
+        # Invalid topics / payloads are rejected cleanly
+        self.assertFalse(asyncio.run(bridge.handle_command_async("other/topic", "ON", mqtt_publish_fn=_fake_pub)))
+        self.assertFalse(asyncio.run(bridge.handle_command_async("chargeamps/ca-12345/set/downlight", "maybe", mqtt_publish_fn=_fake_pub)))
+        self.assertFalse(asyncio.run(bridge.handle_command_async("chargeamps/unknown-cp/set/reboot", "PRESS", mqtt_publish_fn=_fake_pub)))
+        self.assertTrue(bridge.get_status()["entities_count"] > 30)
+
+    def test_mqtt_api_endpoints_and_rbac(self):
+        # Missing host when enabling -> 400
+        self.assertEqual(self.client.post("/api/config/mqtt", json={"enabled": True, "host": ""}).status_code, 400)
+        # Invalid port -> 400
+        self.assertEqual(
+            self.client.post("/api/config/mqtt", json={"enabled": True, "host": "broker", "port": 99999}).status_code,
+            400,
+        )
+        # Valid save
+        r_save = self.client.post(
+            "/api/config/mqtt",
+            json={
+                "enabled": True,
+                "host": "mqtt-secret.internal.lan",
+                "port": 1883,
+                "username": "ha",
+                "password": "mqtt-secret-password",
+                "use_tls": False,
+                "discovery_prefix": "homeassistant",
+                "base_topic": "chargeamps",
+                "poll_interval": 30,
+            },
+        )
+        self.assertEqual(r_save.status_code, 200)
+        mqtt_out = r_save.get_json()["mqtt"]
+        self.assertTrue(mqtt_out["is_active"])
+        self.assertTrue(mqtt_out["has_password"])
+        self.assertNotIn("mqtt-secret-password", json.dumps(mqtt_out))
+
+        # Test endpoint (mocked)
+        with patch("app.test_mqtt_connection", return_value=(True, "")):
+            r_ok = self.client.post("/api/config/mqtt/test", json={})
+            self.assertEqual(r_ok.status_code, 200)
+            self.assertIn("mqtt-secret.internal.lan:1883", r_ok.get_json()["message"])
+        with patch("app.test_mqtt_connection", return_value=(False, "Refused")):
+            self.assertEqual(self.client.post("/api/config/mqtt/test", json={}).status_code, 502)
+
+        # Env kill-switch blocks enabling
+        with patch.dict(os.environ, {"MQTT_ENABLED": "false"}):
+            self.assertEqual(self.client.post("/api/config/mqtt", json={"enabled": True}).status_code, 400)
+
+        # Direct test_mqtt_connection empty host check
+        ok, _ = test_mqtt_connection("")
+        self.assertFalse(ok)
+
+        # Admin HTML contains MQTT tab
+        admin_html = self.client.get("/").get_data(as_text=True)
+        self.assertIn('id="connPaneMqtt"', admin_html)
+
+        # Non-admin user receives 403 and no MQTT credentials in HTML
+        self.client.post("/api/users", json={"username": "viewer", "password": "ViewerPassword1!", "role": "user"})
+        viewer = flask_app.app.test_client()
+        viewer.post("/api/auth/login", json={"username": "viewer", "password": "ViewerPassword1!"})
+        self.assertEqual(viewer.post("/api/config/mqtt", json={"enabled": False}).status_code, 403)
+        self.assertEqual(viewer.post("/api/config/mqtt/test", json={}).status_code, 403)
+        viewer_html = viewer.get("/").get_data(as_text=True)
+        self.assertNotIn("mqtt-secret.internal.lan", viewer_html)
+        self.assertNotIn('id="connPaneMqtt"', viewer_html)
 
 
 if __name__ == "__main__":

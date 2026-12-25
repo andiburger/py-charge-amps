@@ -1,0 +1,1233 @@
+"""Home Assistant MQTT Auto-Discovery bridge for Charge Amps EAPI v5.
+
+Publishes all Charge Amps station and connector sensors, binary sensors,
+lights (downlight & LED ring with 3-step dimmer), switches (connector enable,
+RFID lock, cable lock), selects (mode, LED ring dimmer level), numbers
+(station/connector max current), and buttons (remote start/stop, schedule
+override, reboot) using Home Assistant MQTT Discovery.
+"""
+
+import asyncio
+from datetime import datetime, timezone
+import json
+import os
+import re
+import ssl
+import sys
+import threading
+from typing import Any, Callable
+
+from chargeampsdata import (
+    ChargePointConnectorSettings,
+    ChargePointSettings,
+    StartAuth,
+)
+from utils.logging_setup import get_logger
+
+log = get_logger("mqtt_ha")
+
+DIMMER_VALUES = ("Off", "Low", "Medium", "High")
+DIMMER_TO_BRIGHTNESS = {"Off": 0, "Low": 1, "Medium": 2, "High": 3}
+BRIGHTNESS_TO_DIMMER = {0: "Off", 1: "Low", 2: "Medium", 3: "High"}
+CONNECTOR_MODES = ("Off", "On", "Schedule")
+CONNECTED_STATES = frozenset({
+    "preparing",
+    "charging",
+    "suspendedev",
+    "suspendedevse",
+    "finishing",
+})
+
+_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_CMD_STATION_RE = re.compile(
+    r"^/([^/]+)/set/(downlight|dimmer|led_ring/state|led_ring/brightness|max_current|reboot)$"
+)
+_CMD_CONNECTOR_RE = re.compile(
+    r"^/([^/]+)/set/connector/(\d+)/(mode|enabled|rfid_lock|cable_lock|max_current|remote_start|remote_stop|schedule_override)$"
+)
+
+
+def _sanitize_id(raw: Any) -> str:
+    cleaned = _SAFE_ID_RE.sub("_", str(raw or "").strip()).strip("_")
+    return cleaned.lower() or "device"
+
+
+def _normalize_dimmer(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    for opt in DIMMER_VALUES:
+        if opt.lower() == val:
+            return opt
+    return "Off"
+
+
+def _normalize_mode(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("schedule", "scheduled"):
+        return "Schedule"
+    if val in ("on", "true", "1"):
+        return "On"
+    return "Off"
+
+
+def _parse_bool_payload(payload: str) -> bool | None:
+    norm = str(payload or "").strip().upper()
+    if norm in ("ON", "TRUE", "1", "YES"):
+        return True
+    if norm in ("OFF", "FALSE", "0", "NO"):
+        return False
+    return None
+
+
+def _iso_utc(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).isoformat(timespec="seconds")
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def build_discovery_messages(
+    cp: Any,
+    cp_settings: Any | None = None,
+    connector_settings_map: dict[int, Any] | None = None,
+    base_topic: str = "chargeamps",
+    discovery_prefix: str = "homeassistant",
+    has_price: bool = True,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Build Home Assistant MQTT Discovery `(topic, payload)` pairs for a ChargePoint."""
+    cp_id = str(getattr(cp, "id", ""))
+    cp_slug = _sanitize_id(cp_id)
+    node_id = f"chargeamps_{cp_slug}"
+    clean_base = base_topic.strip("/") or "chargeamps"
+    clean_prefix = discovery_prefix.strip("/") or "homeassistant"
+    availability_topic = f"{clean_base}/bridge/status"
+    station_state_topic = f"{clean_base}/{cp_slug}/state"
+    c_settings_map = connector_settings_map or {}
+
+    device_info: dict[str, Any] = {
+        "identifiers": [f"chargeamps_{cp_id}"],
+        "name": getattr(cp, "name", None) or cp_id,
+        "manufacturer": "Charge Amps",
+        "model": getattr(cp, "type", None) or "ChargePoint",
+    }
+    fw = getattr(cp, "firmware_version", None)
+    hw = getattr(cp, "hardware_version", None)
+    if fw:
+        device_info["sw_version"] = str(fw)
+    if hw:
+        device_info["hw_version"] = str(hw)
+
+    def _base_cfg(object_id: str, name: str, state_topic: str | None = None) -> dict[str, Any]:
+        cfg: dict[str, Any] = {
+            "name": name,
+            "unique_id": f"chargeamps_{cp_slug}_{object_id}",
+            "availability_topic": availability_topic,
+            "payload_available": "online",
+            "payload_not_available": "offline",
+            "device": device_info,
+        }
+        if state_topic is not None:
+            cfg["state_topic"] = state_topic
+        return cfg
+
+    msgs: list[tuple[str, dict[str, Any]]] = []
+
+    def _add(component: str, object_id: str, payload: dict[str, Any]) -> None:
+        topic = f"{clean_prefix}/{component}/{node_id}/{object_id}/config"
+        msgs.append((topic, payload))
+
+    # --- Station-level binary sensors & sensors ---
+    p = _base_cfg("connectivity", "Connectivity", station_state_topic)
+    p.update({
+        "device_class": "connectivity",
+        "value_template": "{{ value_json.online }}",
+        "payload_on": "ON",
+        "payload_off": "OFF",
+    })
+    _add("binary_sensor", "connectivity", p)
+
+    p = _base_cfg("load_balanced", "Load Balanced", station_state_topic)
+    p.update({
+        "entity_category": "diagnostic",
+        "value_template": "{{ value_json.is_loadbalanced }}",
+        "payload_on": "ON",
+        "payload_off": "OFF",
+    })
+    _add("binary_sensor", "load_balanced", p)
+
+    p = _base_cfg("status", "Status", station_state_topic)
+    p.update({
+        "device_class": "enum",
+        "options": ["Online", "Offline"],
+        "value_template": "{{ value_json.status }}",
+    })
+    _add("sensor", "status", p)
+
+    p = _base_cfg("total_power", "Total Power", station_state_topic)
+    p.update({
+        "unit_of_measurement": "kW",
+        "device_class": "power",
+        "state_class": "measurement",
+        "suggested_display_precision": 2,
+        "value_template": "{{ value_json.total_power_kw }}",
+    })
+    _add("sensor", "total_power", p)
+
+    p = _base_cfg("installation_current", "Installation Current", station_state_topic)
+    p.update({
+        "unit_of_measurement": "A",
+        "device_class": "current",
+        "entity_category": "diagnostic",
+        "value_template": "{{ value_json.installation_current }}",
+    })
+    _add("sensor", "installation_current", p)
+
+    p = _base_cfg("schedules_count", "Active Schedules", station_state_topic)
+    p.update({
+        "state_class": "measurement",
+        "entity_category": "diagnostic",
+        "icon": "mdi:calendar-clock",
+        "value_template": "{{ value_json.schedules_count }}",
+    })
+    _add("sensor", "schedules_count", p)
+
+    p = _base_cfg("firmware_version", "Firmware Version", station_state_topic)
+    p.update({
+        "entity_category": "diagnostic",
+        "icon": "mdi:chip",
+        "value_template": "{{ value_json.firmware_version }}",
+    })
+    _add("sensor", "firmware_version", p)
+
+    if has_price:
+        p = _base_cfg("electricity_price", "Electricity Price", station_state_topic)
+        p.update({
+            "unit_of_measurement": "EUR/kWh",
+            "state_class": "measurement",
+            "suggested_display_precision": 4,
+            "icon": "mdi:currency-eur",
+            "value_template": "{{ value_json.price_eur_kwh }}",
+        })
+        _add("sensor", "electricity_price", p)
+
+    # --- Station-level lights & controls ---
+    p = _base_cfg("downlight", "Downlight", station_state_topic)
+    p.update({
+        "schema": "default",
+        "state_value_template": "{{ value_json.down_light }}",
+        "command_topic": f"{clean_base}/{cp_slug}/set/downlight",
+        "payload_on": "ON",
+        "payload_off": "OFF",
+        "icon": "mdi:wall-sconce-flat",
+    })
+    _add("light", "downlight", p)
+
+    p = _base_cfg("led_ring", "LED Ring", station_state_topic)
+    p.update({
+        "schema": "default",
+        "state_value_template": "{{ value_json.led_ring_state }}",
+        "command_topic": f"{clean_base}/{cp_slug}/set/led_ring/state",
+        "brightness_state_topic": station_state_topic,
+        "brightness_value_template": "{{ value_json.led_ring_brightness }}",
+        "brightness_command_topic": f"{clean_base}/{cp_slug}/set/led_ring/brightness",
+        "brightness_scale": 3,
+        "on_command_type": "brightness",
+        "payload_on": "ON",
+        "payload_off": "OFF",
+        "icon": "mdi:led-outline",
+    })
+    _add("light", "led_ring", p)
+
+    p = _base_cfg("dimmer", "LED Ring Level", station_state_topic)
+    p.update({
+        "options": list(DIMMER_VALUES),
+        "entity_category": "config",
+        "value_template": "{{ value_json.dimmer }}",
+        "command_topic": f"{clean_base}/{cp_slug}/set/dimmer",
+        "icon": "mdi:brightness-6",
+    })
+    _add("select", "dimmer", p)
+
+    cp_max_cur = getattr(cp_settings, "max_current", None) if cp_settings else None
+    cp_inst_cur = getattr(cp_settings, "installation_current", None) if cp_settings else None
+    if cp_settings is not None and (cp_max_cur is not None or cp_inst_cur is not None):
+        p = _base_cfg("max_current", "Station Max Current", station_state_topic)
+        p.update({
+            "min": 6,
+            "max": max(16, int(cp_inst_cur or 32)),
+            "step": 1,
+            "unit_of_measurement": "A",
+            "device_class": "current",
+            "entity_category": "config",
+            "mode": "slider",
+            "value_template": "{{ value_json.max_current }}",
+            "command_topic": f"{clean_base}/{cp_slug}/set/max_current",
+        })
+        _add("number", "max_current", p)
+
+    p = _base_cfg("reboot", "Reboot")
+    p.update({
+        "device_class": "restart",
+        "entity_category": "config",
+        "command_topic": f"{clean_base}/{cp_slug}/set/reboot",
+        "payload_press": "PRESS",
+    })
+    _add("button", "reboot", p)
+
+    # --- Per-connector entities ---
+    connectors = list(getattr(cp, "connectors", None) or [])
+    for conn in connectors:
+        cid = int(getattr(conn, "connector_id", 1) or 1)
+        ctype = str(getattr(conn, "type", "Charger") or "Charger")
+        is_schuko = ctype.lower() == "schuko"
+        c_state_topic = f"{clean_base}/{cp_slug}/connector/{cid}/state"
+        c_prefix = f"c{cid}"
+        c_label = f"Connector {cid}"
+        c_settings = c_settings_map.get(cid)
+
+        p = _base_cfg(f"{c_prefix}_status", f"{c_label} Status", c_state_topic)
+        p.update({"value_template": "{{ value_json.status }}", "icon": "mdi:ev-station"})
+        _add("sensor", f"{c_prefix}_status", p)
+
+        p = _base_cfg(f"{c_prefix}_charging", f"{c_label} Charging", c_state_topic)
+        p.update({
+            "device_class": "battery_charging",
+            "value_template": "{{ value_json.is_charging }}",
+            "payload_on": "ON",
+            "payload_off": "OFF",
+        })
+        _add("binary_sensor", f"{c_prefix}_charging", p)
+
+        p = _base_cfg(f"{c_prefix}_connected", f"{c_label} Cable Connected", c_state_topic)
+        p.update({
+            "device_class": "plug",
+            "value_template": "{{ value_json.is_connected }}",
+            "payload_on": "ON",
+            "payload_off": "OFF",
+        })
+        _add("binary_sensor", f"{c_prefix}_connected", p)
+
+        p = _base_cfg(f"{c_prefix}_schedule_overridden", f"{c_label} Schedule Overridden", c_state_topic)
+        p.update({
+            "entity_category": "diagnostic",
+            "value_template": "{{ value_json.schedule_overridden }}",
+            "payload_on": "ON",
+            "payload_off": "OFF",
+        })
+        _add("binary_sensor", f"{c_prefix}_schedule_overridden", p)
+
+        p = _base_cfg(f"{c_prefix}_power", f"{c_label} Power", c_state_topic)
+        p.update({
+            "unit_of_measurement": "kW",
+            "device_class": "power",
+            "state_class": "measurement",
+            "suggested_display_precision": 2,
+            "value_template": "{{ value_json.power_kw }}",
+        })
+        _add("sensor", f"{c_prefix}_power", p)
+
+        p = _base_cfg(f"{c_prefix}_session_energy", f"{c_label} Session Energy", c_state_topic)
+        p.update({
+            "unit_of_measurement": "kWh",
+            "device_class": "energy",
+            "state_class": "total_increasing",
+            "suggested_display_precision": 3,
+            "value_template": "{{ value_json.session_kwh }}",
+        })
+        _add("sensor", f"{c_prefix}_session_energy", p)
+
+        if has_price:
+            p = _base_cfg(f"{c_prefix}_session_cost", f"{c_label} Session Cost", c_state_topic)
+            p.update({
+                "unit_of_measurement": "EUR",
+                "device_class": "monetary",
+                "state_class": "total",
+                "suggested_display_precision": 2,
+                "value_template": "{{ value_json.session_cost_eur }}",
+            })
+            _add("sensor", f"{c_prefix}_session_cost", p)
+
+        p = _base_cfg(f"{c_prefix}_active_phases", f"{c_label} Active Phases", c_state_topic)
+        p.update({
+            "state_class": "measurement",
+            "icon": "mdi:sine-wave",
+            "value_template": "{{ value_json.phases }}",
+        })
+        _add("sensor", f"{c_prefix}_active_phases", p)
+
+        p = _base_cfg(f"{c_prefix}_session_type", f"{c_label} Session Type", c_state_topic)
+        p.update({
+            "entity_category": "diagnostic",
+            "value_template": "{{ value_json.session_type }}",
+        })
+        _add("sensor", f"{c_prefix}_session_type", p)
+
+        p = _base_cfg(f"{c_prefix}_session_id", f"{c_label} Session ID", c_state_topic)
+        p.update({
+            "entity_category": "diagnostic",
+            "value_template": "{{ value_json.session_id }}",
+        })
+        _add("sensor", f"{c_prefix}_session_id", p)
+
+        p = _base_cfg(f"{c_prefix}_session_start", f"{c_label} Session Start", c_state_topic)
+        p.update({
+            "device_class": "timestamp",
+            "value_template": "{{ value_json.start_time }}",
+        })
+        _add("sensor", f"{c_prefix}_session_start", p)
+
+        p = _base_cfg(f"{c_prefix}_connector_type", f"{c_label} Type", c_state_topic)
+        p.update({
+            "entity_category": "diagnostic",
+            "value_template": "{{ value_json.connector_type }}",
+        })
+        _add("sensor", f"{c_prefix}_connector_type", p)
+
+        p = _base_cfg(f"{c_prefix}_installation_current", f"{c_label} Installation Current", c_state_topic)
+        p.update({
+            "unit_of_measurement": "A",
+            "device_class": "current",
+            "entity_category": "diagnostic",
+            "value_template": "{{ value_json.installation_current }}",
+        })
+        _add("sensor", f"{c_prefix}_installation_current", p)
+
+        # Per-phase electrical sensors (L1 only for Schuko, L1-L3 otherwise)
+        phase_nums = (1,) if is_schuko else (1, 2, 3)
+        for pn in phase_nums:
+            pk = f"l{pn}"
+            p = _base_cfg(f"{c_prefix}_{pk}_current", f"{c_label} L{pn} Current", c_state_topic)
+            p.update({
+                "unit_of_measurement": "A",
+                "device_class": "current",
+                "state_class": "measurement",
+                "suggested_display_precision": 2,
+                "value_template": f"{{{{ value_json.{pk}_current }}}}",
+            })
+            _add("sensor", f"{c_prefix}_{pk}_current", p)
+
+            p = _base_cfg(f"{c_prefix}_{pk}_voltage", f"{c_label} L{pn} Voltage", c_state_topic)
+            p.update({
+                "unit_of_measurement": "V",
+                "device_class": "voltage",
+                "state_class": "measurement",
+                "suggested_display_precision": 1,
+                "value_template": f"{{{{ value_json.{pk}_voltage }}}}",
+            })
+            _add("sensor", f"{c_prefix}_{pk}_voltage", p)
+
+            p = _base_cfg(f"{c_prefix}_{pk}_power", f"{c_label} L{pn} Power", c_state_topic)
+            p.update({
+                "unit_of_measurement": "kW",
+                "device_class": "power",
+                "state_class": "measurement",
+                "suggested_display_precision": 2,
+                "value_template": f"{{{{ value_json.{pk}_power_kw }}}}",
+            })
+            _add("sensor", f"{c_prefix}_{pk}_power", p)
+
+        # Per-connector controls
+        p = _base_cfg(f"{c_prefix}_mode", f"{c_label} Mode", c_state_topic)
+        p.update({
+            "options": list(CONNECTOR_MODES),
+            "value_template": "{{ value_json.mode }}",
+            "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/mode",
+            "icon": "mdi:ev-plug-type2",
+        })
+        _add("select", f"{c_prefix}_mode", p)
+
+        p = _base_cfg(f"{c_prefix}_enabled", f"{c_label} Enabled", c_state_topic)
+        p.update({
+            "value_template": "{{ value_json.enabled }}",
+            "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/enabled",
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "icon": "mdi:power",
+        })
+        _add("switch", f"{c_prefix}_enabled", p)
+
+        p = _base_cfg(f"{c_prefix}_rfid_lock", f"{c_label} RFID Lock", c_state_topic)
+        p.update({
+            "entity_category": "config",
+            "value_template": "{{ value_json.rfid_lock }}",
+            "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/rfid_lock",
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "icon": "mdi:credit-card-wireless",
+        })
+        _add("switch", f"{c_prefix}_rfid_lock", p)
+
+        p = _base_cfg(f"{c_prefix}_cable_lock", f"{c_label} Cable Lock", c_state_topic)
+        p.update({
+            "entity_category": "config",
+            "value_template": "{{ value_json.cable_lock }}",
+            "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/cable_lock",
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "icon": "mdi:lock",
+        })
+        _add("switch", f"{c_prefix}_cable_lock", p)
+
+        c_inst_cur = getattr(c_settings, "installation_current", None) if c_settings else None
+        max_slider = 16 if is_schuko else max(16, int(c_inst_cur or 32))
+        p = _base_cfg(f"{c_prefix}_max_current", f"{c_label} Max Current", c_state_topic)
+        p.update({
+            "min": 6,
+            "max": max_slider,
+            "step": 1,
+            "unit_of_measurement": "A",
+            "device_class": "current",
+            "mode": "slider",
+            "value_template": "{{ value_json.max_current }}",
+            "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/max_current",
+        })
+        _add("number", f"{c_prefix}_max_current", p)
+
+        p = _base_cfg(f"{c_prefix}_remote_start", f"{c_label} Remote Start")
+        p.update({
+            "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/remote_start",
+            "payload_press": "PRESS",
+            "icon": "mdi:play-circle-outline",
+        })
+        _add("button", f"{c_prefix}_remote_start", p)
+
+        p = _base_cfg(f"{c_prefix}_remote_stop", f"{c_label} Remote Stop")
+        p.update({
+            "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/remote_stop",
+            "payload_press": "PRESS",
+            "icon": "mdi:stop-circle-outline",
+        })
+        _add("button", f"{c_prefix}_remote_stop", p)
+
+        p = _base_cfg(f"{c_prefix}_schedule_override", f"{c_label} Override Schedule")
+        p.update({
+            "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/schedule_override",
+            "payload_press": "PRESS",
+            "icon": "mdi:calendar-clock",
+        })
+        _add("button", f"{c_prefix}_schedule_override", p)
+
+    return msgs
+
+
+def build_state_payloads(
+    cp: Any,
+    cp_status: Any | None,
+    cp_settings: Any | None,
+    connector_settings_map: dict[int, Any] | None,
+    override_map: dict[int, bool] | None,
+    schedules: list[Any] | None,
+    price_kwh: float | None,
+) -> tuple[dict[str, Any], dict[int, dict[str, Any]]]:
+    """Build retained JSON state dictionaries for a station and each connector."""
+    c_settings_map = connector_settings_map or {}
+    ovr_map = override_map or {}
+    status_by_conn = {
+        int(getattr(cs, "connector_id", 1) or 1): cs
+        for cs in (getattr(cp_status, "connector_statuses", None) or [])
+    }
+
+    connector_states: dict[int, dict[str, Any]] = {}
+    total_power_kw = 0.0
+
+    for conn in getattr(cp, "connectors", None) or []:
+        cid = int(getattr(conn, "connector_id", 1) or 1)
+        ctype = str(getattr(conn, "type", "Charger") or "Charger")
+        cs = status_by_conn.get(cid)
+        c_set = c_settings_map.get(cid)
+
+        phases_data = {
+            1: {"current": 0.0, "voltage": 0.0, "power_kw": 0.0},
+            2: {"current": 0.0, "voltage": 0.0, "power_kw": 0.0},
+            3: {"current": 0.0, "voltage": 0.0, "power_kw": 0.0},
+        }
+        meas_watts = 0.0
+        phases_active = 0
+        for idx, m in enumerate(getattr(cs, "measurements", None) or [] if cs else []):
+            cur = max(0.0, float(getattr(m, "current", 0.0) or 0.0))
+            volt = max(0.0, float(getattr(m, "voltage", 0.0) or 0.0))
+            watts = cur * volt
+            meas_watts += watts
+            if cur > 0.1:
+                phases_active += 1
+            raw_phase = str(getattr(m, "phase", "") or "").strip().upper()
+            if raw_phase in ("L1", "1", "L1-N"):
+                p_idx = 1
+            elif raw_phase in ("L2", "2", "L2-N"):
+                p_idx = 2
+            elif raw_phase in ("L3", "3", "L3-N"):
+                p_idx = 3
+            else:
+                p_idx = min(3, idx + 1)
+            phases_data[p_idx]["current"] += cur
+            phases_data[p_idx]["voltage"] = volt if volt > 0 else phases_data[p_idx]["voltage"]
+            phases_data[p_idx]["power_kw"] += watts / 1000.0
+
+        api_power_kw = getattr(cs, "charging_power_kw", None) if cs else None
+        if api_power_kw is not None and float(api_power_kw or 0.0) > 0:
+            power_kw = round(float(api_power_kw), 2)
+        else:
+            power_kw = round(meas_watts / 1000.0, 2)
+        total_power_kw += power_kw
+
+        conn_status_str = str(getattr(cs, "status", None) or "Unknown") if cs else "Unknown"
+        status_norm = conn_status_str.strip().lower()
+        is_charging = status_norm == "charging" or power_kw > 0.05
+        is_connected = status_norm in CONNECTED_STATES or power_kw > 0.05
+        session_kwh = round(max(0.0, float(getattr(cs, "total_consumption_kwh", 0.0) or 0.0)), 3) if cs else 0.0
+        session_cost = (
+            round((session_kwh * float(price_kwh)) / 100.0, 2)
+            if price_kwh is not None
+            else None
+        )
+        raw_sid = getattr(cs, "session_id", None) if cs else None
+        mode = _normalize_mode(getattr(c_set, "mode", "Off")) if c_set else "Off"
+        max_cur_raw = getattr(c_set, "max_current", None) if c_set else None
+        inst_cur_raw = getattr(c_set, "installation_current", None) if c_set else None
+
+        connector_states[cid] = {
+            "status": conn_status_str,
+            "is_charging": "ON" if is_charging else "OFF",
+            "is_connected": "ON" if is_connected else "OFF",
+            "schedule_overridden": "ON" if ovr_map.get(cid, False) else "OFF",
+            "power_kw": power_kw,
+            "session_kwh": session_kwh,
+            "session_cost_eur": session_cost,
+            "phases": phases_active,
+            "session_type": getattr(cs, "session_type", None) if cs else None,
+            "session_id": str(raw_sid) if raw_sid is not None else None,
+            "start_time": _iso_utc(getattr(cs, "start_time", None)) if cs else None,
+            "connector_type": ctype,
+            "installation_current": int(inst_cur_raw) if inst_cur_raw is not None else None,
+            "l1_current": round(phases_data[1]["current"], 2),
+            "l1_voltage": round(phases_data[1]["voltage"], 1),
+            "l1_power_kw": round(phases_data[1]["power_kw"], 2),
+            "l2_current": round(phases_data[2]["current"], 2),
+            "l2_voltage": round(phases_data[2]["voltage"], 1),
+            "l2_power_kw": round(phases_data[2]["power_kw"], 2),
+            "l3_current": round(phases_data[3]["current"], 2),
+            "l3_voltage": round(phases_data[3]["voltage"], 1),
+            "l3_power_kw": round(phases_data[3]["power_kw"], 2),
+            "mode": mode,
+            "enabled": "ON" if mode == "On" else "OFF",
+            "rfid_lock": "ON" if (c_set and bool(getattr(c_set, "rfid_lock", False))) else "OFF",
+            "cable_lock": "ON" if (c_set and bool(getattr(c_set, "cable_lock", False))) else "OFF",
+            "max_current": round(float(max_cur_raw), 1) if max_cur_raw is not None else None,
+        }
+
+    station_status = str(getattr(cp_status, "status", None) or "Offline") if cp_status else "Offline"
+    dimmer_str = _normalize_dimmer(getattr(cp_settings, "dimmer", "Off")) if cp_settings else "Off"
+    brightness = DIMMER_TO_BRIGHTNESS.get(dimmer_str, 0)
+    down_light = bool(getattr(cp_settings, "down_light", False)) if cp_settings else False
+    cp_max_cur = getattr(cp_settings, "max_current", None) if cp_settings else None
+    cp_inst_cur = getattr(cp_settings, "installation_current", None) if cp_settings else None
+    active_schedules = sum(1 for sc in (schedules or []) if getattr(sc, "active", False))
+
+    station_state: dict[str, Any] = {
+        "status": station_status,
+        "online": "ON" if station_status.lower() == "online" else "OFF",
+        "is_loadbalanced": "ON" if bool(getattr(cp, "is_loadbalanced", False)) else "OFF",
+        "total_power_kw": round(total_power_kw, 2),
+        "installation_current": int(cp_inst_cur) if cp_inst_cur is not None else None,
+        "schedules_count": active_schedules,
+        "firmware_version": str(getattr(cp, "firmware_version", "") or ""),
+        "price_eur_kwh": round(float(price_kwh) / 100.0, 4) if price_kwh is not None else None,
+        "down_light": "ON" if down_light else "OFF",
+        "dimmer": dimmer_str,
+        "led_ring_state": "ON" if brightness > 0 else "OFF",
+        "led_ring_brightness": brightness,
+        "max_current": round(float(cp_max_cur), 1) if cp_max_cur is not None else None,
+    }
+    return station_state, connector_states
+
+
+def _create_paho_client(client_id: str, username: str, password: str, use_tls: bool):
+    import paho.mqtt.client as mqtt
+
+    client = mqtt.Client(
+        callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+        client_id=client_id,
+    )
+    if username:
+        client.username_pw_set(username, password or None)
+    if use_tls:
+        client.tls_set(cert_reqs=ssl.CERT_REQUIRED)
+    return client
+
+
+def test_mqtt_connection(
+    host: str,
+    port: int = 1883,
+    username: str = "",
+    password: str = "",
+    use_tls: bool = False,
+    timeout: float = 5.0,
+) -> tuple[bool, str]:
+    """Perform a short synchronous MQTT broker connectivity and authentication check."""
+    clean_host = (host or "").strip()
+    if not clean_host:
+        return False, "Missing MQTT broker host."
+
+    result_event = threading.Event()
+    outcome: dict[str, Any] = {"ok": False, "error": "Connection timed out."}
+
+    try:
+        client = _create_paho_client(
+            client_id="py-charge-amps-test",
+            username=username,
+            password=password,
+            use_tls=use_tls,
+        )
+
+        def _on_connect(_client, _userdata, _flags, reason_code, _properties):
+            if hasattr(reason_code, "is_failure") and reason_code.is_failure:
+                outcome["ok"] = False
+                outcome["error"] = str(reason_code)
+            else:
+                outcome["ok"] = True
+                outcome["error"] = ""
+            result_event.set()
+
+        client.on_connect = _on_connect
+        client.connect(clean_host, int(port), keepalive=15)
+        client.loop_start()
+        try:
+            result_event.wait(timeout=max(1.0, float(timeout)))
+        finally:
+            try:
+                client.disconnect()
+            except Exception:
+                pass
+            client.loop_stop()
+        return bool(outcome["ok"]), str(outcome["error"])
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+class ChargeAmpsMqttBridge:
+    """Thread-safe Home Assistant MQTT Auto-Discovery and command bridge."""
+
+    def __init__(
+        self,
+        cfg_getter: Callable,
+        key_getter: Callable,
+        telemetry_store_getter: Callable | None,
+        client_cls: Any,
+    ):
+        self._cfg_getter = cfg_getter
+        self._key_getter = key_getter
+        self._telemetry_store_getter = telemetry_store_getter
+        self._client_cls = client_cls
+
+        self._state_lock = threading.RLock()
+        self._lifecycle_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._mqtt_client: Any = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+        self._slug_to_cp_id: dict[str, str] = {}
+        self._last_led_level: dict[str, str] = {}
+        self._discovery_published = False
+
+        self._running = False
+        self._connected = False
+        self._last_sync: str | None = None
+        self._last_error: str | None = None
+        self._entities_count = 0
+        self._chargepoints_count = 0
+
+    def get_status(self) -> dict[str, Any]:
+        with self._state_lock:
+            return {
+                "running": self._running,
+                "connected": self._connected,
+                "last_sync": self._last_sync,
+                "last_error": self._last_error,
+                "entities_count": self._entities_count,
+                "chargepoints_count": self._chargepoints_count,
+            }
+
+    def start_if_enabled(self) -> bool:
+        """Start the MQTT bridge thread if enabled & configured (disabled in unit tests)."""
+        if "unittest" in sys.modules or os.getenv("PYTEST_CURRENT_TEST"):
+            return False
+        mqtt_cfg = self._cfg_getter().get_mqtt_config(self._key_getter())
+        if not mqtt_cfg.get("is_active"):
+            return False
+        self.reconfigure()
+        return True
+
+    def reconfigure(self) -> None:
+        """Reload MQTT configuration and start, stop, or restart the bridge cleanly."""
+        self.stop()
+        if "unittest" in sys.modules or os.getenv("PYTEST_CURRENT_TEST"):
+            return
+        mqtt_cfg = self._cfg_getter().get_mqtt_config(self._key_getter())
+        if not mqtt_cfg.get("is_active"):
+            return
+        with self._lifecycle_lock:
+            self._stop_event.clear()
+            self._discovery_published = False
+            self._thread = threading.Thread(
+                target=self._run_worker,
+                args=(mqtt_cfg,),
+                name="chargeamps-mqtt-ha",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def stop(self) -> None:
+        """Gracefully publish offline availability and terminate the MQTT worker."""
+        with self._lifecycle_lock:
+            self._stop_event.set()
+            mqtt_client = self._mqtt_client
+            self._mqtt_client = None
+            thread = self._thread
+            self._thread = None
+
+        if mqtt_client is not None:
+            try:
+                mqtt_cfg = self._cfg_getter().get_mqtt_config(self._key_getter())
+                avail_topic = f"{mqtt_cfg['base_topic']}/bridge/status"
+                mqtt_client.publish(avail_topic, "offline", qos=1, retain=True)
+            except Exception:
+                pass
+            try:
+                mqtt_client.disconnect()
+            except Exception:
+                pass
+            try:
+                mqtt_client.loop_stop()
+            except Exception:
+                pass
+
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=3.0)
+
+        with self._state_lock:
+            self._running = False
+            self._connected = False
+
+    def _run_worker(self, mqtt_cfg: dict[str, Any]) -> None:
+        base_topic = mqtt_cfg["base_topic"]
+        avail_topic = f"{base_topic}/bridge/status"
+        poll_interval = int(mqtt_cfg.get("poll_interval", 30))
+
+        with self._state_lock:
+            self._running = True
+            self._last_error = None
+
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+
+        try:
+            client = _create_paho_client(
+                client_id=mqtt_cfg["client_id"],
+                username=mqtt_cfg["username"],
+                password=mqtt_cfg["password"],
+                use_tls=mqtt_cfg["use_tls"],
+            )
+            client.will_set(avail_topic, "offline", qos=1, retain=True)
+            client.reconnect_delay_set(min_delay=2, max_delay=60)
+
+            def _on_connect(c, _userdata, _flags, reason_code, _properties):
+                if hasattr(reason_code, "is_failure") and reason_code.is_failure:
+                    log.warning("MQTT connection rejected: %s", reason_code)
+                    with self._state_lock:
+                        self._connected = False
+                        self._last_error = str(reason_code)
+                    return
+                log.info("Connected to MQTT broker %s:%d", mqtt_cfg["host"], mqtt_cfg["port"])
+                with self._state_lock:
+                    self._connected = True
+                    self._last_error = None
+                    self._discovery_published = False
+                c.subscribe(f"{base_topic}/+/set/#", qos=1)
+                c.subscribe(f"{mqtt_cfg['discovery_prefix']}/status", qos=0)
+                c.publish(avail_topic, "online", qos=1, retain=True)
+
+            def _on_disconnect(_c, _userdata, _flags, _reason_code, _properties):
+                with self._state_lock:
+                    self._connected = False
+
+            def _on_message(_c, _userdata, msg):
+                payload_text = msg.payload.decode("utf-8", errors="ignore").strip()
+                if msg.topic == f"{mqtt_cfg['discovery_prefix']}/status":
+                    if payload_text.lower() == "online":
+                        with self._state_lock:
+                            self._discovery_published = False
+                    return
+                if not self._stop_event.is_set() and self._loop is not None:
+                    asyncio.run_coroutine_threadsafe(
+                        self.handle_command_async(msg.topic, payload_text),
+                        self._loop,
+                    )
+
+            client.on_connect = _on_connect
+            client.on_disconnect = _on_disconnect
+            client.on_message = _on_message
+
+            self._mqtt_client = client
+            client.connect_async(mqtt_cfg["host"], int(mqtt_cfg["port"]), keepalive=60)
+            client.loop_start()
+
+            def _publish(topic: str, payload: str, retain: bool = False) -> None:
+                client.publish(topic, payload, qos=1, retain=retain)
+
+            while not self._stop_event.is_set():
+                if self._connected:
+                    try:
+                        loop.run_until_complete(
+                            self.poll_and_publish_once(mqtt_publish_fn=_publish)
+                        )
+                    except Exception as exc:
+                        log.warning("MQTT poll/publish failed (%s): %s", type(exc).__name__, exc)
+                        with self._state_lock:
+                            self._last_error = f"{type(exc).__name__}: {exc}"
+                self._stop_event.wait(timeout=poll_interval)
+        except Exception as exc:
+            log.warning("MQTT worker exited (%s): %s", type(exc).__name__, exc)
+            with self._state_lock:
+                self._last_error = f"{type(exc).__name__}: {exc}"
+        finally:
+            with self._state_lock:
+                self._running = False
+                self._connected = False
+            self._loop = None
+            loop.close()
+
+    def _publish_with_active_client(self, topic: str, payload: str, retain: bool = False) -> None:
+        client = self._mqtt_client
+        if client is not None:
+            client.publish(topic, payload, qos=1, retain=retain)
+
+    async def poll_and_publish_once(
+        self,
+        client_cls: Any = None,
+        mqtt_publish_fn: Callable[[str, str, bool], None] | None = None,
+        force_discovery: bool = False,
+    ) -> dict[str, Any]:
+        """Fetch live Charge Amps state/settings and publish HA discovery + state JSON."""
+        cfg = self._cfg_getter()
+        key = self._key_getter()
+        conn = cfg.get_connection_config(key)
+        mqtt_cfg = cfg.get_mqtt_config(key)
+        if not conn.get("is_configured"):
+            return {"ok": False, "error": "Charge Amps API not configured."}
+
+        publish = mqtt_publish_fn or self._publish_with_active_client
+        base_topic = mqtt_cfg["base_topic"]
+        disc_prefix = mqtt_cfg["discovery_prefix"]
+        price_kwh = cfg.get_price_kwh()
+        cls_to_use = client_cls or self._client_cls
+        telemetry_store = self._telemetry_store_getter() if self._telemetry_store_getter else None
+
+        publish_discovery = force_discovery or not self._discovery_published
+        total_entities = 0
+        published_states: dict[str, dict[str, Any]] = {}
+
+        async with cls_to_use(
+            conn["email"], conn["password"], conn["api_key"], conn["base_url"]
+        ) as api_client:
+            charge_points = await api_client.get_chargepoints() or []
+            for cp in charge_points:
+                cp_id = str(cp.id)
+                cp_slug = _sanitize_id(cp_id)
+                with self._state_lock:
+                    self._slug_to_cp_id[cp_slug] = cp_id
+
+                cp_status = None
+                try:
+                    cp_status = await api_client.get_chargepoint_status(cp_id)
+                    if telemetry_store is not None:
+                        telemetry_store.record_chargepoint_status(cp_id, cp.name or cp_id, cp_status)
+                except Exception as exc:
+                    log.debug("MQTT status fetch failed for %s (%s)", cp_id, type(exc).__name__)
+
+                cp_settings = None
+                try:
+                    cp_settings = await api_client.get_chargepoint_settings(cp_id)
+                    if cp_settings is not None:
+                        d_norm = _normalize_dimmer(getattr(cp_settings, "dimmer", "Off"))
+                        if d_norm != "Off":
+                            with self._state_lock:
+                                self._last_led_level[cp_id] = d_norm
+                except Exception as exc:
+                    log.debug("MQTT settings fetch failed for %s (%s)", cp_id, type(exc).__name__)
+
+                c_settings_map: dict[int, Any] = {}
+                for c in getattr(cp, "connectors", None) or []:
+                    cid = int(getattr(c, "connector_id", 1) or 1)
+                    try:
+                        c_settings_map[cid] = await api_client.get_chargepoint_connector_settings(cp_id, cid)
+                    except Exception as exc:
+                        log.debug(
+                            "MQTT connector settings fetch failed for %s/%d (%s)",
+                            cp_id,
+                            cid,
+                            type(exc).__name__,
+                        )
+
+                override_map: dict[int, bool] = {}
+                try:
+                    ovrs = await api_client.get_chargepoint_override_statuses(cp_id)
+                    for ov in ovrs or []:
+                        override_map[int(ov.connector_id)] = bool(
+                            ov.overridden if hasattr(ov, "overridden") else getattr(ov, "is_overriden", False)
+                        )
+                except Exception as exc:
+                    log.debug("MQTT override fetch failed for %s (%s)", cp_id, type(exc).__name__)
+
+                schedules = []
+                try:
+                    schedules = await api_client.get_chargepoint_schedules(cp_id) or []
+                except Exception as exc:
+                    log.debug("MQTT schedules fetch failed for %s (%s)", cp_id, type(exc).__name__)
+
+                disc_msgs = build_discovery_messages(
+                    cp=cp,
+                    cp_settings=cp_settings,
+                    connector_settings_map=c_settings_map,
+                    base_topic=base_topic,
+                    discovery_prefix=disc_prefix,
+                    has_price=True,
+                )
+                total_entities += len(disc_msgs)
+                if publish_discovery:
+                    for disc_topic, disc_payload in disc_msgs:
+                        publish(disc_topic, json.dumps(disc_payload, separators=(",", ":")), True)
+
+                station_state, conn_states = build_state_payloads(
+                    cp=cp,
+                    cp_status=cp_status,
+                    cp_settings=cp_settings,
+                    connector_settings_map=c_settings_map,
+                    override_map=override_map,
+                    schedules=schedules,
+                    price_kwh=price_kwh,
+                )
+                publish(
+                    f"{base_topic}/{cp_slug}/state",
+                    json.dumps(station_state, separators=(",", ":")),
+                    True,
+                )
+                published_states[cp_id] = station_state
+                for cid, c_state in conn_states.items():
+                    publish(
+                        f"{base_topic}/{cp_slug}/connector/{cid}/state",
+                        json.dumps(c_state, separators=(",", ":")),
+                        True,
+                    )
+
+        with self._state_lock:
+            self._discovery_published = True
+            self._chargepoints_count = len(published_states)
+            self._entities_count = total_entities
+            self._last_sync = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            self._last_error = None
+
+        return {
+            "ok": True,
+            "chargepoints": len(published_states),
+            "entities": total_entities,
+            "states": published_states,
+        }
+
+    async def handle_command_async(
+        self,
+        topic: str,
+        payload: str,
+        client_cls: Any = None,
+        mqtt_publish_fn: Callable[[str, str, bool], None] | None = None,
+    ) -> bool:
+        """Handle an incoming Home Assistant MQTT command and refresh state."""
+        cfg = self._cfg_getter()
+        key = self._key_getter()
+        conn = cfg.get_connection_config(key)
+        mqtt_cfg = cfg.get_mqtt_config(key)
+        if not conn.get("is_configured"):
+            return False
+
+        base_topic = mqtt_cfg["base_topic"].strip("/")
+        if not topic.startswith(base_topic + "/"):
+            return False
+        suffix = topic[len(base_topic):]
+
+        station_match = _CMD_STATION_RE.match(suffix)
+        conn_match = _CMD_CONNECTOR_RE.match(suffix)
+        if not station_match and not conn_match:
+            return False
+
+        cls_to_use = client_cls or self._client_cls
+        cp_slug = station_match.group(1) if station_match else conn_match.group(1)
+
+        with self._state_lock:
+            cp_id = self._slug_to_cp_id.get(cp_slug)
+
+        async with cls_to_use(
+            conn["email"], conn["password"], conn["api_key"], conn["base_url"]
+        ) as api_client:
+            if not cp_id:
+                for cp in await api_client.get_chargepoints() or []:
+                    slug = _sanitize_id(cp.id)
+                    with self._state_lock:
+                        self._slug_to_cp_id[slug] = str(cp.id)
+                    if slug == cp_slug:
+                        cp_id = str(cp.id)
+            if not cp_id:
+                log.warning("MQTT command ignored: unknown chargepoint slug=%s", cp_slug)
+                return False
+
+            handled = False
+            if station_match:
+                action = station_match.group(2)
+                if action == "reboot":
+                    await api_client.reboot(cp_id)
+                    log.info("MQTT command executed: reboot chargepoint=%s", cp_id)
+                    handled = True
+                elif action in ("downlight", "dimmer", "led_ring/state", "led_ring/brightness", "max_current"):
+                    current = await api_client.get_chargepoint_settings(cp_id)
+                    dimmer = _normalize_dimmer(getattr(current, "dimmer", "Off"))
+                    down_light = bool(getattr(current, "down_light", False))
+                    max_cur = getattr(current, "max_current", None)
+
+                    if action == "downlight":
+                        parsed = _parse_bool_payload(payload)
+                        if parsed is not None:
+                            down_light = parsed
+                            handled = True
+                    elif action == "dimmer":
+                        cand = _normalize_dimmer(payload)
+                        if payload.strip().lower() in {d.lower() for d in DIMMER_VALUES}:
+                            dimmer = cand
+                            if dimmer != "Off":
+                                with self._state_lock:
+                                    self._last_led_level[cp_id] = dimmer
+                            handled = True
+                    elif action == "led_ring/state":
+                        parsed = _parse_bool_payload(payload)
+                        if parsed is False:
+                            if dimmer != "Off":
+                                with self._state_lock:
+                                    self._last_led_level[cp_id] = dimmer
+                            dimmer = "Off"
+                            handled = True
+                        elif parsed is True:
+                            with self._state_lock:
+                                dimmer = self._last_led_level.get(cp_id, "Medium")
+                            handled = True
+                    elif action == "led_ring/brightness":
+                        try:
+                            level = max(0, min(3, int(round(float(payload)))))
+                            dimmer = BRIGHTNESS_TO_DIMMER[level]
+                            if dimmer != "Off":
+                                with self._state_lock:
+                                    self._last_led_level[cp_id] = dimmer
+                            handled = True
+                        except (TypeError, ValueError):
+                            handled = False
+                    elif action == "max_current":
+                        try:
+                            val = float(payload.replace(",", "."))
+                            max_limit = float(getattr(current, "installation_current", None) or 32)
+                            max_cur = round(max(6.0, min(max_limit, val)), 1)
+                            handled = True
+                        except (TypeError, ValueError):
+                            handled = False
+
+                    if handled:
+                        updated = ChargePointSettings(
+                            id=cp_id,
+                            dimmer=dimmer,
+                            down_light=down_light,
+                            max_current=max_cur,
+                        )
+                        await api_client.set_chargepoint_settings(updated)
+                        log.info(
+                            "MQTT command executed: %s=%s on chargepoint=%s",
+                            action,
+                            payload,
+                            cp_id,
+                        )
+            elif conn_match:
+                cid = int(conn_match.group(2))
+                action = conn_match.group(3)
+                if action == "remote_start":
+                    auth = StartAuth(
+                        rfid_length=0,
+                        rfid_format="Hex",
+                        rfid="",
+                        external_transaction_id=f"ha-mqtt-{int(datetime.now(timezone.utc).timestamp())}",
+                    )
+                    await api_client.remote_start(cp_id, cid, auth)
+                    log.info("MQTT command executed: remote_start %s/%d", cp_id, cid)
+                    handled = True
+                elif action == "remote_stop":
+                    await api_client.remote_stop(cp_id, cid)
+                    log.info("MQTT command executed: remote_stop %s/%d", cp_id, cid)
+                    handled = True
+                elif action == "schedule_override":
+                    await api_client.set_chargepoint_schedule_override(cp_id, cid)
+                    log.info("MQTT command executed: schedule_override %s/%d", cp_id, cid)
+                    handled = True
+                elif action in ("mode", "enabled", "rfid_lock", "cable_lock", "max_current"):
+                    current = await api_client.get_chargepoint_connector_settings(cp_id, cid)
+                    mode = _normalize_mode(getattr(current, "mode", "Off"))
+                    rfid_lock = bool(getattr(current, "rfid_lock", False))
+                    cable_lock = bool(getattr(current, "cable_lock", False))
+                    max_cur = getattr(current, "max_current", None)
+
+                    if action == "mode":
+                        if payload.strip().lower() in ("off", "on", "schedule", "scheduled"):
+                            mode = _normalize_mode(payload)
+                            handled = True
+                    elif action == "enabled":
+                        parsed = _parse_bool_payload(payload)
+                        if parsed is not None:
+                            mode = "On" if parsed else "Off"
+                            handled = True
+                    elif action == "rfid_lock":
+                        parsed = _parse_bool_payload(payload)
+                        if parsed is not None:
+                            rfid_lock = parsed
+                            handled = True
+                    elif action == "cable_lock":
+                        parsed = _parse_bool_payload(payload)
+                        if parsed is not None:
+                            cable_lock = parsed
+                            handled = True
+                    elif action == "max_current":
+                        try:
+                            val = float(payload.replace(",", "."))
+                            max_limit = float(getattr(current, "installation_current", None) or 32)
+                            max_cur = round(max(6.0, min(max_limit, val)), 1)
+                            handled = True
+                        except (TypeError, ValueError):
+                            handled = False
+
+                    if handled:
+                        updated = ChargePointConnectorSettings(
+                            charge_point_id=cp_id,
+                            connector_id=cid,
+                            mode=mode,
+                            rfid_lock=rfid_lock,
+                            cable_lock=cable_lock,
+                            max_current=max_cur,
+                        )
+                        await api_client.set_chargepoint_connector_settings(updated)
+                        log.info(
+                            "MQTT command executed: %s=%s on %s/%d",
+                            action,
+                            payload,
+                            cp_id,
+                            cid,
+                        )
+
+        if handled:
+            await self.poll_and_publish_once(
+                client_cls=cls_to_use,
+                mqtt_publish_fn=mqtt_publish_fn,
+            )
+        return handled

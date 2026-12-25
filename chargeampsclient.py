@@ -232,6 +232,41 @@ class Client:
         return await self._session.get_chargepoint_override_status(
             charge_point_id=charge_point_id)
 
+    async def get_chargepoint_override_statuses(
+            self, charge_point_id: str) -> list[ChargePointScheduleOverrideStatus]:
+        """Get schedule override statuses for all connectors of a charge point.
+        :param charge_point_id: ID of the charge point
+        :return: list of ChargePointScheduleOverrideStatus objects"""
+        return await self._session.get_chargepoint_override_statuses(
+            charge_point_id=charge_point_id)
+
+    async def set_chargepoint_settings(self, settings: ChargePointSettings) -> None:
+        """Update charge point settings (dimmer, downLight, maxCurrent)."""
+        await self._session.set_chargepoint_settings(settings)
+
+    async def set_chargepoint_connector_settings(
+            self, settings: ChargePointConnectorSettings) -> None:
+        """Update connector settings (mode, rfidLock, cableLock, maxCurrent)."""
+        await self._session.set_chargepoint_connector_settings(settings)
+
+    async def set_chargepoint_schedule_override(
+            self, charge_point_id: str, connector_id: int) -> None:
+        """Override schedule for ongoing charging session on a connector."""
+        await self._session.set_chargepoint_schedule_override(charge_point_id, connector_id)
+
+    async def remote_start(
+            self, charge_point_id: str, connector_id: int, start_auth: StartAuth) -> None:
+        """Remote start charging on a connector."""
+        await self._session.remote_start(charge_point_id, connector_id, start_auth)
+
+    async def remote_stop(self, charge_point_id: str, connector_id: int) -> None:
+        """Remote stop charging on a connector."""
+        await self._session.remote_stop(charge_point_id, connector_id)
+
+    async def reboot(self, charge_point_id: str) -> None:
+        """Reboot a charge point."""
+        await self._session.reboot(charge_point_id)
+
     async def get_chargepoint_schedules(
             self, charge_point_id: str) -> list[ChargePointSchedule]:
         """Get chargepoint schedules
@@ -620,15 +655,25 @@ class Session:
         payload = await response.json()
         return ChargePointPartner.from_dict(payload)
 
-    async def get_chargepoint_override_status(
-            self, charge_point_id: str) -> ChargePointScheduleOverrideStatus:
-        """Get chargepoint settings
-        :param charge_point_id: ID of the charge point
-        :return: ChargePointScheduleOverrideStatus object"""
+    async def get_chargepoint_override_statuses(
+            self, charge_point_id: str) -> list[ChargePointScheduleOverrideStatus]:
+        """Get schedule override statuses for all connectors of a charge point."""
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/schedule/override/status"
         response = await self._get(request_uri)
         payload = await response.json()
-        return ChargePointScheduleOverrideStatus.from_dict(payload)
+        if isinstance(payload, list):
+            return [ChargePointScheduleOverrideStatus.from_dict(item) for item in payload]
+        if isinstance(payload, dict):
+            return [ChargePointScheduleOverrideStatus.from_dict(payload)]
+        return []
+
+    async def get_chargepoint_override_status(
+            self, charge_point_id: str) -> ChargePointScheduleOverrideStatus:
+        """Get chargepoint schedule override status (first connector if API returns a list)."""
+        statuses = await self.get_chargepoint_override_statuses(charge_point_id)
+        if statuses:
+            return statuses[0]
+        return ChargePointScheduleOverrideStatus(connector_id=1, is_overriden=False, is_overridden=False)
 
     async def get_chargepoint_schedules(
             self, charge_point_id: str) -> list[ChargePointSchedule]:
@@ -669,17 +714,17 @@ class Session:
         """Set chargepoint settings
         :param settings: ChargePointSettings object
         :return: None"""
-        payload = settings.to_dict()
+        payload = settings.to_put_dict()
         charge_point_id = settings.id
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/settings"
         await self._put(request_uri, json=payload)
 
     async def set_chargepoint_connector_settings(
             self, settings: ChargePointConnectorSettings) -> None:
-        """Get all owned chargepoints
+        """Set connector settings
         :param settings: ChargePointConnectorSettings object
         :return: None"""
-        payload = settings.to_dict()
+        payload = settings.to_put_dict()
         charge_point_id = settings.charge_point_id
         connector_id = settings.connector_id
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/connectors/{connector_id}/settings"

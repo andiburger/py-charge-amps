@@ -27,6 +27,8 @@ class ChargePoint:
     firmware_version: str
     hardware_version: str
     connectors: list[ChargePointConnector]
+    owner_read_only: bool | None = None
+    ocpp_version: str | None = None
 
 
 @dataclass_json(letter_case=LetterCase.CAMEL)
@@ -56,6 +58,19 @@ class ChargePointSettings:
     id: str
     dimmer: str
     down_light: bool
+    max_current: float | None = None
+    installation_current: int | None = None
+
+    def to_put_dict(self) -> dict:
+        """Build Swagger v5 PUT payload omitting read-only `installationCurrent`."""
+        payload: dict = {
+            "id": self.id,
+            "dimmer": self.dimmer,
+            "downLight": self.down_light,
+        }
+        if self.max_current is not None:
+            payload["maxCurrent"] = self.max_current
+        return payload
 
 
 @dataclass_json(letter_case=LetterCase.CAMEL)
@@ -68,6 +83,20 @@ class ChargePointConnectorSettings:
     rfid_lock: bool
     cable_lock: bool
     max_current: float | None = None
+    installation_current: int | None = None
+
+    def to_put_dict(self) -> dict:
+        """Build Swagger v5 PUT payload omitting read-only `installationCurrent`."""
+        payload: dict = {
+            "chargePointId": self.charge_point_id,
+            "connectorId": self.connector_id,
+            "mode": self.mode,
+            "rfidLock": self.rfid_lock,
+            "cableLock": self.cable_lock,
+        }
+        if self.max_current is not None:
+            payload["maxCurrent"] = self.max_current
+        return payload
 
 
 @dataclass_json(letter_case=LetterCase.CAMEL)
@@ -102,6 +131,8 @@ class ChargePointConnectorStatus:
     start_time: datetime | None = datetime_field()
     end_time: datetime | None = datetime_field()
     session_id: int | str | None = None
+    charging_power_kw: float | None = None
+    session_type: str | None = None
 
 
 @dataclass_json(letter_case=LetterCase.CAMEL)
@@ -118,7 +149,13 @@ class ChargePointStatus:
 class ChargePointScheduleOverrideStatus:
     """Class representing the status of a schedule override for a charge point."""
     connector_id: int
-    is_overriden: bool
+    is_overriden: bool = False
+    is_overridden: bool | None = None
+
+    @property
+    def overridden(self) -> bool:
+        """Return effective override flag across Swagger v5 (`isOverridden`) and legacy (`isOverriden`)."""
+        return bool(self.is_overridden if self.is_overridden is not None else self.is_overriden)
 
 
 @dataclass_json(letter_case=LetterCase.CAMEL)

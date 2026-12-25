@@ -339,3 +339,173 @@ class ChargeAmpsCfgParser:
 
         self._write()
         return self.get_oidc_config(enc_key)
+
+    def get_mqtt_config(self, key: bytes | None = None) -> dict:
+        """Return decrypted Home Assistant MQTT Auto-Discovery configuration with env fallbacks."""
+        enc_key = key or get_or_create_encryption_key()
+        sec = dict(self.__config.items("MQTT")) if self.__config.has_section("MQTT") else {}
+
+        env_enabled_raw = (os.getenv("MQTT_ENABLED") or "").strip().lower()
+        env_forced_off = env_enabled_raw in ("0", "false", "no")
+
+        if "enabled" in sec and sec["enabled"].strip() not in ("", "None"):
+            cfg_enabled = sec["enabled"].strip().lower() in ("1", "true", "yes")
+        else:
+            cfg_enabled = env_enabled_raw in ("1", "true", "yes")
+        enabled = False if env_forced_off else cfg_enabled
+
+        raw_host = (sec.get("host") or "").strip()
+        if not raw_host or raw_host == "None":
+            raw_host = (os.getenv("MQTT_HOST") or "").strip()
+        host = "" if raw_host == "None" else re.sub(r"[\r\n\t ]", "", raw_host)[:255]
+
+        raw_port = (sec.get("port") or "").strip()
+        if not raw_port or raw_port == "None":
+            raw_port = (os.getenv("MQTT_PORT") or "1883").strip()
+        try:
+            port = max(1, min(65535, int(raw_port)))
+        except (TypeError, ValueError):
+            port = 1883
+
+        raw_user = (sec.get("username") or "").strip()
+        if not raw_user or raw_user == "None":
+            raw_user = (os.getenv("MQTT_USERNAME") or "").strip()
+        username = "" if raw_user == "None" else re.sub(r"[\r\n\t]", "", raw_user)[:128]
+
+        password = decrypt_or_plain(sec.get("password"), enc_key)
+        if not password:
+            password = (os.getenv("MQTT_PASSWORD") or "").strip()
+
+        if "useTls" in sec and sec["useTls"].strip() not in ("", "None"):
+            use_tls = sec["useTls"].strip().lower() in ("1", "true", "yes")
+        else:
+            use_tls = (os.getenv("MQTT_TLS") or "").strip().lower() in ("1", "true", "yes")
+
+        raw_prefix = (sec.get("discoveryPrefix") or "").strip()
+        if not raw_prefix or raw_prefix == "None":
+            raw_prefix = (os.getenv("MQTT_DISCOVERY_PREFIX") or "homeassistant").strip()
+        discovery_prefix = re.sub(r"[^A-Za-z0-9_/-]", "", raw_prefix).strip("/") or "homeassistant"
+
+        raw_base = (sec.get("baseTopic") or "").strip()
+        if not raw_base or raw_base == "None":
+            raw_base = (os.getenv("MQTT_BASE_TOPIC") or "chargeamps").strip()
+        base_topic = re.sub(r"[^A-Za-z0-9_/-]", "", raw_base).strip("/") or "chargeamps"
+
+        raw_interval = (sec.get("pollInterval") or "").strip()
+        if not raw_interval or raw_interval == "None":
+            raw_interval = (os.getenv("MQTT_POLL_INTERVAL") or "30").strip()
+        try:
+            poll_interval = max(15, min(600, int(raw_interval)))
+        except (TypeError, ValueError):
+            poll_interval = 30
+
+        raw_client_id = (sec.get("clientId") or "").strip()
+        if not raw_client_id or raw_client_id == "None":
+            raw_client_id = (os.getenv("MQTT_CLIENT_ID") or "py-charge-amps").strip()
+        client_id = re.sub(r"[^A-Za-z0-9_.-]", "", raw_client_id)[:64] or "py-charge-amps"
+
+        masked_password = ""
+        if password:
+            if len(password) > 6:
+                masked_password = f"{password[:2]}{'•' * 8}{password[-2:]}"
+            else:
+                masked_password = "•" * 8
+
+        is_configured = bool(host)
+        return {
+            "enabled": enabled,
+            "env_forced_off": env_forced_off,
+            "host": host,
+            "port": port,
+            "username": username,
+            "password": password,
+            "has_password": bool(password),
+            "masked_password": masked_password,
+            "use_tls": use_tls,
+            "discovery_prefix": discovery_prefix,
+            "base_topic": base_topic,
+            "poll_interval": poll_interval,
+            "client_id": client_id,
+            "is_configured": is_configured,
+            "is_active": bool(enabled and is_configured),
+        }
+
+    def save_mqtt_config(
+        self,
+        enabled: bool,
+        host: str | None = None,
+        port: int | str | None = None,
+        username: str | None = None,
+        password: str | None = None,
+        use_tls: bool = False,
+        discovery_prefix: str | None = None,
+        base_topic: str | None = None,
+        poll_interval: int | str | None = None,
+        client_id: str | None = None,
+        key: bytes | None = None,
+    ) -> dict:
+        """Persist Home Assistant MQTT settings atomically (encrypting password)."""
+        enc_key = key or get_or_create_encryption_key()
+        current = self.get_mqtt_config(enc_key)
+        self._ensure_sections()
+        if not self.__config.has_section("MQTT"):
+            self.__config.add_section("MQTT")
+
+        clean_host = re.sub(
+            r"[\r\n\t ]", "", (host if host is not None else current["host"]).strip()
+        )[:255]
+        try:
+            clean_port = int(port if port not in (None, "") else current["port"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid MQTT port.") from exc
+        if not (1 <= clean_port <= 65535):
+            raise ValueError("Invalid MQTT port.")
+
+        clean_user = re.sub(
+            r"[\r\n\t]", "", (username if username is not None else current["username"]).strip()
+        )[:128]
+        new_password = (
+            password
+            if (password is not None and password != "")
+            else current["password"]
+        )
+        clean_prefix = re.sub(
+            r"[^A-Za-z0-9_/-]",
+            "",
+            (discovery_prefix if discovery_prefix is not None else current["discovery_prefix"]).strip(),
+        ).strip("/") or "homeassistant"
+        clean_base = re.sub(
+            r"[^A-Za-z0-9_/-]",
+            "",
+            (base_topic if base_topic is not None else current["base_topic"]).strip(),
+        ).strip("/") or "chargeamps"
+
+        try:
+            clean_interval = int(
+                poll_interval if poll_interval not in (None, "") else current["poll_interval"]
+            )
+        except (TypeError, ValueError):
+            clean_interval = current["poll_interval"]
+        clean_interval = max(15, min(600, clean_interval))
+
+        clean_client_id = re.sub(
+            r"[^A-Za-z0-9_.-]",
+            "",
+            (client_id if client_id is not None else current["client_id"]).strip(),
+        )[:64] or "py-charge-amps"
+
+        self.__config.set("MQTT", "enabled", "true" if enabled else "false")
+        self.__config.set("MQTT", "host", clean_host if clean_host else "None")
+        self.__config.set("MQTT", "port", str(clean_port))
+        self.__config.set("MQTT", "username", clean_user if clean_user else "None")
+        self.__config.set(
+            "MQTT", "password", encrypt(new_password, enc_key) if new_password else "None"
+        )
+        self.__config.set("MQTT", "useTls", "true" if use_tls else "false")
+        self.__config.set("MQTT", "discoveryPrefix", clean_prefix)
+        self.__config.set("MQTT", "baseTopic", clean_base)
+        self.__config.set("MQTT", "pollInterval", str(clean_interval))
+        self.__config.set("MQTT", "clientId", clean_client_id)
+
+        self._write()
+        return self.get_mqtt_config(enc_key)

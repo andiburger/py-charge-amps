@@ -1731,108 +1731,237 @@
         <button type="button" class="icon-btn" onclick="closeConnModal()" aria-label="Close">✕</button>
       </div>
 
+      <div class="modal-tabs-bar">
+        <div class="seg-control" style="width: 100%;">
+          <button type="button" id="connTabApiBtn" class="seg-btn active" style="flex:1;" data-i18n="tab_conn_api" onclick="switchConnTab('api')">
+            {{ t['tab_conn_api'] }}
+          </button>
+          <button type="button" id="connTabMqttBtn" class="seg-btn" style="flex:1;" data-i18n="tab_conn_mqtt" onclick="switchConnTab('mqtt')">
+            {{ t['tab_conn_mqtt'] }}
+          </button>
+        </div>
+      </div>
+
       <div id="connModalBody" class="modal-body">
         <div id="connAlert" class="alert"></div>
 
-        <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.25rem;">
-          <h3 style="margin:0; font-size:0.95rem;" data-i18n="conn_section_heading">{{ t['conn_section_heading'] }}</h3>
-          <span id="connModalStatusBadge" class="hint-badge {{ 'saved' if connection.is_configured else '' }}">
-            {{ t['status_ready_user'] if connection.is_configured else t['status_missing'] }}
-          </span>
-        </div>
-        <p style="margin:0 0 0.85rem; font-size:0.8rem; color:var(--text-muted);" data-i18n="conn_standalone_desc">{{ t['conn_standalone_desc'] }}</p>
-
-        <form id="connForm" onsubmit="saveConnection(event)">
-          <div class="field">
-            <div class="label-row">
-              <label for="cfgEmail" data-i18n="label_email">{{ t['label_email'] }}</label>
-            </div>
-            <input
-              type="email"
-              id="cfgEmail"
-              value="{{ connection.email }}"
-              data-i18n-placeholder="email_placeholder"
-              placeholder="{{ t['email_placeholder'] }}"
-              autocomplete="username"
-              required
-            >
+        <!-- Tab 1: Charge Amps API -->
+        <div id="connPaneApi">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.25rem;">
+            <h3 style="margin:0; font-size:0.95rem;" data-i18n="conn_section_heading">{{ t['conn_section_heading'] }}</h3>
+            <span id="connModalStatusBadge" class="hint-badge {{ 'saved' if connection.is_configured else '' }}">
+              {{ t['status_ready_user'] if connection.is_configured else t['status_missing'] }}
+            </span>
           </div>
+          <p style="margin:0 0 0.85rem; font-size:0.8rem; color:var(--text-muted);" data-i18n="conn_standalone_desc">{{ t['conn_standalone_desc'] }}</p>
 
-          <div class="field">
-            <div class="label-row">
-              <label for="cfgPassword" data-i18n="label_password">{{ t['label_password'] }}</label>
-              <span id="pwdSavedBadge" class="hint-badge {{ 'saved' if connection.has_password else '' }}">
-                {{ t['badge_saved'] if connection.has_password else t['badge_required'] }}
-              </span>
-            </div>
-            <div class="secret-wrap">
+          <form id="connForm" onsubmit="saveConnection(event)">
+            <div class="field">
+              <div class="label-row">
+                <label for="cfgEmail" data-i18n="label_email">{{ t['label_email'] }}</label>
+              </div>
               <input
-                type="password"
-                id="cfgPassword"
-                autocomplete="current-password"
-                placeholder="{{ t['pwd_placeholder_saved'] if connection.has_password else t['pwd_placeholder_new'] }}"
+                type="email"
+                id="cfgEmail"
+                value="{{ connection.email }}"
+                data-i18n-placeholder="email_placeholder"
+                placeholder="{{ t['email_placeholder'] }}"
+                autocomplete="username"
+                required
               >
-              <button type="button" class="toggle-eye" onclick="toggleSecret('cfgPassword', this)">{{ t['btn_show'] }}</button>
             </div>
-          </div>
 
-          <div class="field">
-            <div class="label-row">
-              <label for="cfgApiKey" data-i18n="label_api_key">{{ t['label_api_key'] }}</label>
-              <span id="keySavedBadge" class="hint-badge {{ 'saved' if connection.has_api_key else '' }}">
-                {{ connection.masked_api_key if connection.has_api_key else t['badge_required'] }}
-              </span>
+            <div class="field">
+              <div class="label-row">
+                <label for="cfgPassword" data-i18n="label_password">{{ t['label_password'] }}</label>
+                <span id="pwdSavedBadge" class="hint-badge {{ 'saved' if connection.has_password else '' }}">
+                  {{ t['badge_saved'] if connection.has_password else t['badge_required'] }}
+                </span>
+              </div>
+              <div class="secret-wrap">
+                <input
+                  type="password"
+                  id="cfgPassword"
+                  autocomplete="current-password"
+                  placeholder="{{ t['pwd_placeholder_saved'] if connection.has_password else t['pwd_placeholder_new'] }}"
+                >
+                <button type="button" class="toggle-eye" onclick="toggleSecret('cfgPassword', this)">{{ t['btn_show'] }}</button>
+              </div>
             </div>
-            <div class="secret-wrap">
+
+            <div class="field">
+              <div class="label-row">
+                <label for="cfgApiKey" data-i18n="label_api_key">{{ t['label_api_key'] }}</label>
+                <span id="keySavedBadge" class="hint-badge {{ 'saved' if connection.has_api_key else '' }}">
+                  {{ connection.masked_api_key if connection.has_api_key else t['badge_required'] }}
+                </span>
+              </div>
+              <div class="secret-wrap">
+                <input
+                  type="password"
+                  id="cfgApiKey"
+                  autocomplete="off"
+                  placeholder="{{ t['key_placeholder_saved'] if connection.has_api_key else t['key_placeholder_new'] }}"
+                >
+                <button type="button" class="toggle-eye" onclick="toggleSecret('cfgApiKey', this)">{{ t['btn_show'] }}</button>
+              </div>
+            </div>
+
+            <hr class="section-sep">
+
+            <h3 style="margin:0 0 0.7rem; font-size:0.95rem;" data-i18n="conn_endpoint_heading">{{ t['conn_endpoint_heading'] }}</h3>
+
+            <div class="field">
+              <div class="label-row">
+                <label for="cfgBaseUrl" data-i18n="label_base_url">{{ t['label_base_url'] }}</label>
+                <button
+                  type="button"
+                  class="chip"
+                  data-i18n="btn_default_url"
+                  style="padding: 0.1rem 0.45rem; font-size: 0.72rem;"
+                  onclick="document.getElementById('cfgBaseUrl').value='{{ default_base_url }}'"
+                >
+                  {{ t['btn_default_url'] }}
+                </button>
+              </div>
               <input
-                type="password"
-                id="cfgApiKey"
-                autocomplete="off"
-                placeholder="{{ t['key_placeholder_saved'] if connection.has_api_key else t['key_placeholder_new'] }}"
+                type="text"
+                id="cfgBaseUrl"
+                value="{{ connection.base_url }}"
+                placeholder="{{ default_base_url }}"
+                required
               >
-              <button type="button" class="toggle-eye" onclick="toggleSecret('cfgApiKey', this)">{{ t['btn_show'] }}</button>
             </div>
-          </div>
 
-          <hr class="section-sep">
+            <div class="info-note" data-i18n="conn_security_note">
+              {{ t['conn_security_note'] }}
+            </div>
 
-          <h3 style="margin:0 0 0.7rem; font-size:0.95rem;" data-i18n="conn_endpoint_heading">{{ t['conn_endpoint_heading'] }}</h3>
-
-          <div class="field">
-            <div class="label-row">
-              <label for="cfgBaseUrl" data-i18n="label_base_url">{{ t['label_base_url'] }}</label>
-              <button
-                type="button"
-                class="chip"
-                data-i18n="btn_default_url"
-                style="padding: 0.1rem 0.45rem; font-size: 0.72rem;"
-                onclick="document.getElementById('cfgBaseUrl').value='{{ default_base_url }}'"
-              >
-                {{ t['btn_default_url'] }}
+            <div style="display:flex; gap:0.6rem; justify-content:flex-end; flex-wrap:wrap; margin-top:1rem;">
+              <button type="button" id="testConnBtn" class="btn btn-secondary btn-sm" data-i18n="btn_test_conn" onclick="testConnection()">
+                {{ t['btn_test_conn'] }}
+              </button>
+              <button type="submit" id="saveConnBtn" class="btn btn-primary btn-sm" data-i18n="btn_save_conn">
+                {{ t['btn_save_conn'] }}
               </button>
             </div>
-            <input
-              type="text"
-              id="cfgBaseUrl"
-              value="{{ connection.base_url }}"
-              placeholder="{{ default_base_url }}"
-              required
-            >
-          </div>
+          </form>
+        </div>
 
-          <div class="info-note" data-i18n="conn_security_note">
-            {{ t['conn_security_note'] }}
+        <!-- Tab 2: Home Assistant MQTT Auto-Discovery -->
+        <div id="connPaneMqtt" style="display: none;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.25rem;">
+            <h3 style="margin:0; font-size:0.95rem;" data-i18n="mqtt_heading">{{ t['mqtt_heading'] }}</h3>
+            <span id="mqttStatusBadge" class="hint-badge {{ 'saved' if mqtt.is_active else '' }}">
+              {{ t['mqtt_status_connected'] if (mqtt.runtime and mqtt.runtime.connected) else (t['mqtt_status_active'] if mqtt.is_active else t['mqtt_status_off']) }}
+            </span>
           </div>
+          <p style="margin:0 0 0.85rem; font-size:0.8rem; color:var(--text-muted);" data-i18n="mqtt_desc">{{ t['mqtt_desc'] }}</p>
 
-          <div style="display:flex; gap:0.6rem; justify-content:flex-end; flex-wrap:wrap; margin-top:1rem;">
-            <button type="button" id="testConnBtn" class="btn btn-secondary btn-sm" data-i18n="btn_test_conn" onclick="testConnection()">
-              {{ t['btn_test_conn'] }}
-            </button>
-            <button type="submit" id="saveConnBtn" class="btn btn-primary btn-sm" data-i18n="btn_save_conn">
-              {{ t['btn_save_conn'] }}
-            </button>
-          </div>
-        </form>
+          <form id="mqttForm" onsubmit="saveMqttSettings(event)">
+            <label class="item-row" style="cursor:pointer; margin-bottom:0.85rem;">
+              <span data-i18n="mqtt_toggle_label" style="font-weight:600;">{{ t['mqtt_toggle_label'] }}</span>
+              <input
+                type="checkbox"
+                id="mqttEnabledCheckbox"
+                style="width:20px; height:20px; min-height:20px; accent-color:var(--primary); cursor:pointer;"
+                {{ 'checked' if mqtt.enabled else '' }}
+              >
+            </label>
+
+            <div class="date-grid field">
+              <div>
+                <label for="mqttHostInput" data-i18n="mqtt_host_label">{{ t['mqtt_host_label'] }}</label>
+                <input
+                  type="text"
+                  id="mqttHostInput"
+                  value="{{ mqtt.host }}"
+                  data-i18n-placeholder="mqtt_host_placeholder"
+                  placeholder="{{ t['mqtt_host_placeholder'] }}"
+                  autocomplete="off"
+                >
+              </div>
+              <div>
+                <label for="mqttPortInput" data-i18n="mqtt_port_label">{{ t['mqtt_port_label'] }}</label>
+                <input
+                  type="number"
+                  id="mqttPortInput"
+                  min="1"
+                  max="65535"
+                  value="{{ mqtt.port }}"
+                >
+              </div>
+            </div>
+
+            <label class="item-row" style="cursor:pointer; margin-bottom:0.85rem;">
+              <span data-i18n="mqtt_tls_label" style="font-size:0.81rem;">{{ t['mqtt_tls_label'] }}</span>
+              <input
+                type="checkbox"
+                id="mqttTlsCheckbox"
+                style="width:18px; height:18px; min-height:18px; accent-color:var(--primary); cursor:pointer;"
+                {{ 'checked' if mqtt.use_tls else '' }}
+              >
+            </label>
+
+            <div class="date-grid field">
+              <div>
+                <label for="mqttUserInput" data-i18n="mqtt_username_label">{{ t['mqtt_username_label'] }}</label>
+                <input
+                  type="text"
+                  id="mqttUserInput"
+                  value="{{ mqtt.username }}"
+                  autocomplete="off"
+                  data-i18n-placeholder="mqtt_username_placeholder"
+                  placeholder="{{ t['mqtt_username_placeholder'] }}"
+                >
+              </div>
+              <div>
+                <div class="label-row">
+                  <label for="mqttPassInput" data-i18n="mqtt_password_label">{{ t['mqtt_password_label'] }}</label>
+                  <span id="mqttPassBadge" class="hint-badge {{ 'saved' if mqtt.has_password else '' }}">
+                    {{ mqtt.masked_password if mqtt.has_password else '' }}
+                  </span>
+                </div>
+                <div class="secret-wrap">
+                  <input
+                    type="password"
+                    id="mqttPassInput"
+                    autocomplete="new-password"
+                    placeholder="{{ t['mqtt_password_placeholder_saved'] if mqtt.has_password else t['mqtt_password_placeholder_new'] }}"
+                  >
+                  <button type="button" class="toggle-eye" onclick="toggleSecret('mqttPassInput', this)">{{ t['btn_show'] }}</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="date-grid field">
+              <div>
+                <label for="mqttPrefixInput" data-i18n="mqtt_prefix_label">{{ t['mqtt_prefix_label'] }}</label>
+                <input type="text" id="mqttPrefixInput" value="{{ mqtt.discovery_prefix }}" placeholder="homeassistant">
+              </div>
+              <div>
+                <label for="mqttBaseTopicInput" data-i18n="mqtt_base_topic_label">{{ t['mqtt_base_topic_label'] }}</label>
+                <input type="text" id="mqttBaseTopicInput" value="{{ mqtt.base_topic }}" placeholder="chargeamps">
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="mqttIntervalInput" data-i18n="mqtt_interval_label">{{ t['mqtt_interval_label'] }}</label>
+              <input type="number" id="mqttIntervalInput" min="15" max="600" value="{{ mqtt.poll_interval }}">
+            </div>
+
+            <div id="mqttRuntimeInfo" class="info-note" style="display:none;"></div>
+
+            <div style="display:flex; gap:0.6rem; justify-content:flex-end; flex-wrap:wrap; margin-top:1rem;">
+              <button type="button" id="testMqttBtn" class="btn btn-secondary btn-sm" data-i18n="btn_test_mqtt" onclick="testMqttConnection()">
+                {{ t['btn_test_mqtt'] }}
+              </button>
+              <button type="submit" id="saveMqttBtn" class="btn btn-primary btn-sm" data-i18n="btn_save_mqtt">
+                {{ t['btn_save_mqtt'] }}
+              </button>
+            </div>
+          </form>
+        </div>
       </div>
     </div>
   </div>
@@ -2155,6 +2284,7 @@
       maskedApiKey: {{ connection.masked_api_key | tojson }},
       email: {{ connection.email | tojson }},
       oidc: {{ oidc | tojson }},
+      mqtt: {{ mqtt | tojson }},
       rfidAliases: {{ rfid_aliases | tojson }},
       currentUser: {{ current_user | tojson }},
       adminUsers: [],
@@ -2260,6 +2390,7 @@
       renderRfidChips();
       renderSecretButtons();
       renderOidcState();
+      renderMqttState();
       renderWallboxStatus();
       renderPasskeysList();
       if (state.adminUsers.length) renderAdminUsersList();
@@ -3108,6 +3239,133 @@
     }
 
     /* Connection Modal */
+    function switchConnTab(tab) {
+      document.getElementById("connAlert").className = "alert";
+      const apiPane = document.getElementById("connPaneApi");
+      const mqttPane = document.getElementById("connPaneMqtt");
+      if (apiPane) apiPane.style.display = tab === "api" ? "block" : "none";
+      if (mqttPane) mqttPane.style.display = tab === "mqtt" ? "block" : "none";
+
+      const apiBtn = document.getElementById("connTabApiBtn");
+      const mqttBtn = document.getElementById("connTabMqttBtn");
+      if (apiBtn) apiBtn.classList.toggle("active", tab === "api");
+      if (mqttBtn) mqttBtn.classList.toggle("active", tab === "mqtt");
+
+      const bodyEl = document.getElementById("connModalBody");
+      if (bodyEl) bodyEl.scrollTop = 0;
+
+      if (tab === "mqtt") renderMqttState();
+    }
+
+    function renderMqttState() {
+      const badge = document.getElementById("mqttStatusBadge");
+      if (!badge || !state.mqtt) return;
+      const rt = state.mqtt.runtime || {};
+      if (rt.connected) {
+        badge.textContent = tr("mqtt_status_connected");
+        badge.classList.add("saved");
+      } else if (state.mqtt.is_active) {
+        badge.textContent = tr("mqtt_status_active");
+        badge.classList.add("saved");
+      } else {
+        badge.textContent = tr("mqtt_status_off");
+        badge.classList.remove("saved");
+      }
+
+      const pwdBadge = document.getElementById("mqttPassBadge");
+      const pwdInp = document.getElementById("mqttPassInput");
+      if (pwdBadge && pwdInp) {
+        pwdBadge.textContent = state.mqtt.has_password ? state.mqtt.masked_password : "";
+        pwdBadge.style.display = state.mqtt.has_password ? "inline-flex" : "none";
+        pwdBadge.classList.toggle("saved", Boolean(state.mqtt.has_password));
+        pwdInp.placeholder = state.mqtt.has_password
+          ? tr("mqtt_password_placeholder_saved")
+          : tr("mqtt_password_placeholder_new");
+      }
+
+      const infoEl = document.getElementById("mqttRuntimeInfo");
+      if (infoEl) {
+        if (rt.entities_count > 0 || rt.last_sync) {
+          const syncFmt = rt.last_sync ? formatIsoDateTime(rt.last_sync) : "–";
+          infoEl.textContent = tr("mqtt_runtime_info", {
+            cps: rt.chargepoints_count || 0,
+            entities: rt.entities_count || 0,
+            sync: syncFmt,
+          });
+          infoEl.style.display = "block";
+        } else if (rt.last_error) {
+          infoEl.textContent = rt.last_error;
+          infoEl.style.display = "block";
+        } else {
+          infoEl.style.display = "none";
+        }
+      }
+    }
+
+    async function testMqttConnection() {
+      const btn = document.getElementById("testMqttBtn");
+      btn.disabled = true;
+      btn.textContent = tr("btn_testing");
+      try {
+        const res = await fetch("/api/config/mqtt/test", {
+          method: "POST",
+          headers: apiHeaders(true),
+          body: JSON.stringify({
+            host: document.getElementById("mqttHostInput").value.trim(),
+            port: document.getElementById("mqttPortInput").value,
+            username: document.getElementById("mqttUserInput").value.trim(),
+            password: document.getElementById("mqttPassInput").value,
+            use_tls: document.getElementById("mqttTlsCheckbox").checked,
+          }),
+        });
+        const data = await res.json();
+        if (checkSessionExpired(res, data)) return;
+        setModalAlert(data.ok ? data.message : (data.error || tr("err_mqtt_connect_failed")), data.ok ? "ok" : "err");
+      } catch (_) {
+        setModalAlert(tr("msg_network_error"), "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = tr("btn_test_mqtt");
+      }
+    }
+
+    async function saveMqttSettings(e) {
+      e.preventDefault();
+      const btn = document.getElementById("saveMqttBtn");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/config/mqtt", {
+          method: "POST",
+          headers: apiHeaders(true),
+          body: JSON.stringify({
+            enabled: document.getElementById("mqttEnabledCheckbox").checked,
+            host: document.getElementById("mqttHostInput").value.trim(),
+            port: document.getElementById("mqttPortInput").value,
+            username: document.getElementById("mqttUserInput").value.trim(),
+            password: document.getElementById("mqttPassInput").value,
+            use_tls: document.getElementById("mqttTlsCheckbox").checked,
+            discovery_prefix: document.getElementById("mqttPrefixInput").value.trim(),
+            base_topic: document.getElementById("mqttBaseTopicInput").value.trim(),
+            poll_interval: document.getElementById("mqttIntervalInput").value,
+          }),
+        });
+        const data = await res.json();
+        if (checkSessionExpired(res, data)) return;
+        if (!res.ok || !data.ok) {
+          setModalAlert(data.error || tr("msg_network_error"), "err");
+          return;
+        }
+        state.mqtt = data.mqtt;
+        document.getElementById("mqttPassInput").value = "";
+        renderMqttState();
+        setModalAlert(data.message, "ok");
+      } catch (_) {
+        setModalAlert(tr("msg_network_error"), "err");
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
     function openConnModal() {
       const bd = document.getElementById("connModalBackdrop");
       if (!bd) return;
@@ -3115,8 +3373,12 @@
       const bodyEl = document.getElementById("connModalBody");
       if (bodyEl) bodyEl.scrollTop = 0;
       renderConnectionState();
+      renderMqttState();
       bd.classList.add("open");
-      setTimeout(() => document.getElementById("cfgEmail").focus(), 40);
+      const apiPane = document.getElementById("connPaneApi");
+      if (!apiPane || apiPane.style.display !== "none") {
+        setTimeout(() => document.getElementById("cfgEmail").focus(), 40);
+      }
     }
 
     function closeConnModal() {

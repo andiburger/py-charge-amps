@@ -52,6 +52,7 @@ from utils.oidc import (
     fetch_oidc_discovery,
     generate_pkce_pair,
 )
+from utils.mqtt_ha import ChargeAmpsMqttBridge, test_mqtt_connection
 from utils.power_telemetry import (
     PowerTelemetryStore,
     extract_connector_power_metrics,
@@ -125,6 +126,7 @@ ADMIN_ONLY_PREFIXES = (
     "/generate_cfg",
     "/api/config/connection",
     "/api/config/oidc",
+    "/api/config/mqtt",
     "/api/config/test",
     "/api/config/price",
     "/api/config/rfid_alias",
@@ -151,6 +153,14 @@ start_background_telemetry_poller(
     _get_telemetry_store,
     Client,
 )
+
+mqtt_bridge = ChargeAmpsMqttBridge(
+    _get_cfg,
+    get_or_create_encryption_key,
+    _get_telemetry_store,
+    Client,
+)
+mqtt_bridge.start_if_enabled()
 
 
 def _request_data() -> dict:
@@ -407,6 +417,31 @@ def _safe_oidc_payload(oidc_cfg: dict, include_admin_details: bool = True) -> di
     }
 
 
+def _safe_mqtt_payload(mqtt_cfg: dict, include_admin_details: bool = True) -> dict:
+    runtime = mqtt_bridge.get_status()
+    if not include_admin_details:
+        return {
+            "is_active": mqtt_cfg["is_active"],
+        }
+    return {
+        "enabled": mqtt_cfg["enabled"],
+        "env_forced_off": mqtt_cfg["env_forced_off"],
+        "host": mqtt_cfg["host"],
+        "port": mqtt_cfg["port"],
+        "username": mqtt_cfg["username"],
+        "has_password": mqtt_cfg["has_password"],
+        "masked_password": mqtt_cfg["masked_password"],
+        "use_tls": mqtt_cfg["use_tls"],
+        "discovery_prefix": mqtt_cfg["discovery_prefix"],
+        "base_topic": mqtt_cfg["base_topic"],
+        "poll_interval": mqtt_cfg["poll_interval"],
+        "client_id": mqtt_cfg["client_id"],
+        "is_configured": mqtt_cfg["is_configured"],
+        "is_active": mqtt_cfg["is_active"],
+        "runtime": runtime,
+    }
+
+
 def _format_api_error(exc: Exception, lang: str) -> tuple[str, int]:
     where = request.path if has_request_context() else "-"
     if isinstance(exc, ClientResponseError):
@@ -561,11 +596,13 @@ async def index():
 
     is_admin = bool(g.current_user and g.current_user.get("role") == "admin")
     oidc_cfg = cfg.get_oidc_config(key)
+    mqtt_cfg = cfg.get_mqtt_config(key)
     return render_template(
         "index.html",
         current_user=g.current_user,
         connection=_safe_connection_payload(conn, include_admin_details=is_admin),
         oidc=_safe_oidc_payload(oidc_cfg, include_admin_details=is_admin),
+        mqtt=_safe_mqtt_payload(mqtt_cfg, include_admin_details=is_admin),
         price_kwh=saved_price,
         rfid_aliases=cfg.get_rfid_aliases(),
         default_base_url=DEFAULT_BASE_URL,
@@ -1091,11 +1128,13 @@ def api_get_config():
     key = get_or_create_encryption_key()
     conn = cfg.get_connection_config(key)
     oidc_cfg = cfg.get_oidc_config(key)
+    mqtt_cfg = cfg.get_mqtt_config(key)
     price_kwh = cfg.get_price_kwh()
     lang = _resolve_request_lang(cfg)
     return jsonify({
         "connection": _safe_connection_payload(conn),
         "oidc": _safe_oidc_payload(oidc_cfg),
+        "mqtt": _safe_mqtt_payload(mqtt_cfg),
         "pricing": {
             "price_kwh": price_kwh,
             "is_configured": price_kwh is not None,
@@ -1103,6 +1142,124 @@ def api_get_config():
         "rfid_aliases": cfg.get_rfid_aliases(),
         "language": lang,
     })
+
+
+@app.route("/api/config/mqtt", methods=["POST"])
+def api_save_mqtt_config():
+    data = _request_data()
+    cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg, data)
+    key = get_or_create_encryption_key()
+    current = cfg.get_mqtt_config(key)
+
+    raw_enabled = data.get("enabled", False)
+    enabled = (
+        raw_enabled
+        if isinstance(raw_enabled, bool)
+        else str(raw_enabled).strip().lower() in ("1", "true", "yes", "on")
+    )
+    host = (data.get("host") if "host" in data else current["host"]) or ""
+    host = str(host).strip()
+    port = data.get("port") if "port" in data else current["port"]
+    username = (data.get("username") if "username" in data else current["username"]) or ""
+    password = data.get("password") or ""
+    raw_tls = data.get("use_tls", current["use_tls"])
+    use_tls = (
+        raw_tls
+        if isinstance(raw_tls, bool)
+        else str(raw_tls).strip().lower() in ("1", "true", "yes", "on")
+    )
+    discovery_prefix = (
+        data.get("discovery_prefix") if "discovery_prefix" in data else current["discovery_prefix"]
+    )
+    base_topic = data.get("base_topic") if "base_topic" in data else current["base_topic"]
+    poll_interval = data.get("poll_interval") if "poll_interval" in data else current["poll_interval"]
+    client_id = data.get("client_id") if "client_id" in data else current["client_id"]
+
+    if enabled:
+        if current["env_forced_off"]:
+            return jsonify({"ok": False, "error": translate("err_mqtt_env_disabled", lang)}), 400
+        if not host:
+            return jsonify({"ok": False, "error": translate("err_mqtt_missing_host", lang)}), 400
+
+    try:
+        updated = cfg.save_mqtt_config(
+            enabled=enabled,
+            host=host,
+            port=port,
+            username=str(username),
+            password=str(password),
+            use_tls=use_tls,
+            discovery_prefix=str(discovery_prefix or ""),
+            base_topic=str(base_topic or ""),
+            poll_interval=poll_interval,
+            client_id=str(client_id or ""),
+            key=key,
+        )
+    except ValueError:
+        return jsonify({"ok": False, "error": translate("err_mqtt_invalid_port", lang)}), 400
+
+    mqtt_bridge.reconfigure()
+    log.info(
+        "Admin %s updated MQTT settings: enabled=%s active=%s host=%s:%d tls=%s",
+        g.current_user["username"],
+        updated["enabled"],
+        updated["is_active"],
+        updated["host"],
+        updated["port"],
+        updated["use_tls"],
+    )
+    return jsonify({
+        "ok": True,
+        "mqtt": _safe_mqtt_payload(updated),
+        "message": translate("ok_mqtt_saved", lang),
+    })
+
+
+@app.route("/api/config/mqtt/test", methods=["POST"])
+def api_test_mqtt_connection():
+    data = _request_data()
+    cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg, data)
+    key = get_or_create_encryption_key()
+    current = cfg.get_mqtt_config(key)
+
+    host = str((data.get("host") if "host" in data else current["host"]) or "").strip()
+    if not host:
+        return jsonify({"ok": False, "error": translate("err_mqtt_missing_host", lang)}), 400
+
+    raw_port = data.get("port") if "port" in data and data.get("port") not in (None, "") else current["port"]
+    try:
+        port = int(raw_port)
+        if not (1 <= port <= 65535):
+            raise ValueError("port out of range")
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": translate("err_mqtt_invalid_port", lang)}), 400
+
+    username = str((data.get("username") if "username" in data else current["username"]) or "").strip()
+    password = str(data.get("password") or "") or current["password"]
+    raw_tls = data.get("use_tls", current["use_tls"])
+    use_tls = (
+        raw_tls
+        if isinstance(raw_tls, bool)
+        else str(raw_tls).strip().lower() in ("1", "true", "yes", "on")
+    )
+
+    ok, err_detail = test_mqtt_connection(
+        host=host,
+        port=port,
+        username=username,
+        password=password,
+        use_tls=use_tls,
+    )
+    if ok:
+        log.info("MQTT broker test succeeded: %s:%d (tls=%s)", host, port, use_tls)
+        return jsonify({
+            "ok": True,
+            "message": translate("ok_mqtt_test", lang, host=host, port=port),
+        })
+    log.warning("MQTT broker test failed (%s:%d): %s", host, port, err_detail)
+    return jsonify({"ok": False, "error": translate("err_mqtt_connect_failed", lang)}), 502
 
 
 @app.route("/api/config/oidc", methods=["POST"])

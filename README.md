@@ -129,6 +129,16 @@ hypercorn app:app --bind 0.0.0.0:5000
 
 ---
 
+## Home Assistant MQTT Auto-Discovery
+
+`py-charge-amps` includes an optional, live-toggleable **Home Assistant MQTT Auto-Discovery** bridge (`utils/mqtt_ha.py`) covering Charge Amps EAPI v5:
+
+- **Sensors & Binary Sensors (with accurate units & `device_class`/`state_class`):** Station connectivity, status (`Online`/`Offline`), load balancing flag, total & per-connector power (`kW`), session energy (`kWh`, `total_increasing`), session cost (`EUR`), electricity price (`EUR/kWh`), installation current (`A`), active phases, per-phase `L1–L3` current (`A`), voltage (`V`), and power (`kW`), session type/ID/start timestamp, schedule count, override status, and firmware version.
+- **Interactive Controls:** Downlight (`light` On/Off), LED Ring (`light` On/Off + 3-step brightness), LED Ring Level (`select`: `Off`/`Low`/`Medium`/`High`), station & connector max current (`number`: `A`), connector mode (`select`: `Off`/`On`/`Schedule`), connector power switch (`switch`), **RFID Lock** (`switch`), **Cable Lock** (`switch`), **Remote Start** / **Remote Stop** / **Override Schedule** / **Reboot** (`button`).
+- **Configuration:** Enable and configure directly in **⚙️ Connection & API → 🏠 Home Assistant (MQTT)** (password stored Fernet-encrypted in `cfg.ini`) or via environment variables (`MQTT_ENABLED`, `MQTT_HOST`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TLS`, `MQTT_DISCOVERY_PREFIX`, `MQTT_BASE_TOPIC`, `MQTT_POLL_INTERVAL`). Setting `MQTT_ENABLED=false` disables MQTT regardless of UI settings.
+
+---
+
 ## HTTPS for iOS Face ID over Wi-Fi / LAN
 
 WebAuthn Passkeys (Face ID / Touch ID) work immediately on `http://localhost:5000` on macOS, and require **HTTPS on a hostname/domain** (`https://<hostname>`, not plain HTTP or raw IP addresses) when accessed remotely (e.g., from an iPhone over Wi-Fi):
