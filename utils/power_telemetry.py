@@ -736,8 +736,13 @@ async def poll_telemetry_once(
     key_getter,
     store_getter,
     client_cls,
+    skip_when_fn=None,
 ) -> bool:
     """Poll owned chargepoint statuses once and record active charging power samples."""
+    if skip_when_fn is not None and skip_when_fn():
+        log.debug("Background power telemetry poll skipped because MQTT bridge is actively polling")
+        return False
+
     cfg = cfg_getter()
     key = key_getter()
     conn = cfg.get_connection_config(key)
@@ -762,6 +767,7 @@ def start_background_telemetry_poller(
     key_getter,
     store_getter,
     client_cls,
+    skip_when_fn=None,
 ) -> bool:
     """Start daemon background sampler thread once in production processes."""
     global _POLLER_STARTED
@@ -785,7 +791,13 @@ def start_background_telemetry_poller(
             is_active = False
             try:
                 is_active = loop.run_until_complete(
-                    poll_telemetry_once(cfg_getter, key_getter, store_getter, client_cls)
+                    poll_telemetry_once(
+                        cfg_getter,
+                        key_getter,
+                        store_getter,
+                        client_cls,
+                        skip_when_fn=skip_when_fn,
+                    )
                 )
             except Exception as exc:
                 log.debug("Background power telemetry poll skipped (%s): %s", type(exc).__name__, exc)

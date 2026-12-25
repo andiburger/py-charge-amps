@@ -147,13 +147,6 @@ def _get_telemetry_store() -> PowerTelemetryStore:
     return PowerTelemetryStore(resolve_telemetry_path())
 
 
-start_background_telemetry_poller(
-    _get_cfg,
-    get_or_create_encryption_key,
-    _get_telemetry_store,
-    Client,
-)
-
 mqtt_bridge = ChargeAmpsMqttBridge(
     _get_cfg,
     get_or_create_encryption_key,
@@ -161,6 +154,14 @@ mqtt_bridge = ChargeAmpsMqttBridge(
     Client,
 )
 mqtt_bridge.start_if_enabled()
+
+start_background_telemetry_poller(
+    _get_cfg,
+    get_or_create_encryption_key,
+    _get_telemetry_store,
+    Client,
+    skip_when_fn=mqtt_bridge.is_actively_polling,
+)
 
 
 def _request_data() -> dict:
@@ -1392,6 +1393,7 @@ def api_save_price():
     raw_price = data.get("price_kwh")
     try:
         saved = cfg.save_price_kwh(raw_price)
+        mqtt_bridge.trigger_sync()
         log.info("Electricity price saved: %.4f ct/kWh", saved)
         return jsonify({
             "ok": True,
@@ -1436,6 +1438,7 @@ def api_save_connection():
         base_url=validated_url,
         key=key,
     )
+    mqtt_bridge.trigger_sync()
     log.info(
         "Connection settings saved: base_url=%s configured=%s",
         updated["base_url"],
@@ -1972,6 +1975,7 @@ def generate_cfg():
     )
     if price_raw:
         cfg.save_price_kwh(price_raw)
+    mqtt_bridge.trigger_sync()
 
     return render_template(
         "config.html",

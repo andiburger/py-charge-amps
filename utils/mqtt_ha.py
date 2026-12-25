@@ -13,10 +13,14 @@ from datetime import datetime, timezone
 import json
 import os
 import re
+import secrets
 import ssl
 import sys
 import threading
+import time
 from typing import Any, Callable
+
+from aiohttp import ClientResponseError
 
 from chargeampsdata import (
     ChargePointConnectorSettings,
@@ -674,7 +678,7 @@ def test_mqtt_connection(
 
     try:
         client = _create_paho_client(
-            client_id="py-charge-amps-test",
+            client_id=f"py-charge-amps-test-{secrets.token_hex(4)}",
             username=username,
             password=password,
             use_tls=use_tls,
@@ -689,8 +693,14 @@ def test_mqtt_connection(
                 outcome["error"] = ""
             result_event.set()
 
+        def _on_connect_fail(_client, _userdata):
+            outcome["ok"] = False
+            outcome["error"] = "Connection failed."
+            result_event.set()
+
         client.on_connect = _on_connect
-        client.connect(clean_host, int(port), keepalive=15)
+        client.on_connect_fail = _on_connect_fail
+        client.connect_async(clean_host, int(port), keepalive=15)
         client.loop_start()
         try:
             result_event.wait(timeout=max(1.0, float(timeout)))
@@ -744,6 +754,8 @@ class ChargeAmpsMqttBridge:
         self._running = False
         self._connected = False
         self._last_sync: str | None = None
+        self._last_sync_mono: float = 0.0
+        self._last_poll_interval: int = 30
         self._last_error: str | None = None
         self._entities_count = 0
         self._chargepoints_count = 0
@@ -758,6 +770,18 @@ class ChargeAmpsMqttBridge:
                 "entities_count": self._entities_count,
                 "chargepoints_count": self._chargepoints_count,
             }
+
+    def is_actively_polling(self) -> bool:
+        """Return True when the MQTT bridge is connected and has synced recently."""
+        with self._state_lock:
+            if not (self._running and self._connected and self._last_sync_mono > 0.0):
+                return False
+            max_age = max(120.0, float(self._last_poll_interval) * 3.0)
+            return (time.monotonic() - self._last_sync_mono) < max_age
+
+    def trigger_sync(self) -> None:
+        """Wake the async MQTT worker loop so updated config/price publishes immediately."""
+        self._signal_wakeup()
 
     def start_if_enabled(self) -> bool:
         """Start the MQTT bridge thread if enabled & configured (disabled in unit tests)."""
@@ -852,16 +876,18 @@ class ChargeAmpsMqttBridge:
             except Exception:
                 pass
 
-    @asynccontextmanager
-    async def _acquire_client(self, conn: dict[str, Any], client_cls: Any = None):
-        cred_key = (conn["email"], conn["password"], conn["api_key"], conn["base_url"])
-        use_persistent = (
+    def _using_persistent_loop(self, client_cls: Any = None) -> bool:
+        return (
             client_cls is None
             and self._loop is not None
             and asyncio.get_running_loop() is self._loop
             and self._api_lock is not None
         )
-        if not use_persistent:
+
+    @asynccontextmanager
+    async def _acquire_client(self, conn: dict[str, Any], client_cls: Any = None):
+        cred_key = (conn["email"], conn["password"], conn["api_key"], conn["base_url"])
+        if not self._using_persistent_loop(client_cls):
             cls_to_use = client_cls or self._client_cls
             async with cls_to_use(*cred_key) as api_client:
                 yield api_client
@@ -904,6 +930,7 @@ class ChargeAmpsMqttBridge:
 
         with self._state_lock:
             self._running = True
+            self._last_poll_interval = poll_interval
             self._last_error = None
 
         try:
@@ -1040,112 +1067,169 @@ class ChargeAmpsMqttBridge:
         total_entities = 0
         published_states: dict[str, dict[str, Any]] = {}
 
-        async with self._acquire_client(conn, client_cls=client_cls) as api_client:
-            charge_points = await api_client.get_chargepoints() or []
-            for cp in charge_points:
-                cp_id = str(cp.id)
-                cp_slug = _sanitize_id(cp_id)
-                with self._state_lock:
-                    self._slug_to_cp_id[cp_slug] = cp_id
+        for attempt in range(2):
+            total_entities = 0
+            published_states = {}
+            try:
+                async with self._acquire_client(conn, client_cls=client_cls) as api_client:
+                    charge_points = await api_client.get_chargepoints() or []
+                    for cp in charge_points:
+                        cp_id = str(cp.id)
+                        cp_slug = _sanitize_id(cp_id)
+                        with self._state_lock:
+                            self._slug_to_cp_id[cp_slug] = cp_id
 
-                cp_status = None
-                try:
-                    cp_status = await api_client.get_chargepoint_status(cp_id)
-                    if telemetry_store is not None:
-                        telemetry_store.record_chargepoint_status(cp_id, cp.name or cp_id, cp_status)
-                except Exception as exc:
-                    log.debug("MQTT status fetch failed for %s (%s)", cp_id, type(exc).__name__)
+                        cp_status = None
+                        try:
+                            cp_status = await api_client.get_chargepoint_status(cp_id)
+                            if telemetry_store is not None:
+                                telemetry_store.record_chargepoint_status(cp_id, cp.name or cp_id, cp_status)
+                        except ClientResponseError as exc:
+                            if exc.status == 401 and attempt == 0 and self._using_persistent_loop(client_cls):
+                                raise
+                            log.debug("MQTT status fetch failed for %s (%s)", cp_id, type(exc).__name__)
+                        except Exception as exc:
+                            log.debug("MQTT status fetch failed for %s (%s)", cp_id, type(exc).__name__)
 
-                cp_settings = None
-                try:
-                    cp_settings = await api_client.get_chargepoint_settings(cp_id)
-                    if cp_settings is not None:
-                        d_norm = _normalize_dimmer(getattr(cp_settings, "dimmer", "Off"))
-                        if d_norm != "Off":
+                        cp_settings = None
+                        try:
+                            cp_settings = await api_client.get_chargepoint_settings(cp_id)
+                            if cp_settings is not None:
+                                d_norm = _normalize_dimmer(getattr(cp_settings, "dimmer", "Off"))
+                                if d_norm != "Off":
+                                    with self._state_lock:
+                                        self._last_led_level[cp_id] = d_norm
+                        except ClientResponseError as exc:
+                            if exc.status == 401 and attempt == 0 and self._using_persistent_loop(client_cls):
+                                raise
+                            log.debug("MQTT settings fetch failed for %s (%s)", cp_id, type(exc).__name__)
+                        except Exception as exc:
+                            log.debug("MQTT settings fetch failed for %s (%s)", cp_id, type(exc).__name__)
+                        if cp_settings is None:
                             with self._state_lock:
-                                self._last_led_level[cp_id] = d_norm
-                except Exception as exc:
-                    log.debug("MQTT settings fetch failed for %s (%s)", cp_id, type(exc).__name__)
+                                cp_settings = self._cached_station_settings.get(cp_id)
 
-                c_settings_map: dict[int, Any] = {}
-                for c in getattr(cp, "connectors", None) or []:
-                    cid = int(getattr(c, "connector_id", 1) or 1)
-                    try:
-                        c_settings_map[cid] = await api_client.get_chargepoint_connector_settings(cp_id, cid)
-                    except Exception as exc:
-                        log.debug(
-                            "MQTT connector settings fetch failed for %s/%d (%s)",
-                            cp_id,
-                            cid,
-                            type(exc).__name__,
+                        c_settings_map: dict[int, Any] = {}
+                        for c in getattr(cp, "connectors", None) or []:
+                            cid = int(getattr(c, "connector_id", 1) or 1)
+                            try:
+                                c_settings_map[cid] = await api_client.get_chargepoint_connector_settings(cp_id, cid)
+                            except ClientResponseError as exc:
+                                if exc.status == 401 and attempt == 0 and self._using_persistent_loop(client_cls):
+                                    raise
+                                log.debug(
+                                    "MQTT connector settings fetch failed for %s/%d (%s)",
+                                    cp_id,
+                                    cid,
+                                    type(exc).__name__,
+                                )
+                            except Exception as exc:
+                                log.debug(
+                                    "MQTT connector settings fetch failed for %s/%d (%s)",
+                                    cp_id,
+                                    cid,
+                                    type(exc).__name__,
+                                )
+                            if cid not in c_settings_map or c_settings_map[cid] is None:
+                                with self._state_lock:
+                                    cached_cs = self._cached_connector_settings.get((cp_id, cid))
+                                if cached_cs is not None:
+                                    c_settings_map[cid] = cached_cs
+
+                        override_map: dict[int, bool] = {}
+                        try:
+                            ovrs = await api_client.get_chargepoint_override_statuses(cp_id)
+                            for ov in ovrs or []:
+                                override_map[int(ov.connector_id)] = bool(
+                                    ov.overridden if hasattr(ov, "overridden") else getattr(ov, "is_overriden", False)
+                                )
+                        except ClientResponseError as exc:
+                            if exc.status == 401 and attempt == 0 and self._using_persistent_loop(client_cls):
+                                raise
+                            log.debug("MQTT override fetch failed for %s (%s)", cp_id, type(exc).__name__)
+                        except Exception as exc:
+                            log.debug("MQTT override fetch failed for %s (%s)", cp_id, type(exc).__name__)
+
+                        schedules = []
+                        try:
+                            schedules = await api_client.get_chargepoint_schedules(cp_id) or []
+                        except ClientResponseError as exc:
+                            if exc.status == 401 and attempt == 0 and self._using_persistent_loop(client_cls):
+                                raise
+                            log.debug("MQTT schedules fetch failed for %s (%s)", cp_id, type(exc).__name__)
+                        except Exception as exc:
+                            log.debug("MQTT schedules fetch failed for %s (%s)", cp_id, type(exc).__name__)
+
+                        disc_msgs = build_discovery_messages(
+                            cp=cp,
+                            cp_settings=cp_settings,
+                            connector_settings_map=c_settings_map,
+                            base_topic=base_topic,
+                            discovery_prefix=disc_prefix,
+                            has_price=True,
                         )
+                        total_entities += len(disc_msgs)
+                        if publish_discovery:
+                            for disc_topic, disc_payload in disc_msgs:
+                                publish(disc_topic, json.dumps(disc_payload, separators=(",", ":")), True)
 
-                override_map: dict[int, bool] = {}
-                try:
-                    ovrs = await api_client.get_chargepoint_override_statuses(cp_id)
-                    for ov in ovrs or []:
-                        override_map[int(ov.connector_id)] = bool(
-                            ov.overridden if hasattr(ov, "overridden") else getattr(ov, "is_overriden", False)
+                        if cp_status is None:
+                            with self._state_lock:
+                                cached_station = self._cached_station_state.get(cp_id)
+                            if cached_station is not None:
+                                log.warning(
+                                    "Skipping MQTT state publish for %s after transient status fetch failure to preserve HA energy statistics",
+                                    cp_id,
+                                )
+                                published_states[cp_id] = dict(cached_station)
+                                continue
+
+                        station_state, conn_states = build_state_payloads(
+                            cp=cp,
+                            cp_status=cp_status,
+                            cp_settings=cp_settings,
+                            connector_settings_map=c_settings_map,
+                            override_map=override_map,
+                            schedules=schedules,
+                            price_kwh=price_kwh,
                         )
-                except Exception as exc:
-                    log.debug("MQTT override fetch failed for %s (%s)", cp_id, type(exc).__name__)
+                        with self._state_lock:
+                            if cp_settings is not None:
+                                self._cached_station_settings[cp_id] = cp_settings
+                            for cid_key, c_set_val in c_settings_map.items():
+                                if c_set_val is not None:
+                                    self._cached_connector_settings[(cp_id, cid_key)] = c_set_val
+                            self._cached_station_state[cp_id] = dict(station_state)
+                            if cp_status is not None:
+                                for cid_key, c_state_val in conn_states.items():
+                                    self._cached_connector_state[(cp_id, cid_key)] = dict(c_state_val)
 
-                schedules = []
-                try:
-                    schedules = await api_client.get_chargepoint_schedules(cp_id) or []
-                except Exception as exc:
-                    log.debug("MQTT schedules fetch failed for %s (%s)", cp_id, type(exc).__name__)
-
-                disc_msgs = build_discovery_messages(
-                    cp=cp,
-                    cp_settings=cp_settings,
-                    connector_settings_map=c_settings_map,
-                    base_topic=base_topic,
-                    discovery_prefix=disc_prefix,
-                    has_price=True,
-                )
-                total_entities += len(disc_msgs)
-                if publish_discovery:
-                    for disc_topic, disc_payload in disc_msgs:
-                        publish(disc_topic, json.dumps(disc_payload, separators=(",", ":")), True)
-
-                station_state, conn_states = build_state_payloads(
-                    cp=cp,
-                    cp_status=cp_status,
-                    cp_settings=cp_settings,
-                    connector_settings_map=c_settings_map,
-                    override_map=override_map,
-                    schedules=schedules,
-                    price_kwh=price_kwh,
-                )
-                with self._state_lock:
-                    if cp_settings is not None:
-                        self._cached_station_settings[cp_id] = cp_settings
-                    for cid_key, c_set_val in c_settings_map.items():
-                        if c_set_val is not None:
-                            self._cached_connector_settings[(cp_id, cid_key)] = c_set_val
-                    self._cached_station_state[cp_id] = dict(station_state)
-                    for cid_key, c_state_val in conn_states.items():
-                        self._cached_connector_state[(cp_id, cid_key)] = dict(c_state_val)
-
-                publish(
-                    f"{base_topic}/{cp_slug}/state",
-                    json.dumps(station_state, separators=(",", ":")),
-                    True,
-                )
-                published_states[cp_id] = station_state
-                for cid, c_state in conn_states.items():
-                    publish(
-                        f"{base_topic}/{cp_slug}/connector/{cid}/state",
-                        json.dumps(c_state, separators=(",", ":")),
-                        True,
-                    )
+                        publish(
+                            f"{base_topic}/{cp_slug}/state",
+                            json.dumps(station_state, separators=(",", ":")),
+                            True,
+                        )
+                        published_states[cp_id] = station_state
+                        if cp_status is not None:
+                            for cid, c_state in conn_states.items():
+                                publish(
+                                    f"{base_topic}/{cp_slug}/connector/{cid}/state",
+                                    json.dumps(c_state, separators=(",", ":")),
+                                    True,
+                                )
+                break
+            except ClientResponseError as exc:
+                if exc.status == 401 and attempt == 0 and self._using_persistent_loop(client_cls):
+                    log.info("Charge Amps session returned HTTP 401 during poll; re-authenticating and retrying once")
+                    continue
+                raise
 
         with self._state_lock:
             self._discovery_published = True
             self._chargepoints_count = len(published_states)
             self._entities_count = total_entities
             self._last_sync = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            self._last_sync_mono = time.monotonic()
             self._last_error = None
 
         return {
@@ -1190,246 +1274,257 @@ class ChargeAmpsMqttBridge:
         immediate_published = False
         needs_followup_poll = False
 
-        async with self._acquire_client(conn, client_cls=client_cls) as api_client:
-            if not cp_id:
-                for cp in await api_client.get_chargepoints() or []:
-                    slug = _sanitize_id(cp.id)
-                    with self._state_lock:
-                        self._slug_to_cp_id[slug] = str(cp.id)
-                    if slug == cp_slug:
-                        cp_id = str(cp.id)
-            if not cp_id:
-                log.warning("MQTT command ignored: unknown chargepoint slug=%s", cp_slug)
-                return False
-
-            if station_match:
-                action = station_match.group(2)
-                if action == "reboot":
-                    await api_client.reboot(cp_id)
-                    log.info("MQTT command executed: reboot chargepoint=%s", cp_id)
-                    handled = True
-                    needs_followup_poll = True
-                elif action in ("downlight", "dimmer", "led_ring/state", "led_ring/brightness", "max_current"):
-                    with self._state_lock:
-                        current = self._cached_station_settings.get(cp_id)
-                    if current is None:
-                        current = await api_client.get_chargepoint_settings(cp_id)
-                        if current is not None:
+        for attempt in range(2):
+            handled = False
+            immediate_published = False
+            needs_followup_poll = False
+            try:
+                async with self._acquire_client(conn, client_cls=client_cls) as api_client:
+                    if not cp_id:
+                        for cp in await api_client.get_chargepoints() or []:
+                            slug = _sanitize_id(cp.id)
                             with self._state_lock:
-                                self._cached_station_settings[cp_id] = current
-                    dimmer = _normalize_dimmer(getattr(current, "dimmer", "Off"))
-                    down_light = bool(getattr(current, "down_light", False))
-                    max_cur = getattr(current, "max_current", None)
-                    inst_cur = getattr(current, "installation_current", None)
+                                self._slug_to_cp_id[slug] = str(cp.id)
+                            if slug == cp_slug:
+                                cp_id = str(cp.id)
+                    if not cp_id:
+                        log.warning("MQTT command ignored: unknown chargepoint slug=%s", cp_slug)
+                        return False
 
-                    if action == "downlight":
-                        parsed = _parse_bool_payload(payload)
-                        if parsed is not None:
-                            down_light = parsed
+                    if station_match:
+                        action = station_match.group(2)
+                        if action == "reboot":
+                            await api_client.reboot(cp_id)
+                            log.info("MQTT command executed: reboot chargepoint=%s", cp_id)
                             handled = True
-                    elif action == "dimmer":
-                        cand = _normalize_dimmer(payload)
-                        if payload.strip().lower() in {d.lower() for d in DIMMER_VALUES}:
-                            dimmer = cand
-                            if dimmer != "Off":
-                                with self._state_lock:
-                                    self._last_led_level[cp_id] = dimmer
-                            handled = True
-                    elif action == "led_ring/state":
-                        parsed = _parse_bool_payload(payload)
-                        if parsed is False:
-                            if dimmer != "Off":
-                                with self._state_lock:
-                                    self._last_led_level[cp_id] = dimmer
-                            dimmer = "Off"
-                            handled = True
-                        elif parsed is True:
+                            needs_followup_poll = True
+                        elif action in ("downlight", "dimmer", "led_ring/state", "led_ring/brightness", "max_current"):
                             with self._state_lock:
-                                dimmer = self._last_led_level.get(cp_id, "Medium")
-                            handled = True
-                    elif action == "led_ring/brightness":
-                        try:
-                            level = max(0, min(3, int(round(float(payload)))))
-                            dimmer = BRIGHTNESS_TO_DIMMER[level]
-                            if dimmer != "Off":
-                                with self._state_lock:
-                                    self._last_led_level[cp_id] = dimmer
-                            handled = True
-                        except (TypeError, ValueError):
-                            handled = False
-                    elif action == "max_current":
-                        try:
-                            val = float(payload.replace(",", "."))
-                            max_limit = float(inst_cur or 32)
-                            max_cur = round(max(6.0, min(max_limit, val)), 1)
-                            handled = True
-                        except (TypeError, ValueError):
-                            handled = False
+                                current = self._cached_station_settings.get(cp_id)
+                            if current is None:
+                                current = await api_client.get_chargepoint_settings(cp_id)
+                                if current is not None:
+                                    with self._state_lock:
+                                        self._cached_station_settings[cp_id] = current
+                            dimmer = _normalize_dimmer(getattr(current, "dimmer", "Off"))
+                            down_light = bool(getattr(current, "down_light", False))
+                            max_cur = getattr(current, "max_current", None)
+                            inst_cur = getattr(current, "installation_current", None)
 
-                    if handled:
-                        updated = ChargePointSettings(
-                            id=cp_id,
-                            dimmer=dimmer,
-                            down_light=down_light,
-                            max_current=max_cur,
-                        )
-                        await api_client.set_chargepoint_settings(updated)
-                        brightness = DIMMER_TO_BRIGHTNESS.get(dimmer, 0)
-                        with self._state_lock:
-                            self._cached_station_settings[cp_id] = ChargePointSettings(
-                                id=cp_id,
-                                dimmer=dimmer,
-                                down_light=down_light,
-                                max_current=max_cur,
-                                installation_current=inst_cur,
-                            )
-                            cached_state = self._cached_station_state.get(cp_id)
-                            patched_state = dict(cached_state) if cached_state is not None else None
-                            if patched_state is not None:
-                                patched_state["down_light"] = "ON" if down_light else "OFF"
-                                patched_state["dimmer"] = dimmer
-                                patched_state["led_ring_brightness"] = brightness
-                                patched_state["led_ring_state"] = "ON" if brightness > 0 else "OFF"
-                                patched_state["max_current"] = (
-                                    round(float(max_cur), 1) if max_cur is not None else None
+                            if action == "downlight":
+                                parsed = _parse_bool_payload(payload)
+                                if parsed is not None:
+                                    down_light = parsed
+                                    handled = True
+                            elif action == "dimmer":
+                                cand = _normalize_dimmer(payload)
+                                if payload.strip().lower() in {d.lower() for d in DIMMER_VALUES}:
+                                    dimmer = cand
+                                    if dimmer != "Off":
+                                        with self._state_lock:
+                                            self._last_led_level[cp_id] = dimmer
+                                    handled = True
+                            elif action == "led_ring/state":
+                                parsed = _parse_bool_payload(payload)
+                                if parsed is False:
+                                    if dimmer != "Off":
+                                        with self._state_lock:
+                                            self._last_led_level[cp_id] = dimmer
+                                    dimmer = "Off"
+                                    handled = True
+                                elif parsed is True:
+                                    with self._state_lock:
+                                        dimmer = self._last_led_level.get(cp_id, "Medium")
+                                    handled = True
+                            elif action == "led_ring/brightness":
+                                try:
+                                    level = max(0, min(3, int(round(float(payload)))))
+                                    dimmer = BRIGHTNESS_TO_DIMMER[level]
+                                    if dimmer != "Off":
+                                        with self._state_lock:
+                                            self._last_led_level[cp_id] = dimmer
+                                    handled = True
+                                except (TypeError, ValueError):
+                                    handled = False
+                            elif action == "max_current":
+                                try:
+                                    val = float(payload.replace(",", "."))
+                                    max_limit = float(inst_cur or 32)
+                                    max_cur = round(max(6.0, min(max_limit, val)), 1)
+                                    handled = True
+                                except (TypeError, ValueError):
+                                    handled = False
+
+                            if handled:
+                                updated = ChargePointSettings(
+                                    id=cp_id,
+                                    dimmer=dimmer,
+                                    down_light=down_light,
+                                    max_current=max_cur,
                                 )
-                                self._cached_station_state[cp_id] = dict(patched_state)
-                        if patched_state is not None:
-                            publish(
-                                f"{base_topic}/{cp_slug}/state",
-                                json.dumps(patched_state, separators=(",", ":")),
-                                True,
+                                await api_client.set_chargepoint_settings(updated)
+                                brightness = DIMMER_TO_BRIGHTNESS.get(dimmer, 0)
+                                with self._state_lock:
+                                    self._cached_station_settings[cp_id] = ChargePointSettings(
+                                        id=cp_id,
+                                        dimmer=dimmer,
+                                        down_light=down_light,
+                                        max_current=max_cur,
+                                        installation_current=inst_cur,
+                                    )
+                                    cached_state = self._cached_station_state.get(cp_id)
+                                    patched_state = dict(cached_state) if cached_state is not None else None
+                                    if patched_state is not None:
+                                        patched_state["down_light"] = "ON" if down_light else "OFF"
+                                        patched_state["dimmer"] = dimmer
+                                        patched_state["led_ring_brightness"] = brightness
+                                        patched_state["led_ring_state"] = "ON" if brightness > 0 else "OFF"
+                                        patched_state["max_current"] = (
+                                            round(float(max_cur), 1) if max_cur is not None else None
+                                        )
+                                        self._cached_station_state[cp_id] = dict(patched_state)
+                                if patched_state is not None:
+                                    publish(
+                                        f"{base_topic}/{cp_slug}/state",
+                                        json.dumps(patched_state, separators=(",", ":")),
+                                        True,
+                                    )
+                                    immediate_published = True
+                                log.info(
+                                    "MQTT command executed: %s=%s on chargepoint=%s",
+                                    action,
+                                    payload,
+                                    cp_id,
+                                )
+                    elif conn_match:
+                        cid = int(conn_match.group(2))
+                        action = conn_match.group(3)
+                        if action == "remote_start":
+                            auth = StartAuth(
+                                rfid_length=0,
+                                rfid_format="Hex",
+                                rfid="",
+                                external_transaction_id=f"ha-mqtt-{int(datetime.now(timezone.utc).timestamp())}",
                             )
-                            immediate_published = True
-                        log.info(
-                            "MQTT command executed: %s=%s on chargepoint=%s",
-                            action,
-                            payload,
-                            cp_id,
-                        )
-            elif conn_match:
-                cid = int(conn_match.group(2))
-                action = conn_match.group(3)
-                if action == "remote_start":
-                    auth = StartAuth(
-                        rfid_length=0,
-                        rfid_format="Hex",
-                        rfid="",
-                        external_transaction_id=f"ha-mqtt-{int(datetime.now(timezone.utc).timestamp())}",
-                    )
-                    await api_client.remote_start(cp_id, cid, auth)
-                    log.info("MQTT command executed: remote_start %s/%d", cp_id, cid)
-                    handled = True
-                    needs_followup_poll = True
-                elif action == "remote_stop":
-                    await api_client.remote_stop(cp_id, cid)
-                    log.info("MQTT command executed: remote_stop %s/%d", cp_id, cid)
-                    handled = True
-                    needs_followup_poll = True
-                elif action == "schedule_override":
-                    await api_client.set_chargepoint_schedule_override(cp_id, cid)
-                    with self._state_lock:
-                        cached_c = self._cached_connector_state.get((cp_id, cid))
-                        patched_c = dict(cached_c) if cached_c is not None else None
-                        if patched_c is not None:
-                            patched_c["schedule_overridden"] = "ON"
-                            self._cached_connector_state[(cp_id, cid)] = dict(patched_c)
-                    if patched_c is not None:
-                        publish(
-                            f"{base_topic}/{cp_slug}/connector/{cid}/state",
-                            json.dumps(patched_c, separators=(",", ":")),
-                            True,
-                        )
-                        immediate_published = True
-                    log.info("MQTT command executed: schedule_override %s/%d", cp_id, cid)
-                    handled = True
-                elif action in ("mode", "enabled", "rfid_lock", "cable_lock", "max_current"):
-                    with self._state_lock:
-                        current = self._cached_connector_settings.get((cp_id, cid))
-                    if current is None:
-                        current = await api_client.get_chargepoint_connector_settings(cp_id, cid)
-                        if current is not None:
+                            await api_client.remote_start(cp_id, cid, auth)
+                            log.info("MQTT command executed: remote_start %s/%d", cp_id, cid)
+                            handled = True
+                            needs_followup_poll = True
+                        elif action == "remote_stop":
+                            await api_client.remote_stop(cp_id, cid)
+                            log.info("MQTT command executed: remote_stop %s/%d", cp_id, cid)
+                            handled = True
+                            needs_followup_poll = True
+                        elif action == "schedule_override":
+                            await api_client.set_chargepoint_schedule_override(cp_id, cid)
                             with self._state_lock:
-                                self._cached_connector_settings[(cp_id, cid)] = current
-                    mode = _normalize_mode(getattr(current, "mode", "Off"))
-                    rfid_lock = bool(getattr(current, "rfid_lock", False))
-                    cable_lock = bool(getattr(current, "cable_lock", False))
-                    max_cur = getattr(current, "max_current", None)
-                    inst_cur = getattr(current, "installation_current", None)
-
-                    if action == "mode":
-                        if payload.strip().lower() in ("off", "on", "schedule", "scheduled"):
-                            mode = _normalize_mode(payload)
-                            handled = True
-                    elif action == "enabled":
-                        parsed = _parse_bool_payload(payload)
-                        if parsed is not None:
-                            mode = "On" if parsed else "Off"
-                            handled = True
-                    elif action == "rfid_lock":
-                        parsed = _parse_bool_payload(payload)
-                        if parsed is not None:
-                            rfid_lock = parsed
-                            handled = True
-                    elif action == "cable_lock":
-                        parsed = _parse_bool_payload(payload)
-                        if parsed is not None:
-                            cable_lock = parsed
-                            handled = True
-                    elif action == "max_current":
-                        try:
-                            val = float(payload.replace(",", "."))
-                            max_limit = float(inst_cur or 32)
-                            max_cur = round(max(6.0, min(max_limit, val)), 1)
-                            handled = True
-                        except (TypeError, ValueError):
-                            handled = False
-
-                    if handled:
-                        updated = ChargePointConnectorSettings(
-                            charge_point_id=cp_id,
-                            connector_id=cid,
-                            mode=mode,
-                            rfid_lock=rfid_lock,
-                            cable_lock=cable_lock,
-                            max_current=max_cur,
-                        )
-                        await api_client.set_chargepoint_connector_settings(updated)
-                        with self._state_lock:
-                            self._cached_connector_settings[(cp_id, cid)] = ChargePointConnectorSettings(
-                                charge_point_id=cp_id,
-                                connector_id=cid,
-                                mode=mode,
-                                rfid_lock=rfid_lock,
-                                cable_lock=cable_lock,
-                                max_current=max_cur,
-                                installation_current=inst_cur,
-                            )
-                            cached_c = self._cached_connector_state.get((cp_id, cid))
-                            patched_c = dict(cached_c) if cached_c is not None else None
+                                cached_c = self._cached_connector_state.get((cp_id, cid))
+                                patched_c = dict(cached_c) if cached_c is not None else None
+                                if patched_c is not None:
+                                    patched_c["schedule_overridden"] = "ON"
+                                    self._cached_connector_state[(cp_id, cid)] = dict(patched_c)
                             if patched_c is not None:
-                                patched_c["mode"] = mode
-                                patched_c["enabled"] = "ON" if mode == "On" else "OFF"
-                                patched_c["rfid_lock"] = "ON" if rfid_lock else "OFF"
-                                patched_c["cable_lock"] = "ON" if cable_lock else "OFF"
-                                patched_c["max_current"] = (
-                                    round(float(max_cur), 1) if max_cur is not None else None
+                                publish(
+                                    f"{base_topic}/{cp_slug}/connector/{cid}/state",
+                                    json.dumps(patched_c, separators=(",", ":")),
+                                    True,
                                 )
-                                self._cached_connector_state[(cp_id, cid)] = dict(patched_c)
-                        if patched_c is not None:
-                            publish(
-                                f"{base_topic}/{cp_slug}/connector/{cid}/state",
-                                json.dumps(patched_c, separators=(",", ":")),
-                                True,
-                            )
-                            immediate_published = True
-                        log.info(
-                            "MQTT command executed: %s=%s on %s/%d",
-                            action,
-                            payload,
-                            cp_id,
-                            cid,
-                        )
+                                immediate_published = True
+                            log.info("MQTT command executed: schedule_override %s/%d", cp_id, cid)
+                            handled = True
+                        elif action in ("mode", "enabled", "rfid_lock", "cable_lock", "max_current"):
+                            with self._state_lock:
+                                current = self._cached_connector_settings.get((cp_id, cid))
+                            if current is None:
+                                current = await api_client.get_chargepoint_connector_settings(cp_id, cid)
+                                if current is not None:
+                                    with self._state_lock:
+                                        self._cached_connector_settings[(cp_id, cid)] = current
+                            mode = _normalize_mode(getattr(current, "mode", "Off"))
+                            rfid_lock = bool(getattr(current, "rfid_lock", False))
+                            cable_lock = bool(getattr(current, "cable_lock", False))
+                            max_cur = getattr(current, "max_current", None)
+                            inst_cur = getattr(current, "installation_current", None)
+
+                            if action == "mode":
+                                if payload.strip().lower() in ("off", "on", "schedule", "scheduled"):
+                                    mode = _normalize_mode(payload)
+                                    handled = True
+                            elif action == "enabled":
+                                parsed = _parse_bool_payload(payload)
+                                if parsed is not None:
+                                    mode = "On" if parsed else "Off"
+                                    handled = True
+                            elif action == "rfid_lock":
+                                parsed = _parse_bool_payload(payload)
+                                if parsed is not None:
+                                    rfid_lock = parsed
+                                    handled = True
+                            elif action == "cable_lock":
+                                parsed = _parse_bool_payload(payload)
+                                if parsed is not None:
+                                    cable_lock = parsed
+                                    handled = True
+                            elif action == "max_current":
+                                try:
+                                    val = float(payload.replace(",", "."))
+                                    max_limit = float(inst_cur or 32)
+                                    max_cur = round(max(6.0, min(max_limit, val)), 1)
+                                    handled = True
+                                except (TypeError, ValueError):
+                                    handled = False
+
+                            if handled:
+                                updated = ChargePointConnectorSettings(
+                                    charge_point_id=cp_id,
+                                    connector_id=cid,
+                                    mode=mode,
+                                    rfid_lock=rfid_lock,
+                                    cable_lock=cable_lock,
+                                    max_current=max_cur,
+                                )
+                                await api_client.set_chargepoint_connector_settings(updated)
+                                with self._state_lock:
+                                    self._cached_connector_settings[(cp_id, cid)] = ChargePointConnectorSettings(
+                                        charge_point_id=cp_id,
+                                        connector_id=cid,
+                                        mode=mode,
+                                        rfid_lock=rfid_lock,
+                                        cable_lock=cable_lock,
+                                        max_current=max_cur,
+                                        installation_current=inst_cur,
+                                    )
+                                    cached_c = self._cached_connector_state.get((cp_id, cid))
+                                    patched_c = dict(cached_c) if cached_c is not None else None
+                                    if patched_c is not None:
+                                        patched_c["mode"] = mode
+                                        patched_c["enabled"] = "ON" if mode == "On" else "OFF"
+                                        patched_c["rfid_lock"] = "ON" if rfid_lock else "OFF"
+                                        patched_c["cable_lock"] = "ON" if cable_lock else "OFF"
+                                        patched_c["max_current"] = (
+                                            round(float(max_cur), 1) if max_cur is not None else None
+                                        )
+                                        self._cached_connector_state[(cp_id, cid)] = dict(patched_c)
+                                if patched_c is not None:
+                                    publish(
+                                        f"{base_topic}/{cp_slug}/connector/{cid}/state",
+                                        json.dumps(patched_c, separators=(",", ":")),
+                                        True,
+                                    )
+                                    immediate_published = True
+                                log.info(
+                                    "MQTT command executed: %s=%s on %s/%d",
+                                    action,
+                                    payload,
+                                    cp_id,
+                                    cid,
+                                )
+                break
+            except ClientResponseError as exc:
+                if exc.status == 401 and attempt == 0 and self._using_persistent_loop(client_cls):
+                    log.info("Charge Amps session returned HTTP 401 during command; re-authenticating and retrying once")
+                    continue
+                raise
 
         if handled and not immediate_published:
             on_worker_loop = (

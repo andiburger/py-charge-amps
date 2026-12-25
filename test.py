@@ -667,12 +667,23 @@ class TestChargeAmpsClientAndSession(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(usr, ChargeAmpsUser)
         self.assertEqual(usr.rfidTags[0], RFIDTag(True, "ABCD", "1", "1"))
 
-        # Test PUT / POST / DELETE mutations on Session
-        mock_http.put = AsyncMock(return_value=_json_resp({}))
-        mock_http.post = AsyncMock(return_value=_json_resp({}))
-        mock_http.delete = AsyncMock(return_value=_json_resp({}))
+        # Test PUT / POST / DELETE mutations on Session and verify explicit response.release() (Fix #2)
+        put_resp = _json_resp({})
+        put_resp.release = MagicMock()
+        post_resp = _json_resp({})
+        post_resp.release = MagicMock()
+        del_resp = _json_resp({})
+        del_resp.release = MagicMock()
+        get_resp = _json_resp({"id": "CP-1", "dimmer": "High", "downLight": True})
+        get_resp.release = MagicMock()
+        mock_http.get = AsyncMock(return_value=get_resp)
+        mock_http.put = AsyncMock(return_value=put_resp)
+        mock_http.post = AsyncMock(return_value=post_resp)
+        mock_http.delete = AsyncMock(return_value=del_resp)
 
         s = client._session
+        await s.get_chargepoint_settings("CP-1")
+        get_resp.release.assert_called_once()
         await s.set_chargepoint_settings(cp_settings)
         await s.set_chargepoint_connector_settings(c_settings)
         await s.set_chargepoint_schedule_override("CP-1", 1)
@@ -687,6 +698,9 @@ class TestChargeAmpsClientAndSession(unittest.IsolatedAsyncioTestCase):
         await s.enable(ChargePointIds(["CP-1"]))
         await s.create_schedule("CP-1", single_sched)
         await s.delete_schedule("CP-1", 7)
+        self.assertEqual(put_resp.release.call_count, 11)
+        post_resp.release.assert_called_once()
+        del_resp.release.assert_called_once()
 
         # Test async context manager (`async with Client(...)`)
         with patch.object(Session, "init_session", new=AsyncMock()), patch.object(
@@ -2168,15 +2182,40 @@ class TestUserManagementAndWebAuthnPasskeys(unittest.TestCase):
             groups=["family"],
         )
         self.assertEqual(same_maria["id"], me["id"])
-        # Existing local user `andreas` binds cleanly on first OIDC login
+        # Existing local admin account is protected from unprivileged OIDC takeover when admin_group_spec is set (Fix #4)
+        with self.assertRaises(PermissionError):
+            store.find_or_provision_oidc_user(
+                sub="attacker-sub",
+                issuer=discovery_doc["issuer"],
+                username_hint="andreas",
+                email="attacker@example.com",
+                groups=["family"],
+                admin_group_spec="authentik Admins",
+                auto_create=False,
+            )
+        separate_user = store.find_or_provision_oidc_user(
+            sub="family-sub-same-name",
+            issuer=discovery_doc["issuer"],
+            username_hint="andreas",
+            email="family2@example.com",
+            groups=["family"],
+            admin_group_spec="authentik Admins",
+            auto_create=True,
+        )
+        self.assertEqual(separate_user["role"], "user")
+        self.assertNotEqual(separate_user["username"], "andreas")
+
+        # Privileged OIDC user in admin group binds cleanly to unbound local admin account
         bound_andreas = store.find_or_provision_oidc_user(
             sub="authentik-sub-andreas",
             issuer=discovery_doc["issuer"],
             username_hint="andreas",
             email="andreas@burger-home.com",
-            groups=[],
+            groups=["authentik Admins"],
+            admin_group_spec="authentik Admins",
         )
         self.assertEqual(bound_andreas["username"], "andreas")
+        self.assertEqual(bound_andreas["role"], "admin")
         with self.assertRaises(PermissionError):
             store.find_or_provision_oidc_user(
                 sub="stranger-sub",
@@ -2625,6 +2664,20 @@ class TestPowerTelemetryAndCurveEndpoint(unittest.TestCase):
         # Upstream connection error on get_chargepoints returns 502
         inst.get_chargepoints = AsyncMock(side_effect=ClientConnectionError("api down"))
         self.assertEqual(self.client.get("/api/power-curve").status_code, 502)
+
+        # Skip telemetry Cloud polling when MQTT bridge reports active polling (Fix #3)
+        mock_skip_cls = MagicMock()
+        skipped = asyncio.run(
+            poll_telemetry_once(
+                flask_app._get_cfg,
+                flask_app.get_or_create_encryption_key,
+                flask_app._get_telemetry_store,
+                mock_skip_cls,
+                skip_when_fn=lambda: True,
+            )
+        )
+        self.assertFalse(skipped)
+        mock_skip_cls.assert_not_called()
 
         # Dashboard HTML exposes clickable power graph modal & buttons
         dash_html = self.client.get("/").get_data(as_text=True)
@@ -3187,6 +3240,109 @@ class TestMqttHomeAssistantIntegration(unittest.TestCase):
             self.assertLess(time.monotonic() - t_stop, 2.0)
             api_inst.close_session.assert_awaited_once()
 
+    def test_bridge_transient_status_failure_settings_cache_and_401_retry(self):
+        import threading
+        from types import SimpleNamespace
+
+        cfg = ChargeAmpsCfgParser(self.cfg_file)
+        key = flask_app.get_or_create_encryption_key(self.env_file)
+        cfg.save_connection_config("ev@example.com", "pw", "api-key-1234", "https://eapi.charge.space", key=key)
+        cfg.save_mqtt_config(enabled=True, host="broker.local", poll_interval=60, key=key)
+        mqtt_cfg = cfg.get_mqtt_config(key)
+        cp, cp_settings, c_settings, cp_status, schedules = self._make_sample_hardware()
+
+        # Fix #1: Transient status failure must NOT emit 0.0 kWh; settings failure keeps cache
+        api_inst = MagicMock()
+        api_inst.__aenter__ = AsyncMock(return_value=api_inst)
+        api_inst.__aexit__ = AsyncMock(return_value=None)
+        api_inst.get_chargepoints = AsyncMock(return_value=[cp])
+        api_inst.get_chargepoint_status = AsyncMock(return_value=cp_status)
+        api_inst.get_chargepoint_settings = AsyncMock(return_value=cp_settings)
+        api_inst.get_chargepoint_connector_settings = AsyncMock(side_effect=lambda _cp, cid: c_settings[cid])
+        api_inst.get_chargepoint_override_statuses = AsyncMock(return_value=[])
+        api_inst.get_chargepoint_schedules = AsyncMock(return_value=schedules)
+        published: list[tuple[str, str, bool]] = []
+        bridge = ChargeAmpsMqttBridge(
+            flask_app._get_cfg,
+            flask_app.get_or_create_encryption_key,
+            flask_app._get_telemetry_store,
+            MagicMock(return_value=api_inst),
+        )
+        asyncio.run(bridge.poll_and_publish_once(mqtt_publish_fn=lambda t, p, r=False: published.append((t, p, r))))
+        published.clear()
+
+        api_inst.get_chargepoint_status = AsyncMock(side_effect=ClientConnectionError("timeout"))
+        asyncio.run(bridge.poll_and_publish_once(mqtt_publish_fn=lambda t, p, r=False: published.append((t, p, r))))
+        self.assertEqual([t for t, _, _ in published if "/connector/" in t], [])
+        self.assertEqual([t for t, _, _ in published if t == "chargeamps/ca-12345/state"], [])
+
+        api_inst.get_chargepoint_status = AsyncMock(return_value=cp_status)
+        api_inst.get_chargepoint_settings = AsyncMock(side_effect=ClientConnectionError("settings timeout"))
+        asyncio.run(bridge.poll_and_publish_once(mqtt_publish_fn=lambda t, p, r=False: published.append((t, p, r))))
+        st_pubs = [json.loads(p) for t, p, _ in published if t == "chargeamps/ca-12345/state"]
+        self.assertEqual(len(st_pubs), 1)
+        self.assertEqual(st_pubs[0]["down_light"], "ON")
+        self.assertEqual(st_pubs[0]["dimmer"], "Medium")
+
+        # Fix #8 & #3: 1x HTTP 401 retry in persistent worker session + is_actively_polling()
+        api_401 = MagicMock()
+        api_401.init_session = AsyncMock(return_value=None)
+        api_401.close_session = AsyncMock(return_value=None)
+        api_401.get_chargepoints = AsyncMock(return_value=[cp])
+        api_401.get_chargepoint_status = AsyncMock(return_value=cp_status)
+        api_401.get_chargepoint_settings = AsyncMock(return_value=cp_settings)
+        api_401.get_chargepoint_connector_settings = AsyncMock(side_effect=lambda _cp, cid: c_settings[cid])
+        api_401.get_chargepoint_override_statuses = AsyncMock(return_value=[])
+        api_401.get_chargepoint_schedules = AsyncMock(return_value=schedules)
+        api_401.set_chargepoint_settings = AsyncMock(side_effect=[_make_http_error(401, "expired"), None])
+
+        init_done = threading.Event()
+        cmd_ok = threading.Event()
+
+        class _FakeMqtt:
+            def __init__(self):
+                self.on_connect = None
+                self.on_disconnect = None
+                self.on_message = None
+            def will_set(self, *_a, **_kw): pass
+            def reconnect_delay_set(self, *_a, **_kw): pass
+            def connect_async(self, *_a, **_kw): pass
+            def subscribe(self, *_a, **_kw): pass
+            def disconnect(self): pass
+            def loop_stop(self): pass
+            def loop_start(self):
+                self.on_connect(self, None, None, SimpleNamespace(is_failure=False), None)
+            def publish(self, topic, payload, qos=0, retain=False):
+                if topic == "chargeamps/ca-12345/state":
+                    st = json.loads(payload)
+                    if st.get("down_light") == "ON":
+                        init_done.set()
+                    elif st.get("down_light") == "OFF":
+                        cmd_ok.set()
+
+        fake_mqtt = _FakeMqtt()
+        worker_bridge = ChargeAmpsMqttBridge(
+            flask_app._get_cfg,
+            flask_app.get_or_create_encryption_key,
+            flask_app._get_telemetry_store,
+            MagicMock(return_value=api_401),
+        )
+        self.assertFalse(worker_bridge.is_actively_polling())
+        with patch("utils.mqtt_ha._create_paho_client", return_value=fake_mqtt):
+            t = threading.Thread(target=worker_bridge._run_worker, args=(mqtt_cfg,), daemon=True)
+            worker_bridge._thread = t
+            t.start()
+            self.assertTrue(init_done.wait(timeout=2.0))
+            self.assertTrue(worker_bridge.is_actively_polling())
+
+            fake_mqtt.on_message(fake_mqtt, None, SimpleNamespace(topic="chargeamps/ca-12345/set/downlight", payload=b"OFF"))
+            self.assertTrue(cmd_ok.wait(timeout=2.0))
+            self.assertEqual(api_401.init_session.await_count, 2)
+            self.assertEqual(api_401.set_chargepoint_settings.await_count, 2)
+
+            worker_bridge.stop()
+            self.assertFalse(worker_bridge.is_actively_polling())
+
     def test_mqtt_api_endpoints_and_rbac(self):
         # Missing host when enabling -> 400
         self.assertEqual(self.client.post("/api/config/mqtt", json={"enabled": True, "host": ""}).status_code, 400)
@@ -3228,9 +3384,50 @@ class TestMqttHomeAssistantIntegration(unittest.TestCase):
         with patch.dict(os.environ, {"MQTT_ENABLED": "false"}):
             self.assertEqual(self.client.post("/api/config/mqtt", json={"enabled": True}).status_code, 400)
 
-        # Direct test_mqtt_connection empty host check
+        # Direct test_mqtt_connection empty host check + async connect & unique client_id (Fix #5)
         ok, _ = test_mqtt_connection("")
         self.assertFalse(ok)
+
+        seen_client_ids = []
+        class _FakeTestClient:
+            def __init__(self, cid):
+                seen_client_ids.append(cid)
+                self.on_connect = None
+                self.on_connect_fail = None
+            def connect_async(self, *_args, **_kwargs):
+                pass
+            def loop_start(self):
+                self.on_connect_fail(self, None)
+            def disconnect(self):
+                pass
+            def loop_stop(self):
+                pass
+
+        with patch("utils.mqtt_ha._create_paho_client", side_effect=lambda client_id, **_kw: _FakeTestClient(client_id)):
+            ok_fail, err_fail = test_mqtt_connection("broker.local", 1883, timeout=2.0)
+            self.assertFalse(ok_fail)
+            self.assertIn("failed", err_fail.lower())
+            ok_fail2, _ = test_mqtt_connection("broker.local", 1883, timeout=2.0)
+            self.assertFalse(ok_fail2)
+        self.assertTrue(seen_client_ids[0].startswith("py-charge-amps-test-"))
+        self.assertNotEqual(seen_client_ids[0], seen_client_ids[1])
+
+        # Price & connection saves wake MQTT bridge immediately (Fix #9)
+        with patch.object(flask_app.mqtt_bridge, "trigger_sync") as mock_wake:
+            self.assertEqual(self.client.post("/api/config/price", json={"price_kwh": "31.5"}).status_code, 200)
+            self.assertEqual(
+                self.client.post(
+                    "/api/config/connection",
+                    json={
+                        "email": "ev@example.com",
+                        "password": "secret",
+                        "api_key": "api-1234",
+                        "base_url": "https://eapi.charge.space",
+                    },
+                ).status_code,
+                200,
+            )
+            self.assertEqual(mock_wake.call_count, 2)
 
         # Admin HTML contains MQTT tab
         admin_html = self.client.get("/").get_data(as_text=True)

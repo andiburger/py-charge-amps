@@ -685,17 +685,24 @@ class UserStore:
                     matched = u
                     break
 
-            # 2. Match existing unbound user by email or username
+            def _can_auto_link(user_rec: dict) -> bool:
+                if user_rec.get("oidc_sub"):
+                    return False
+                if user_rec.get("role") == "admin" and admin_groups and not in_admin_group:
+                    return False
+                return True
+
+            # 2. Match existing unbound user by email or username (guarding admin accounts when admin_groups is set)
             if matched is None and clean_email:
                 for u in data["users"]:
-                    if not u.get("oidc_sub") and (u.get("email") or "").lower() == clean_email:
+                    if _can_auto_link(u) and (u.get("email") or "").lower() == clean_email:
                         matched = u
                         break
 
             derived_name = self._sanitize_oidc_username(username_hint, clean_email)
             if matched is None:
                 for u in data["users"]:
-                    if not u.get("oidc_sub") and u["username"].lower() == derived_name.lower():
+                    if _can_auto_link(u) and u["username"].lower() == derived_name.lower():
                         matched = u
                         break
 

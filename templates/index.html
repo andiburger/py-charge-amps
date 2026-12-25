@@ -3006,7 +3006,7 @@
       state.sessions.forEach((s, idx) => {
         const kwh = Number(s.kwh || 0);
         const costEur = (kwh * priceCents) / 100;
-        const endDisplay = s.end_time ? formatIsoDateTime(s.end_time) : escapeHtml(tr("status_active_session"));
+        const endDisplay = s.end_time ? escapeHtml(formatIsoDateTime(s.end_time)) : escapeHtml(tr("status_active_session"));
         rowsHtml += `
           <tr>
             <td data-label="${escapeHtml(tr("col_no"))}">${idx + 1}</td>

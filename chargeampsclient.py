@@ -329,6 +329,11 @@ class Session:
         self._user = user
         self._csession = None
 
+    @staticmethod
+    def _release_response(response: ClientResponse | None) -> None:
+        if response is not None and callable(getattr(response, "release", None)):
+            response.release()
+
     async def shutdown(self) -> None:
         """Close the session and release resources."""
         if self._csession is not None and not self._csession.closed:
@@ -416,7 +421,10 @@ class Session:
             self._logger.error("No response")
             return
 
-        response_payload = await response.json()
+        try:
+            response_payload = await response.json()
+        finally:
+            self._release_response(response)
         if not isinstance(response_payload, dict) or not response_payload.get("token"):
             raise ClientError("Upstream login response did not contain a valid token.")
         self.__lastresponse = response_payload
@@ -459,6 +467,13 @@ class Session:
                                         headers=headers,
                                         **kwargs)
 
+    async def _get_json(self, path, **kwargs):
+        response = await self._get(path, **kwargs)
+        try:
+            return await response.json()
+        finally:
+            self._release_response(response)
+
     async def _put(self, path, **kwargs) -> ClientResponse:
         """Put request to the server
         :param path: path of the request
@@ -487,9 +502,9 @@ class Session:
         """Get all owned chargepoints
         :return: list of ChargePoint objects"""
         request_uri = f"/api/{API_VERSION}/chargepoints/owned"
-        response = await self._get(request_uri)
+        payload = await self._get_json(request_uri)
         res = []
-        for chargepoint in await response.json():
+        for chargepoint in payload:
             res.append(ChargePoint.from_dict(chargepoint))
         return res
 
@@ -522,8 +537,7 @@ class Session:
         :param charge_point_id: ID of the charge point
         :return: ChargePointStatus object"""
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/status"
-        response = await self._get(request_uri)
-        payload = await response.json()
+        payload = await self._get_json(request_uri)
         return ChargePointStatus.from_dict(payload)
 
     async def get_connector_chargingsessions(
@@ -544,9 +558,9 @@ class Session:
         if end_time:
             query_params["endTime"] = end_time.isoformat()
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/connectors/{connector_id}/chargingsessions"
-        response = await self._get(request_uri, params=query_params)
+        payload = await self._get_json(request_uri, params=query_params)
         res = []
-        for session in await response.json():
+        for session in payload:
             res.append(ChargingSession.from_dict(session))
         return res
 
@@ -570,9 +584,9 @@ class Session:
         if end_time:
             query_params["endTime"] = end_time.isoformat()
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/connectors/{connector_id}/chargingsessions"
-        response = await self._get(request_uri, params=query_params)
+        payload = await self._get_json(request_uri, params=query_params)
         res = []
-        for session in await response.json():
+        for session in payload:
             chrgSession = ChargingSession.from_dict(session)
             if chrgSession.rfid == rfid:
                 res.append(chrgSession)
@@ -594,9 +608,9 @@ class Session:
         if end_time:
             query_params["endTime"] = end_time.isoformat()
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/chargingsessions"
-        response = await self._get(request_uri, params=query_params)
+        payload = await self._get_json(request_uri, params=query_params)
         res = []
-        for session in await response.json():
+        for session in payload:
             res.append(ChargingSession.from_dict(session))
         return res
 
@@ -618,8 +632,7 @@ class Session:
         if end_time:
             query_params["endTime"] = end_time.isoformat()
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/chargingsessions/{session_id}"
-        response = await self._get(request_uri, params=query_params)
-        payload = await response.json()
+        payload = await self._get_json(request_uri, params=query_params)
         items = payload if isinstance(payload, list) else ([payload] if payload else [])
         return [ChargingSession.from_dict(session) for session in items]
 
@@ -631,8 +644,7 @@ class Session:
         :param connector_id: ID of the connector
         :return: ChargePointConnectorSettings object"""
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/connectors/{connector_id}/settings"
-        response = await self._get(request_uri)
-        payload = await response.json()
+        payload = await self._get_json(request_uri)
         return ChargePointConnectorSettings.from_dict(payload)
 
     async def get_chargepoint_settings(
@@ -641,8 +653,7 @@ class Session:
         :param charge_point_id: ID of the charge point
         :return: ChargePointSettings object"""
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/settings"
-        response = await self._get(request_uri)
-        payload = await response.json()
+        payload = await self._get_json(request_uri)
         return ChargePointSettings.from_dict(payload)
 
     async def get_chargepoint_partner(
@@ -651,16 +662,14 @@ class Session:
         :param charge_point_id: ID of the charge point
         :return: ChargePointPartner object"""
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/partner"
-        response = await self._get(request_uri)
-        payload = await response.json()
+        payload = await self._get_json(request_uri)
         return ChargePointPartner.from_dict(payload)
 
     async def get_chargepoint_override_statuses(
             self, charge_point_id: str) -> list[ChargePointScheduleOverrideStatus]:
         """Get schedule override statuses for all connectors of a charge point."""
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/schedule/override/status"
-        response = await self._get(request_uri)
-        payload = await response.json()
+        payload = await self._get_json(request_uri)
         if isinstance(payload, list):
             return [ChargePointScheduleOverrideStatus.from_dict(item) for item in payload]
         if isinstance(payload, dict):
@@ -681,8 +690,7 @@ class Session:
         :param charge_point_id: ID of the charge point
         :return: list of ChargePointSchedule objects"""
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/schedules"
-        response = await self._get(request_uri)
-        payload = await response.json()
+        payload = await self._get_json(request_uri)
         res = []
         for session in payload:
             res.append(ChargePointSchedule.from_dict(session))
@@ -696,8 +704,7 @@ class Session:
         :param schedule_id: ID of the schedule
         :return: ChargePointSchedule object"""
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/schedules/{schedule_id}"
-        response = await self._get(request_uri)
-        payload = await response.json()
+        payload = await self._get_json(request_uri)
         return ChargePointSchedule.from_dict(payload)
 
     async def get_user(self, user_id: str) -> ChargeAmpsUser:
@@ -705,8 +712,7 @@ class Session:
         :param user_id: ID of the user
         :return: ChargeAmpsUser object"""
         request_uri = f"/api/{API_VERSION}/users/{user_id}"
-        response = await self._get(request_uri)
-        payload = await response.json()
+        payload = await self._get_json(request_uri)
         return ChargeAmpsUser.from_dict(payload)
 
     async def set_chargepoint_settings(self,
@@ -717,7 +723,7 @@ class Session:
         payload = settings.to_put_dict()
         charge_point_id = settings.id
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/settings"
-        await self._put(request_uri, json=payload)
+        self._release_response(await self._put(request_uri, json=payload))
 
     async def set_chargepoint_connector_settings(
             self, settings: ChargePointConnectorSettings) -> None:
@@ -728,7 +734,7 @@ class Session:
         charge_point_id = settings.charge_point_id
         connector_id = settings.connector_id
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/connectors/{connector_id}/settings"
-        await self._put(request_uri, json=payload)
+        self._release_response(await self._put(request_uri, json=payload))
 
     async def set_chargepoint_schedule_override(self, charge_point_id: str,
                                                 connector_id: int) -> None:
@@ -737,7 +743,7 @@ class Session:
         :param connector_id: ID of the connector
         :return: None"""
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/connectors/{connector_id}/schedule/override"
-        await self._put(request_uri, json={})
+        self._release_response(await self._put(request_uri, json={}))
 
     async def remote_start(self, charge_point_id: str, connector_id: int,
                            start_auth: StartAuth) -> None:
@@ -748,7 +754,7 @@ class Session:
         :return: None"""
         payload = start_auth.to_dict()
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/connectors/{connector_id}/remotestart"
-        await self._put(request_uri, json=payload)
+        self._release_response(await self._put(request_uri, json=payload))
 
     async def remote_stop(self, charge_point_id: str,
                           connector_id: int) -> None:
@@ -757,14 +763,14 @@ class Session:
         :param connector_id: ID of the connector
         :return: None"""
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/connectors/{connector_id}/remotestop"
-        await self._put(request_uri, json={})
+        self._release_response(await self._put(request_uri, json={}))
 
     async def reboot(self, charge_point_id: str) -> None:
         """Reboot chargepoint
         :param charge_point_id: ID of the charge point
         :return: None"""
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/reboot"
-        await self._put(request_uri, json={})
+        self._release_response(await self._put(request_uri, json={}))
 
     async def register(self, charge_point_id: str,
                        chrg_point_auth: ChargePointAuth) -> None:
@@ -774,7 +780,7 @@ class Session:
         :return: None"""
         payload = chrg_point_auth.to_dict()
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/register"
-        await self._put(request_uri, json=payload)
+        self._release_response(await self._put(request_uri, json=payload))
 
     async def update_schedule(self, charge_point_id: str,
                               chrg_schedule: ChargePointSchedule) -> None:
@@ -784,7 +790,7 @@ class Session:
         :return: None"""
         payload = chrg_schedule.to_dict()
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/schedules"
-        await self._put(request_uri, json=payload)
+        self._release_response(await self._put(request_uri, json=payload))
 
     async def unregister(self, charge_point_id: str,
                          chrg_point_auth: ChargePointAuth) -> None:
@@ -794,7 +800,7 @@ class Session:
         :return: None"""
         payload = chrg_point_auth.to_dict()
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/unregister"
-        await self._put(request_uri, json=payload)
+        self._release_response(await self._put(request_uri, json=payload))
 
     async def disable(self, chrg_point_ids: ChargePointIds) -> None:
         """Disable callback on chargepoints
@@ -802,7 +808,7 @@ class Session:
         :return: None"""
         payload = chrg_point_ids.to_dict()
         request_uri = f"/api/{API_VERSION}/chargepoints/callbacks/disable"
-        await self._put(request_uri, json=payload)
+        self._release_response(await self._put(request_uri, json=payload))
 
     async def enable(self, chrg_point_ids: ChargePointIds) -> None:
         """Enable callback on chargepoints
@@ -810,7 +816,7 @@ class Session:
         :return: None"""
         payload = chrg_point_ids.to_dict()
         request_uri = f"/api/{API_VERSION}/chargepoints/callbacks/enable"
-        await self._put(request_uri, json=payload)
+        self._release_response(await self._put(request_uri, json=payload))
 
     async def create_schedule(self, charge_point_id: str,
                               chrg_schedule: ChargePointSchedule) -> None:
@@ -820,7 +826,7 @@ class Session:
         :return: None"""
         payload = chrg_schedule.to_dict()
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/schedules"
-        await self._post(request_uri, json=payload)
+        self._release_response(await self._post(request_uri, json=payload))
 
     async def delete_schedule(self, charge_point_id: str,
                               schedule_id: int) -> None:
@@ -829,4 +835,4 @@ class Session:
         :param schedule_id: ID of the schedule
         :return: None"""
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/schedules/{schedule_id}"
-        await self._delete(request_uri, json={})
+        self._release_response(await self._delete(request_uri, json={}))
