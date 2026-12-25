@@ -3,7 +3,7 @@
 [![Build and Publish Docker Image](https://github.com/andiburger/py-charge-amps/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/andiburger/py-charge-amps/actions/workflows/docker-publish.yml)
 [![Release](https://github.com/andiburger/py-charge-amps/actions/workflows/release.yml/badge.svg)](https://github.com/andiburger/py-charge-amps/actions/workflows/release.yml)
 
-A modern Flask web application for querying, previewing, and exporting EV charging sessions from the **Charge Amps Cloud API** into formatted Excel (`.xlsx`) billing reports.
+A modern Flask web application for querying, live wallbox monitoring & power curve graphing, exporting EV charging sessions from the **Charge Amps Cloud API** into formatted Excel (`.xlsx`), PDF (`.pdf`), and CSV (`.csv`) billing reports with historical electricity tariff support, and bridging Charge Amps stations to **Home Assistant** via MQTT Auto-Discovery.
 
 ## Features
 
@@ -12,11 +12,17 @@ A modern Flask web application for querying, previewing, and exporting EV chargi
   - **1-Tap Biometric & Passkey Sign-In** via **Apple Face ID (iOS)**, **Touch ID (macOS)**, **Windows Hello**, passkey managers (**iCloud Keychain**, **KeePassium**, **1Password**, **Bitwarden**), or **Password** (PBKDF2-HMAC-SHA256 + brute-force rate limiting)
   - **Optional OpenID Connect (OIDC / SSO):** Connect **authentik**, **Keycloak**, **Authelia**, or **Pocket ID** (Authorization Code + PKCE `S256` + JWKS verification + group-to-admin mapping), toggleable on or off live in the Admin UI or via `OIDC_ENABLED`
   - Role-based access control: **`admin`** (full configuration & user management) and **`user`** (session preview, charts & Excel/PDF/CSV exports)
-- **Multi-Language UI & Exports (i18n):** Switch seamlessly between **Deutsch (`DE`)**, **English (`EN`)**, and **Svenska (`SV`)** at any time — translating the entire dashboard, settings, API validation messages, and generated Excel workbooks.
-- **Decoupled Configuration:** Electricity pricing (`ct/kWh`) and API connection credentials (`Email`, `Password`, `API Key`, `Base URL`) are managed and saved completely independently of one another.
+- **Multi-Language UI & Exports (i18n):** Switch seamlessly between **Deutsch (`DE`)**, **English (`EN`)**, and **Svenska (`SV`)** at any time — translating the entire dashboard, settings, API validation messages, and generated Excel/PDF/CSV reports.
+- **Decoupled Configuration & Tariff History:**
+  - Electricity pricing (`ct/kWh`) and API connection credentials (`Email`, `Password`, `API Key`, `Base URL`) are managed and saved completely independently of one another
+  - **Historical Electricity Tariffs (`[PRICE_HISTORY]`):** Define effective-date tariffs (`YYYY-MM-DD → ct/kWh`) applied automatically per session across live preview, monthly charts, Excel (per row in column F), PDF (noting multi-tariff ranges), CSV exports, and Home Assistant MQTT cost sensors — with a toggle to override using a single flat rate
+- **Interactive Charging Power Curves & 24/7 Telemetry:**
+  - Click the **Live Wallbox Status Strip**, connector pills, or any session row's chart button to open an interactive SVG charging power curve (`kW` over time) with touch/pointer inspection
+  - Supports optional per-phase **`L1–L3`** overlay, separates active charging duration from overnight parked idle time (`0 kW`), and persists bounded telemetry curves in `power_telemetry.json`
+- **Home Assistant MQTT Auto-Discovery:** Built-in, live-toggleable bridge exposing Charge Amps EAPI v5 sensors, interactive controls (Downlight, LED Ring, locks, modes, current limits, remote start/stop, reboot), active/last RFID & last session sensors, per-RFID monthly aggregates, low-latency command dispatch, and offline `session_kwh` spike protection (see details below).
 - **Hardened Security & Reliability:**
   - Fernet-encrypted credentials stored atomically with `0600` file permissions
-  - Full TLS certificate verification (`ca-certificates`), SSRF-safe HTTPS Base URL validation, HTTP security headers (`CSP`, `X-Frame-Options`, `no-store`), and spreadsheet formula-injection protection
+  - Full TLS certificate verification (`ca-certificates`), SSRF-safe HTTPS Base URL validation, OIDC admin auto-link guard (when `admin_group` is configured), HTTP security headers (`CSP`, `X-Frame-Options`, `no-store`), CSRF same-origin checks, and spreadsheet formula-injection protection
 - **Built-in Connection Test:** Verify your Charge Amps API credentials directly from the UI and inspect discovered charge points and connectors.
 - **Modern Mobile-Ready Dashboard with Dark Mode:**
   - Smartphone-optimized responsive layout (mobile session cards, bottom-sheet settings modal, `44px` touch targets, iOS/Android safe-area & home-screen web-app support)
@@ -50,12 +56,32 @@ A modern Flask web application for querying, previewing, and exporting EV chargi
        ports:
          - "5000:5000"
        volumes:
-         - ./config:/data  # persists cfg.ini and .env
+         - ./config:/data  # persists cfg.ini, users.json, power_telemetry.json, and .env
        environment:
          - ENV_PATH=/data/.env
          - CFG_PATH=/data/cfg.ini
          - TZ=Europe/Berlin
          - LOG_LEVEL=INFO
+         # Optional: set TRUST_PROXY=true behind an HTTPS reverse proxy / Cloudflare Tunnel
+         # - TRUST_PROXY=true
+         # Optional: OpenID Connect / SSO (e.g. authentik, Keycloak)
+         # - OIDC_ENABLED=true
+         # - OIDC_PROVIDER_NAME=authentik
+         # - OIDC_ISSUER_URL=https://sso.example.com/application/o/charge-amps/
+         # - OIDC_CLIENT_ID=your-client-id
+         # - OIDC_CLIENT_SECRET=your-client-secret
+         # - OIDC_ADMIN_GROUP=authentik Admins
+         # Optional: Home Assistant MQTT Auto-Discovery
+         # - MQTT_ENABLED=true
+         # - MQTT_HOST=mosquitto
+         # - MQTT_PORT=1883
+         # - MQTT_USERNAME=mqtt-user
+         # - MQTT_PASSWORD=your-mqtt-password
+         # - MQTT_TLS=false
+         # - MQTT_DISCOVERY_PREFIX=homeassistant
+         # - MQTT_BASE_TOPIC=chargeamps
+         # - MQTT_POLL_INTERVAL=30
+         # - MQTT_CLIENT_ID=py-charge-amps
          # Optional: protect the web UI with HTTP Basic Auth
          # - APP_USERNAME=admin
          # - APP_PASSWORD=change-me
@@ -70,7 +96,7 @@ A modern Flask web application for querying, previewing, and exporting EV chargi
 
 3. Open [http://localhost:5000](http://localhost:5000) in your browser.
 
-Your encrypted configuration (`cfg.ini`) and encryption key (`.env`) are persisted in `./config`.
+Your encrypted configuration (`cfg.ini`), user/passkey store (`users.json`), recorded power curves (`power_telemetry.json`), and encryption key (`.env`) are persisted in `./config`.
 
 ### Run Directly with `docker run`
 
@@ -122,10 +148,10 @@ hypercorn app:app --bind 0.0.0.0:5000
 
 ## How to Use
 
-1. **Initial Admin & Passkey Setup:** On first visit, create your administrator account at `/setup`. Click **👤 `<username>`** in the top bar → **➕ Add Passkey** to link macOS Touch ID (`localhost` or `https://`), iOS Face ID (`https://<hostname>`), or your passkey vault. You can also add standard `user` accounts in the **User Management** tab.
-2. **Set Electricity Price:** Enter your price in `ct/kWh` (e.g., `27.43` or `27,43`) directly on the main dashboard. Click **Save as Default** to persist it independently of your API credentials, or type a one-off price for a single export.
-3. **Configure API Connection:** Click **⚙️ Connection & API** in the top bar, enter your Charge Amps `Email`, `Password`, `API Key`, and `Base URL` (`https://eapi.charge.space`), optionally click **🔌 Test Connection**, and save.
-4. **Preview & Export:** Select a date range, optionally filter by station/connector or click an RFID chip, and click **🔍 Preview** (toggle between **Sessions** and **Monthly** chart view) or export as **Excel (`.xlsx`)**, **PDF (`.pdf`)**, or **CSV (`.csv`)**.
+1. **Initial Admin, Passkey & Optional SSO Setup:** On first visit, create your administrator account at `/setup`. Click **👤 `<username>`** in the top bar → **➕ Add Passkey** to link macOS Touch ID (`localhost` or `https://`), iOS Face ID (`https://<hostname>`), or your passkey vault. Admins can manage standard `user` accounts in the **User Management** tab and configure/toggle **authentik / OIDC** in the **SSO (OIDC)** tab.
+2. **Set Electricity Price & Tariff History:** Enter your default price in `ct/kWh` (e.g., `27.43` or `27,43`) directly on the main dashboard and click **Save as Default**. Admins can also add effective-date entries (`YYYY-MM-DD → ct/kWh`) under **Tarif-Historie / Tariff History** so exports spanning tariff changes calculate exact per-session costs automatically.
+3. **Configure API & Home Assistant (MQTT):** Click **⚙️ Connection & API** in the top bar. Use the **Charge Amps API** tab to enter your `Email`, `Password`, `API Key`, and `Base URL` (`https://eapi.charge.space`) and verify via **🔌 Test Connection**. Optionally switch to the **Home Assistant (MQTT)** tab to connect your MQTT broker, test connectivity, and enable Auto-Discovery.
+4. **Preview, Power Curves & Export:** Select a date range, optionally filter by station/connector or click an RFID chip, and click **🔍 Preview** (toggle between **Sessions** and **Monthly** chart view). Click the **Live Wallbox Status Strip**, connector pills, or any session row's chart button to inspect the interactive **Charging Power Curve** (`kW` / `L1–L3`), or export as **Excel (`.xlsx`)**, **PDF (`.pdf`)**, or **CSV (`.csv`)**.
 
 ---
 
@@ -134,8 +160,16 @@ hypercorn app:app --bind 0.0.0.0:5000
 `py-charge-amps` includes an optional, live-toggleable **Home Assistant MQTT Auto-Discovery** bridge (`utils/mqtt_ha.py`) covering Charge Amps EAPI v5:
 
 - **Sensors & Binary Sensors (with accurate units & `device_class`/`state_class`):** Station connectivity, status (`Online`/`Offline`), load balancing flag, total & per-connector power (`kW`), session energy (`kWh`, `total_increasing`), session cost (`EUR`), electricity price (`EUR/kWh`), installation current (`A`), active phases, per-phase `L1–L3` current (`A`), voltage (`V`), and power (`kW`), session type/ID/start timestamp, schedule count, override status, and firmware version.
+- **Active RFID, Last Session & Per-RFID Monthly Sensors (`v1.10.0`):**
+  - Per connector: `Active RFID` (alias or tag), `Last Session RFID`, `Last Session Energy` (`kWh`), `Last Session Cost` (`EUR`, using tariff history), `Last Session Duration` (`min`), and `Last Session End` (`timestamp`)
+  - Per RFID tag / alias (monthly totals): `RFID <Alias> Month Energy` (`kWh`, `total_increasing`), `RFID <Alias> Month Cost` (`EUR`, `monetary` / `total`), and `RFID <Alias> Month Sessions`
+  - Smart session caching fetches `chargingsessions` on startup, on session/alias changes, or every 5 minutes (without double-counting ongoing sessions)
 - **Interactive Controls:** Downlight (`light` On/Off), LED Ring (`light` On/Off + 3-step brightness), LED Ring Level (`select`: `Off`/`Low`/`Medium`/`High`), station & connector max current (`number`: `A`), connector mode (`select`: `Off`/`On`/`Schedule`), connector power switch (`switch`), **RFID Lock** (`switch`), **Cable Lock** (`switch`), **Remote Start** / **Remote Stop** / **Override Schedule** / **Reboot** (`button`).
-- **Configuration:** Enable and configure directly in **⚙️ Connection & API → 🏠 Home Assistant (MQTT)** (password stored Fernet-encrypted in `cfg.ini`) or via environment variables (`MQTT_ENABLED`, `MQTT_HOST`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TLS`, `MQTT_DISCOVERY_PREFIX`, `MQTT_BASE_TOPIC`, `MQTT_POLL_INTERVAL`). Setting `MQTT_ENABLED=false` disables MQTT regardless of UI settings.
+- **Low-Latency & Energy-Dashboard-Safe Architecture:**
+  - Runs a continuous `asyncio` worker loop with a persistent authenticated Charge Amps API session (transparent 1× retry on HTTP `401`, explicit `aiohttp` response release), cached station/connector settings, and **immediate retained MQTT state updates** right after `PUT` succeeds — control commands execute instantly regardless of `poll_interval`
+  - **Offline / Reboot Spike Guard:** Preserves the last known `session_kwh` across transient Cloud failures, station `Offline` reports with empty `connectorStatuses`, `null` energy values, or idle `0.0` glitches, resetting only on a genuine new session (preventing false double-counts in Home Assistant `total_increasing` Energy Dashboard statistics)
+  - **Deduplicated Cloud Polling:** The background power telemetry sampler automatically pauses its own API requests while the MQTT bridge is connected and actively syncing
+- **Configuration:** Enable and configure directly in **⚙️ Connection & API → 🏠 Home Assistant (MQTT)** (password stored Fernet-encrypted in `cfg.ini`) or via environment variables (`MQTT_ENABLED`, `MQTT_HOST`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TLS`, `MQTT_DISCOVERY_PREFIX`, `MQTT_BASE_TOPIC`, `MQTT_POLL_INTERVAL`, `MQTT_CLIENT_ID`). Setting `MQTT_ENABLED=false` disables MQTT regardless of UI settings.
 
 ---
 
@@ -143,7 +177,7 @@ hypercorn app:app --bind 0.0.0.0:5000
 
 WebAuthn Passkeys (Face ID / Touch ID) work immediately on `http://localhost:5000` on macOS, and require **HTTPS on a hostname/domain** (`https://<hostname>`, not plain HTTP or raw IP addresses) when accessed remotely (e.g., from an iPhone over Wi-Fi):
 
-- **Behind a Reverse Proxy (Caddy / Nginx / Synology / Tailscale):** Set `TRUST_PROXY=true` in `docker-compose.yml` so Flask recognizes `X-Forwarded-Proto: https`.
+- **Behind a Reverse Proxy / Tunnel (Cloudflare Tunnel `cloudflared`, Caddy, Nginx, Traefik, Synology, Tailscale):** Set `TRUST_PROXY=true` in `docker-compose.yml` so Flask recognizes `X-Forwarded-Proto: https`.
 - **Direct Container / Local HTTPS (e.g., via [`mkcert`](https://github.com/FiloSottile/mkcert)):** Place `tls.crt` and `tls.key` into `./config` (or `./data` locally) and set `TLS_CERT_FILE=/data/tls.crt` and `TLS_KEY_FILE=/data/tls.key`.
 
 ---
