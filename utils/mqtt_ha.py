@@ -213,7 +213,7 @@ def build_discovery_messages(
     # --- Station-level lights & controls ---
     p = _base_cfg("downlight", "Downlight", station_state_topic)
     p.update({
-        "schema": "default",
+        "schema": "basic",
         "state_value_template": "{{ value_json.down_light }}",
         "command_topic": f"{clean_base}/{cp_slug}/set/downlight",
         "payload_on": "ON",
@@ -224,7 +224,7 @@ def build_discovery_messages(
 
     p = _base_cfg("led_ring", "LED Ring", station_state_topic)
     p.update({
-        "schema": "default",
+        "schema": "basic",
         "state_value_template": "{{ value_json.led_ring_state }}",
         "command_topic": f"{clean_base}/{cp_slug}/set/led_ring/state",
         "brightness_state_topic": station_state_topic,

@@ -2846,10 +2846,15 @@ class TestMqttHomeAssistantIntegration(unittest.TestCase):
 
         # Station controls & units
         downlight_cfg = by_topic["homeassistant/light/chargeamps_ca-12345/downlight/config"]
+        self.assertEqual(downlight_cfg["schema"], "basic")
         self.assertEqual(downlight_cfg["command_topic"], "chargeamps/ca-12345/set/downlight")
         led_ring_cfg = by_topic["homeassistant/light/chargeamps_ca-12345/led_ring/config"]
+        self.assertEqual(led_ring_cfg["schema"], "basic")
         self.assertEqual(led_ring_cfg["brightness_scale"], 3)
         self.assertEqual(led_ring_cfg["brightness_command_topic"], "chargeamps/ca-12345/set/led_ring/brightness")
+        for topic, payload in msgs:
+            if topic.startswith("homeassistant/light/"):
+                self.assertIn(payload.get("schema", "basic"), {"basic", "json", "template"})
         dimmer_cfg = by_topic["homeassistant/select/chargeamps_ca-12345/dimmer/config"]
         self.assertEqual(dimmer_cfg["options"], ["Off", "Low", "Medium", "High"])
         mode_cfg = by_topic["homeassistant/select/chargeamps_ca-12345/c1_mode/config"]
