@@ -2985,26 +2985,76 @@ class TestMqttHomeAssistantIntegration(unittest.TestCase):
         self.assertTrue(any(t.startswith("homeassistant/light/") and r for t, _, r in published))
         self.assertTrue(any(t == "chargeamps/ca-12345/state" for t, _, _ in published))
 
-        # Station commands
+        # Reset counters after initial poll to verify settings commands use cache + immediate publish
+        api_inst.get_chargepoints.reset_mock()
+        api_inst.get_chargepoint_settings.reset_mock()
+        api_inst.get_chargepoint_connector_settings.reset_mock()
+        published.clear()
+
+        ok = asyncio.run(
+            bridge.handle_command_async("chargeamps/ca-12345/set/downlight", "OFF", mqtt_publish_fn=_fake_pub)
+        )
+        self.assertTrue(ok)
+        self.assertEqual(api_inst.get_chargepoints.await_count, 0)
+        self.assertEqual(api_inst.get_chargepoint_settings.await_count, 0)
+        st_pubs = [json.loads(pl) for t, pl, r in published if t == "chargeamps/ca-12345/state" and r]
+        self.assertEqual(len(st_pubs), 1)
+        self.assertEqual(st_pubs[0]["down_light"], "OFF")
+
+        published.clear()
+        ok = asyncio.run(
+            bridge.handle_command_async("chargeamps/ca-12345/set/dimmer", "High", mqtt_publish_fn=_fake_pub)
+        )
+        self.assertTrue(ok)
+        self.assertEqual(api_inst.get_chargepoints.await_count, 0)
+        self.assertEqual(api_inst.get_chargepoint_settings.await_count, 0)
+        st_pubs = [json.loads(pl) for t, pl, r in published if t == "chargeamps/ca-12345/state" and r]
+        self.assertEqual(len(st_pubs), 1)
+        self.assertEqual(st_pubs[0]["dimmer"], "High")
+        self.assertEqual(st_pubs[0]["led_ring_brightness"], 3)
+        self.assertEqual(st_pubs[0]["led_ring_state"], "ON")
+
+        # Remaining station commands
         cmds = [
-            ("chargeamps/ca-12345/set/downlight", "OFF"),
-            ("chargeamps/ca-12345/set/dimmer", "High"),
             ("chargeamps/ca-12345/set/led_ring/state", "OFF"),
             ("chargeamps/ca-12345/set/led_ring/state", "ON"),
             ("chargeamps/ca-12345/set/led_ring/brightness", "1"),
             ("chargeamps/ca-12345/set/max_current", "20"),
             ("chargeamps/ca-12345/set/reboot", "PRESS"),
-            # Connector commands
+        ]
+        for topic, payload in cmds:
+            ok = asyncio.run(bridge.handle_command_async(topic, payload, mqtt_publish_fn=_fake_pub))
+            self.assertTrue(ok, f"Command failed: {topic}={payload}")
+
+        # Connector settings commands must also use cache + immediate publish without full re-poll
+        api_inst.get_chargepoints.reset_mock()
+        api_inst.get_chargepoint_connector_settings.reset_mock()
+        published.clear()
+        conn_setting_cmds = [
             ("chargeamps/ca-12345/set/connector/1/mode", "Schedule"),
             ("chargeamps/ca-12345/set/connector/1/enabled", "OFF"),
             ("chargeamps/ca-12345/set/connector/1/rfid_lock", "OFF"),
             ("chargeamps/ca-12345/set/connector/1/cable_lock", "ON"),
             ("chargeamps/ca-12345/set/connector/1/max_current", "14"),
+        ]
+        for topic, payload in conn_setting_cmds:
+            ok = asyncio.run(bridge.handle_command_async(topic, payload, mqtt_publish_fn=_fake_pub))
+            self.assertTrue(ok, f"Command failed: {topic}={payload}")
+        self.assertEqual(api_inst.get_chargepoints.await_count, 0)
+        self.assertEqual(api_inst.get_chargepoint_connector_settings.await_count, 0)
+        c1_pubs = [json.loads(pl) for t, pl, r in published if t == "chargeamps/ca-12345/connector/1/state" and r]
+        self.assertEqual(len(c1_pubs), 5)
+        self.assertEqual(c1_pubs[-1]["mode"], "Off")
+        self.assertEqual(c1_pubs[-1]["enabled"], "OFF")
+        self.assertFalse(c1_pubs[-1]["rfid_lock"] == "ON")
+        self.assertTrue(c1_pubs[-1]["cable_lock"] == "ON")
+        self.assertEqual(c1_pubs[-1]["max_current"], 14.0)
+
+        for topic, payload in [
             ("chargeamps/ca-12345/set/connector/1/remote_start", "PRESS"),
             ("chargeamps/ca-12345/set/connector/1/remote_stop", "PRESS"),
             ("chargeamps/ca-12345/set/connector/1/schedule_override", "PRESS"),
-        ]
-        for topic, payload in cmds:
+        ]:
             ok = asyncio.run(bridge.handle_command_async(topic, payload, mqtt_publish_fn=_fake_pub))
             self.assertTrue(ok, f"Command failed: {topic}={payload}")
 
@@ -3033,6 +3083,109 @@ class TestMqttHomeAssistantIntegration(unittest.TestCase):
         self.assertFalse(asyncio.run(bridge.handle_command_async("chargeamps/ca-12345/set/downlight", "maybe", mqtt_publish_fn=_fake_pub)))
         self.assertFalse(asyncio.run(bridge.handle_command_async("chargeamps/unknown-cp/set/reboot", "PRESS", mqtt_publish_fn=_fake_pub)))
         self.assertTrue(bridge.get_status()["entities_count"] > 30)
+
+    def test_bridge_async_worker_dispatches_commands_immediately_and_reuses_client(self):
+        import threading
+        import time
+        from types import SimpleNamespace
+
+        cfg = ChargeAmpsCfgParser(self.cfg_file)
+        key = flask_app.get_or_create_encryption_key(self.env_file)
+        cfg.save_connection_config("ev@example.com", "pw", "api-key-1234", "https://eapi.charge.space", key=key)
+        cfg.save_mqtt_config(enabled=True, host="broker.local", poll_interval=60, key=key)
+        mqtt_cfg = cfg.get_mqtt_config(key)
+
+        cp, cp_settings, c_settings, cp_status, schedules = self._make_sample_hardware()
+        api_inst = MagicMock()
+        api_inst.init_session = AsyncMock(return_value=None)
+        api_inst.close_session = AsyncMock(return_value=None)
+        api_inst.get_chargepoints = AsyncMock(return_value=[cp])
+        api_inst.get_chargepoint_status = AsyncMock(return_value=cp_status)
+        api_inst.get_chargepoint_settings = AsyncMock(return_value=cp_settings)
+        api_inst.get_chargepoint_connector_settings = AsyncMock(
+            side_effect=lambda _cp_id, cid: c_settings[cid]
+        )
+        api_inst.get_chargepoint_override_statuses = AsyncMock(return_value=[])
+        api_inst.get_chargepoint_schedules = AsyncMock(return_value=schedules)
+        api_inst.set_chargepoint_settings = AsyncMock(return_value=None)
+        mock_client_cls = MagicMock(return_value=api_inst)
+
+        published: list[tuple[str, str, bool]] = []
+        pub_lock = threading.Lock()
+        initial_poll_done = threading.Event()
+        cmd_state_seen = threading.Event()
+
+        class _FakeMqttClient:
+            def __init__(self):
+                self.on_connect = None
+                self.on_disconnect = None
+                self.on_message = None
+
+            def will_set(self, *_args, **_kwargs):
+                pass
+
+            def reconnect_delay_set(self, *_args, **_kwargs):
+                pass
+
+            def connect_async(self, *_args, **_kwargs):
+                pass
+
+            def subscribe(self, *_args, **_kwargs):
+                pass
+
+            def publish(self, topic, payload, qos=0, retain=False):
+                with pub_lock:
+                    published.append((topic, payload, retain))
+                    if topic == "chargeamps/ca-12345/state":
+                        data = json.loads(payload)
+                        if data.get("down_light") == "ON":
+                            initial_poll_done.set()
+                        elif data.get("down_light") == "OFF":
+                            cmd_state_seen.set()
+
+            def loop_start(self):
+                if self.on_connect:
+                    self.on_connect(self, None, None, SimpleNamespace(is_failure=False), None)
+
+            def disconnect(self):
+                pass
+
+            def loop_stop(self):
+                pass
+
+        fake_mqtt = _FakeMqttClient()
+        bridge = ChargeAmpsMqttBridge(
+            flask_app._get_cfg,
+            flask_app.get_or_create_encryption_key,
+            flask_app._get_telemetry_store,
+            mock_client_cls,
+        )
+
+        with patch("utils.mqtt_ha._create_paho_client", return_value=fake_mqtt):
+            worker = threading.Thread(target=bridge._run_worker, args=(mqtt_cfg,), daemon=True)
+            bridge._thread = worker
+            worker.start()
+
+            self.assertTrue(initial_poll_done.wait(timeout=2.0), "Initial poll did not finish promptly")
+            self.assertGreater(bridge.get_status()["entities_count"], 30)
+
+            t0 = time.monotonic()
+            msg = SimpleNamespace(topic="chargeamps/ca-12345/set/downlight", payload=b"OFF")
+            fake_mqtt.on_message(fake_mqtt, None, msg)
+            self.assertTrue(cmd_state_seen.wait(timeout=2.0), "MQTT command waited for poll_interval instead of running immediately")
+            self.assertLess(time.monotonic() - t0, 2.0)
+
+            # Persistent Charge Amps API client must be instantiated only once across poll + command
+            self.assertEqual(mock_client_cls.call_count, 1)
+            api_inst.init_session.assert_awaited_once()
+            api_inst.set_chargepoint_settings.assert_awaited_once()
+            self.assertEqual(api_inst.set_chargepoint_settings.call_args.args[0].down_light, False)
+
+            t_stop = time.monotonic()
+            bridge.stop()
+            self.assertFalse(worker.is_alive())
+            self.assertLess(time.monotonic() - t_stop, 2.0)
+            api_inst.close_session.assert_awaited_once()
 
     def test_mqtt_api_endpoints_and_rbac(self):
         # Missing host when enabling -> 400

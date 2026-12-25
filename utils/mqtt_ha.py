@@ -8,6 +8,7 @@ override, reboot) using Home Assistant MQTT Discovery.
 """
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -730,6 +731,16 @@ class ChargeAmpsMqttBridge:
         self._last_led_level: dict[str, str] = {}
         self._discovery_published = False
 
+        self._async_stop: asyncio.Event | None = None
+        self._async_wakeup: asyncio.Event | None = None
+        self._api_lock: asyncio.Lock | None = None
+        self._persistent_client: Any = None
+        self._persistent_cred_key: tuple[str, str, str, str] | None = None
+        self._cached_station_settings: dict[str, Any] = {}
+        self._cached_connector_settings: dict[tuple[str, int], Any] = {}
+        self._cached_station_state: dict[str, dict[str, Any]] = {}
+        self._cached_connector_state: dict[tuple[str, int], dict[str, Any]] = {}
+
         self._running = False
         self._connected = False
         self._last_sync: str | None = None
@@ -768,7 +779,12 @@ class ChargeAmpsMqttBridge:
             return
         with self._lifecycle_lock:
             self._stop_event.clear()
-            self._discovery_published = False
+            with self._state_lock:
+                self._discovery_published = False
+                self._cached_station_settings.clear()
+                self._cached_connector_settings.clear()
+                self._cached_station_state.clear()
+                self._cached_connector_state.clear()
             self._thread = threading.Thread(
                 target=self._run_worker,
                 args=(mqtt_cfg,),
@@ -785,6 +801,14 @@ class ChargeAmpsMqttBridge:
             self._mqtt_client = None
             thread = self._thread
             self._thread = None
+            loop = self._loop
+            async_stop = self._async_stop
+
+        if loop is not None and async_stop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(async_stop.set)
+            except RuntimeError:
+                pass
 
         if mqtt_client is not None:
             try:
@@ -809,18 +833,78 @@ class ChargeAmpsMqttBridge:
             self._running = False
             self._connected = False
 
-    def _run_worker(self, mqtt_cfg: dict[str, Any]) -> None:
+    def _signal_wakeup(self) -> None:
+        loop = self._loop
+        wakeup = self._async_wakeup
+        if loop is not None and wakeup is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(wakeup.set)
+            except RuntimeError:
+                pass
+
+    async def _close_persistent_client(self) -> None:
+        client = self._persistent_client
+        self._persistent_client = None
+        self._persistent_cred_key = None
+        if client is not None:
+            try:
+                await client.close_session()
+            except Exception:
+                pass
+
+    @asynccontextmanager
+    async def _acquire_client(self, conn: dict[str, Any], client_cls: Any = None):
+        cred_key = (conn["email"], conn["password"], conn["api_key"], conn["base_url"])
+        use_persistent = (
+            client_cls is None
+            and self._loop is not None
+            and asyncio.get_running_loop() is self._loop
+            and self._api_lock is not None
+        )
+        if not use_persistent:
+            cls_to_use = client_cls or self._client_cls
+            async with cls_to_use(*cred_key) as api_client:
+                yield api_client
+            return
+
+        assert self._api_lock is not None
+        async with self._api_lock:
+            if self._persistent_client is None or self._persistent_cred_key != cred_key:
+                await self._close_persistent_client()
+                client = self._client_cls(*cred_key)
+                await client.init_session()
+                self._persistent_client = client
+                self._persistent_cred_key = cred_key
+            try:
+                yield self._persistent_client
+            except Exception:
+                await self._close_persistent_client()
+                raise
+
+    async def _handle_command_safe(self, topic: str, payload: str) -> None:
+        try:
+            await self.handle_command_async(topic, payload)
+        except Exception as exc:
+            log.warning(
+                "MQTT command failed topic=%s (%s): %s",
+                topic,
+                type(exc).__name__,
+                exc,
+            )
+            await self._close_persistent_client()
+
+    async def _async_worker(self, mqtt_cfg: dict[str, Any]) -> None:
         base_topic = mqtt_cfg["base_topic"]
         avail_topic = f"{base_topic}/bridge/status"
         poll_interval = int(mqtt_cfg.get("poll_interval", 30))
 
+        self._async_stop = asyncio.Event()
+        self._async_wakeup = asyncio.Event()
+        self._api_lock = asyncio.Lock()
+
         with self._state_lock:
             self._running = True
             self._last_error = None
-
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        self._loop = loop
 
         try:
             client = _create_paho_client(
@@ -847,6 +931,7 @@ class ChargeAmpsMqttBridge:
                 c.subscribe(f"{base_topic}/+/set/#", qos=1)
                 c.subscribe(f"{mqtt_cfg['discovery_prefix']}/status", qos=0)
                 c.publish(avail_topic, "online", qos=1, retain=True)
+                self._signal_wakeup()
 
             def _on_disconnect(_c, _userdata, _flags, _reason_code, _properties):
                 with self._state_lock:
@@ -858,10 +943,11 @@ class ChargeAmpsMqttBridge:
                     if payload_text.lower() == "online":
                         with self._state_lock:
                             self._discovery_published = False
+                        self._signal_wakeup()
                     return
                 if not self._stop_event.is_set() and self._loop is not None:
                     asyncio.run_coroutine_threadsafe(
-                        self.handle_command_async(msg.topic, payload_text),
+                        self._handle_command_safe(msg.topic, payload_text),
                         self._loop,
                     )
 
@@ -876,25 +962,52 @@ class ChargeAmpsMqttBridge:
             def _publish(topic: str, payload: str, retain: bool = False) -> None:
                 client.publish(topic, payload, qos=1, retain=retain)
 
-            while not self._stop_event.is_set():
+            while not self._stop_event.is_set() and not self._async_stop.is_set():
+                self._async_wakeup.clear()
                 if self._connected:
                     try:
-                        loop.run_until_complete(
-                            self.poll_and_publish_once(mqtt_publish_fn=_publish)
-                        )
+                        await self.poll_and_publish_once(mqtt_publish_fn=_publish)
                     except Exception as exc:
                         log.warning("MQTT poll/publish failed (%s): %s", type(exc).__name__, exc)
                         with self._state_lock:
                             self._last_error = f"{type(exc).__name__}: {exc}"
-                self._stop_event.wait(timeout=poll_interval)
+                        await self._close_persistent_client()
+                stop_task = asyncio.create_task(self._async_stop.wait())
+                wake_task = asyncio.create_task(self._async_wakeup.wait())
+                try:
+                    _done, pending = await asyncio.wait(
+                        {stop_task, wake_task},
+                        timeout=poll_interval,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for t in pending:
+                        t.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                except asyncio.CancelledError:
+                    for t in (stop_task, wake_task):
+                        t.cancel()
+                    raise
         except Exception as exc:
             log.warning("MQTT worker exited (%s): %s", type(exc).__name__, exc)
             with self._state_lock:
                 self._last_error = f"{type(exc).__name__}: {exc}"
         finally:
+            await self._close_persistent_client()
+            self._async_stop = None
+            self._async_wakeup = None
+            self._api_lock = None
             with self._state_lock:
                 self._running = False
                 self._connected = False
+
+    def _run_worker(self, mqtt_cfg: dict[str, Any]) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        try:
+            loop.run_until_complete(self._async_worker(mqtt_cfg))
+        finally:
             self._loop = None
             loop.close()
 
@@ -921,16 +1034,13 @@ class ChargeAmpsMqttBridge:
         base_topic = mqtt_cfg["base_topic"]
         disc_prefix = mqtt_cfg["discovery_prefix"]
         price_kwh = cfg.get_price_kwh()
-        cls_to_use = client_cls or self._client_cls
         telemetry_store = self._telemetry_store_getter() if self._telemetry_store_getter else None
 
         publish_discovery = force_discovery or not self._discovery_published
         total_entities = 0
         published_states: dict[str, dict[str, Any]] = {}
 
-        async with cls_to_use(
-            conn["email"], conn["password"], conn["api_key"], conn["base_url"]
-        ) as api_client:
+        async with self._acquire_client(conn, client_cls=client_cls) as api_client:
             charge_points = await api_client.get_chargepoints() or []
             for cp in charge_points:
                 cp_id = str(cp.id)
@@ -1008,6 +1118,16 @@ class ChargeAmpsMqttBridge:
                     schedules=schedules,
                     price_kwh=price_kwh,
                 )
+                with self._state_lock:
+                    if cp_settings is not None:
+                        self._cached_station_settings[cp_id] = cp_settings
+                    for cid_key, c_set_val in c_settings_map.items():
+                        if c_set_val is not None:
+                            self._cached_connector_settings[(cp_id, cid_key)] = c_set_val
+                    self._cached_station_state[cp_id] = dict(station_state)
+                    for cid_key, c_state_val in conn_states.items():
+                        self._cached_connector_state[(cp_id, cid_key)] = dict(c_state_val)
+
                 publish(
                     f"{base_topic}/{cp_slug}/state",
                     json.dumps(station_state, separators=(",", ":")),
@@ -1060,15 +1180,17 @@ class ChargeAmpsMqttBridge:
         if not station_match and not conn_match:
             return False
 
-        cls_to_use = client_cls or self._client_cls
+        publish = mqtt_publish_fn or self._publish_with_active_client
         cp_slug = station_match.group(1) if station_match else conn_match.group(1)
 
         with self._state_lock:
             cp_id = self._slug_to_cp_id.get(cp_slug)
 
-        async with cls_to_use(
-            conn["email"], conn["password"], conn["api_key"], conn["base_url"]
-        ) as api_client:
+        handled = False
+        immediate_published = False
+        needs_followup_poll = False
+
+        async with self._acquire_client(conn, client_cls=client_cls) as api_client:
             if not cp_id:
                 for cp in await api_client.get_chargepoints() or []:
                     slug = _sanitize_id(cp.id)
@@ -1080,18 +1202,25 @@ class ChargeAmpsMqttBridge:
                 log.warning("MQTT command ignored: unknown chargepoint slug=%s", cp_slug)
                 return False
 
-            handled = False
             if station_match:
                 action = station_match.group(2)
                 if action == "reboot":
                     await api_client.reboot(cp_id)
                     log.info("MQTT command executed: reboot chargepoint=%s", cp_id)
                     handled = True
+                    needs_followup_poll = True
                 elif action in ("downlight", "dimmer", "led_ring/state", "led_ring/brightness", "max_current"):
-                    current = await api_client.get_chargepoint_settings(cp_id)
+                    with self._state_lock:
+                        current = self._cached_station_settings.get(cp_id)
+                    if current is None:
+                        current = await api_client.get_chargepoint_settings(cp_id)
+                        if current is not None:
+                            with self._state_lock:
+                                self._cached_station_settings[cp_id] = current
                     dimmer = _normalize_dimmer(getattr(current, "dimmer", "Off"))
                     down_light = bool(getattr(current, "down_light", False))
                     max_cur = getattr(current, "max_current", None)
+                    inst_cur = getattr(current, "installation_current", None)
 
                     if action == "downlight":
                         parsed = _parse_bool_payload(payload)
@@ -1131,7 +1260,7 @@ class ChargeAmpsMqttBridge:
                     elif action == "max_current":
                         try:
                             val = float(payload.replace(",", "."))
-                            max_limit = float(getattr(current, "installation_current", None) or 32)
+                            max_limit = float(inst_cur or 32)
                             max_cur = round(max(6.0, min(max_limit, val)), 1)
                             handled = True
                         except (TypeError, ValueError):
@@ -1145,6 +1274,33 @@ class ChargeAmpsMqttBridge:
                             max_current=max_cur,
                         )
                         await api_client.set_chargepoint_settings(updated)
+                        brightness = DIMMER_TO_BRIGHTNESS.get(dimmer, 0)
+                        with self._state_lock:
+                            self._cached_station_settings[cp_id] = ChargePointSettings(
+                                id=cp_id,
+                                dimmer=dimmer,
+                                down_light=down_light,
+                                max_current=max_cur,
+                                installation_current=inst_cur,
+                            )
+                            cached_state = self._cached_station_state.get(cp_id)
+                            patched_state = dict(cached_state) if cached_state is not None else None
+                            if patched_state is not None:
+                                patched_state["down_light"] = "ON" if down_light else "OFF"
+                                patched_state["dimmer"] = dimmer
+                                patched_state["led_ring_brightness"] = brightness
+                                patched_state["led_ring_state"] = "ON" if brightness > 0 else "OFF"
+                                patched_state["max_current"] = (
+                                    round(float(max_cur), 1) if max_cur is not None else None
+                                )
+                                self._cached_station_state[cp_id] = dict(patched_state)
+                        if patched_state is not None:
+                            publish(
+                                f"{base_topic}/{cp_slug}/state",
+                                json.dumps(patched_state, separators=(",", ":")),
+                                True,
+                            )
+                            immediate_published = True
                         log.info(
                             "MQTT command executed: %s=%s on chargepoint=%s",
                             action,
@@ -1164,20 +1320,42 @@ class ChargeAmpsMqttBridge:
                     await api_client.remote_start(cp_id, cid, auth)
                     log.info("MQTT command executed: remote_start %s/%d", cp_id, cid)
                     handled = True
+                    needs_followup_poll = True
                 elif action == "remote_stop":
                     await api_client.remote_stop(cp_id, cid)
                     log.info("MQTT command executed: remote_stop %s/%d", cp_id, cid)
                     handled = True
+                    needs_followup_poll = True
                 elif action == "schedule_override":
                     await api_client.set_chargepoint_schedule_override(cp_id, cid)
+                    with self._state_lock:
+                        cached_c = self._cached_connector_state.get((cp_id, cid))
+                        patched_c = dict(cached_c) if cached_c is not None else None
+                        if patched_c is not None:
+                            patched_c["schedule_overridden"] = "ON"
+                            self._cached_connector_state[(cp_id, cid)] = dict(patched_c)
+                    if patched_c is not None:
+                        publish(
+                            f"{base_topic}/{cp_slug}/connector/{cid}/state",
+                            json.dumps(patched_c, separators=(",", ":")),
+                            True,
+                        )
+                        immediate_published = True
                     log.info("MQTT command executed: schedule_override %s/%d", cp_id, cid)
                     handled = True
                 elif action in ("mode", "enabled", "rfid_lock", "cable_lock", "max_current"):
-                    current = await api_client.get_chargepoint_connector_settings(cp_id, cid)
+                    with self._state_lock:
+                        current = self._cached_connector_settings.get((cp_id, cid))
+                    if current is None:
+                        current = await api_client.get_chargepoint_connector_settings(cp_id, cid)
+                        if current is not None:
+                            with self._state_lock:
+                                self._cached_connector_settings[(cp_id, cid)] = current
                     mode = _normalize_mode(getattr(current, "mode", "Off"))
                     rfid_lock = bool(getattr(current, "rfid_lock", False))
                     cable_lock = bool(getattr(current, "cable_lock", False))
                     max_cur = getattr(current, "max_current", None)
+                    inst_cur = getattr(current, "installation_current", None)
 
                     if action == "mode":
                         if payload.strip().lower() in ("off", "on", "schedule", "scheduled"):
@@ -1201,7 +1379,7 @@ class ChargeAmpsMqttBridge:
                     elif action == "max_current":
                         try:
                             val = float(payload.replace(",", "."))
-                            max_limit = float(getattr(current, "installation_current", None) or 32)
+                            max_limit = float(inst_cur or 32)
                             max_cur = round(max(6.0, min(max_limit, val)), 1)
                             handled = True
                         except (TypeError, ValueError):
@@ -1217,6 +1395,34 @@ class ChargeAmpsMqttBridge:
                             max_current=max_cur,
                         )
                         await api_client.set_chargepoint_connector_settings(updated)
+                        with self._state_lock:
+                            self._cached_connector_settings[(cp_id, cid)] = ChargePointConnectorSettings(
+                                charge_point_id=cp_id,
+                                connector_id=cid,
+                                mode=mode,
+                                rfid_lock=rfid_lock,
+                                cable_lock=cable_lock,
+                                max_current=max_cur,
+                                installation_current=inst_cur,
+                            )
+                            cached_c = self._cached_connector_state.get((cp_id, cid))
+                            patched_c = dict(cached_c) if cached_c is not None else None
+                            if patched_c is not None:
+                                patched_c["mode"] = mode
+                                patched_c["enabled"] = "ON" if mode == "On" else "OFF"
+                                patched_c["rfid_lock"] = "ON" if rfid_lock else "OFF"
+                                patched_c["cable_lock"] = "ON" if cable_lock else "OFF"
+                                patched_c["max_current"] = (
+                                    round(float(max_cur), 1) if max_cur is not None else None
+                                )
+                                self._cached_connector_state[(cp_id, cid)] = dict(patched_c)
+                        if patched_c is not None:
+                            publish(
+                                f"{base_topic}/{cp_slug}/connector/{cid}/state",
+                                json.dumps(patched_c, separators=(",", ":")),
+                                True,
+                            )
+                            immediate_published = True
                         log.info(
                             "MQTT command executed: %s=%s on %s/%d",
                             action,
@@ -1225,9 +1431,18 @@ class ChargeAmpsMqttBridge:
                             cid,
                         )
 
-        if handled:
-            await self.poll_and_publish_once(
-                client_cls=cls_to_use,
-                mqtt_publish_fn=mqtt_publish_fn,
+        if handled and not immediate_published:
+            on_worker_loop = (
+                self._loop is not None
+                and asyncio.get_running_loop() is self._loop
+                and client_cls is None
+                and mqtt_publish_fn is None
             )
+            if needs_followup_poll and on_worker_loop:
+                self._signal_wakeup()
+            else:
+                await self.poll_and_publish_once(
+                    client_cls=client_cls,
+                    mqtt_publish_fn=mqtt_publish_fn,
+                )
         return handled
