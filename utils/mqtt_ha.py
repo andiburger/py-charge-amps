@@ -10,6 +10,7 @@ override, reboot) using Home Assistant MQTT Discovery.
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+import inspect
 import json
 import os
 import re
@@ -24,6 +25,7 @@ from aiohttp import ClientResponseError
 
 from chargeampsdata import (
     ChargePointConnectorSettings,
+    ChargePointSchedule,
     ChargePointSettings,
     StartAuth,
 )
@@ -49,12 +51,14 @@ CONNECTED_STATES = frozenset({
 })
 
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_HEX_RE = re.compile(r"^[0-9A-F]+$")
 _CMD_STATION_RE = re.compile(
-    r"^/([^/]+)/set/(downlight|dimmer|led_ring/state|led_ring/brightness|max_current|reboot)$"
+    r"^/([^/]+)/set/(downlight|dimmer|led_ring/state|led_ring/brightness|max_current|reboot|remote_start_rfid)$"
 )
 _CMD_CONNECTOR_RE = re.compile(
     r"^/([^/]+)/set/connector/(\d+)/(mode|enabled|rfid_lock|cable_lock|max_current|remote_start|remote_stop|schedule_override)$"
 )
+_CMD_SCHEDULE_RE = re.compile(r"^/([^/]+)/set/schedule/(\d+)$")
 
 
 def _sanitize_id(raw: Any) -> str:
@@ -108,6 +112,54 @@ def _format_rfid_label(raw_rfid: str | None, aliases: dict[str, str] | None = No
     return upper
 
 
+def _build_start_auth(rfid_raw: str | None, external_transaction_id: str) -> StartAuth:
+    """Build Swagger v5 `StartAuth` payload with correct format and byte/digit length."""
+    cleaned = str(rfid_raw or "").strip()
+    if not cleaned or cleaned.lower() in ("-", "none") or cleaned == _UNUSED_RFID_SLOT:
+        return StartAuth(
+            rfid_length=0,
+            rfid_format="Hex",
+            rfid="",
+            external_transaction_id=external_transaction_id,
+        )
+    upper = cleaned.upper()
+    if _HEX_RE.fullmatch(upper) and len(upper) % 2 == 0:
+        rfid_format = "Hex"
+        rfid_length = len(upper) // 2
+    elif upper.isdigit():
+        rfid_format = "Dec"
+        rfid_length = len(upper)
+    else:
+        rfid_format = "Hex"
+        rfid_length = max(1, len(upper) // 2)
+    return StartAuth(
+        rfid_length=rfid_length,
+        rfid_format=rfid_format,
+        rfid=upper,
+        external_transaction_id=external_transaction_id,
+    )
+
+
+def _build_schedule_payload(sc: Any) -> dict[str, Any]:
+    """Build retained JSON state dictionary for a single CAPI charge point schedule."""
+    sc_id = int(getattr(sc, "id", 0) or 0)
+    sc_name = str(getattr(sc, "name", "") or "").strip() or f"Schedule {sc_id}"
+    return {
+        "active": "ON" if bool(getattr(sc, "active", False)) else "OFF",
+        "schedule_id": sc_id,
+        "name": sc_name,
+        "start_time": f"{int(getattr(sc, 'startHours', 0) or 0):02d}:{int(getattr(sc, 'startMinutes', 0) or 0):02d}",
+        "end_time": f"{int(getattr(sc, 'endHours', 0) or 0):02d}:{int(getattr(sc, 'endMinutes', 0) or 0):02d}",
+        "time_zone": str(getattr(sc, "timeZone", "") or ""),
+        "days": [
+            day
+            for day in ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+            if bool(getattr(sc, day, False))
+        ],
+        "connectors": str(getattr(sc, "connectorIdList", "") or ""),
+    }
+
+
 def _session_start_ts(sess: Any) -> float:
     st = getattr(sess, "start_time", None)
     if st is None:
@@ -139,6 +191,7 @@ def build_discovery_messages(
     discovery_prefix: str = "homeassistant",
     has_price: bool = True,
     rfid_entries: list[tuple[str, str]] | None = None,
+    schedules: list[Any] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     """Build Home Assistant MQTT Discovery `(topic, payload)` pairs for a ChargePoint."""
     cp_id = str(getattr(cp, "id", ""))
@@ -149,6 +202,7 @@ def build_discovery_messages(
     availability_topic = f"{clean_base}/bridge/status"
     station_state_topic = f"{clean_base}/{cp_slug}/state"
     c_settings_map = connector_settings_map or {}
+    is_read_only = bool(getattr(cp, "owner_read_only", False))
 
     device_info: dict[str, Any] = {
         "identifiers": [f"chargeamps_{cp_id}"],
@@ -245,6 +299,23 @@ def build_discovery_messages(
     })
     _add("sensor", "firmware_version", p)
 
+    p = _base_cfg("ocpp_version", "OCPP Version", station_state_topic)
+    p.update({
+        "entity_category": "diagnostic",
+        "icon": "mdi:protocol",
+        "value_template": "{{ value_json.ocpp_version }}",
+    })
+    _add("sensor", "ocpp_version", p)
+
+    p = _base_cfg("owner_read_only", "Owner Read Only", station_state_topic)
+    p.update({
+        "entity_category": "diagnostic",
+        "value_template": "{{ value_json.owner_read_only }}",
+        "payload_on": "ON",
+        "payload_off": "OFF",
+    })
+    _add("binary_sensor", "owner_read_only", p)
+
     if has_price:
         p = _base_cfg("electricity_price", "Electricity Price", station_state_topic)
         p.update({
@@ -256,69 +327,87 @@ def build_discovery_messages(
         })
         _add("sensor", "electricity_price", p)
 
-    # --- Station-level lights & controls ---
-    p = _base_cfg("downlight", "Downlight", station_state_topic)
-    p.update({
-        "schema": "basic",
-        "state_value_template": "{{ value_json.down_light }}",
-        "command_topic": f"{clean_base}/{cp_slug}/set/downlight",
-        "payload_on": "ON",
-        "payload_off": "OFF",
-        "icon": "mdi:wall-sconce-flat",
-    })
-    _add("light", "downlight", p)
-
-    p = _base_cfg("led_ring", "LED Ring", station_state_topic)
-    p.update({
-        "schema": "basic",
-        "state_value_template": "{{ value_json.led_ring_state }}",
-        "command_topic": f"{clean_base}/{cp_slug}/set/led_ring/state",
-        "brightness_state_topic": station_state_topic,
-        "brightness_value_template": "{{ value_json.led_ring_brightness }}",
-        "brightness_command_topic": f"{clean_base}/{cp_slug}/set/led_ring/brightness",
-        "brightness_scale": 3,
-        "on_command_type": "brightness",
-        "payload_on": "ON",
-        "payload_off": "OFF",
-        "icon": "mdi:led-outline",
-    })
-    _add("light", "led_ring", p)
-
-    p = _base_cfg("dimmer", "LED Ring Level", station_state_topic)
-    p.update({
-        "options": list(DIMMER_VALUES),
-        "entity_category": "config",
-        "value_template": "{{ value_json.dimmer }}",
-        "command_topic": f"{clean_base}/{cp_slug}/set/dimmer",
-        "icon": "mdi:brightness-6",
-    })
-    _add("select", "dimmer", p)
-
-    cp_max_cur = getattr(cp_settings, "max_current", None) if cp_settings else None
-    cp_inst_cur = getattr(cp_settings, "installation_current", None) if cp_settings else None
-    if cp_settings is not None and (cp_max_cur is not None or cp_inst_cur is not None):
-        p = _base_cfg("max_current", "Station Max Current", station_state_topic)
+    # --- Station-level lights & controls (omitted when owner_read_only is True) ---
+    if not is_read_only:
+        p = _base_cfg("downlight", "Downlight", station_state_topic)
         p.update({
-            "min": 6,
-            "max": max(16, int(cp_inst_cur or 32)),
-            "step": 1,
-            "unit_of_measurement": "A",
-            "device_class": "current",
-            "entity_category": "config",
-            "mode": "slider",
-            "value_template": "{{ value_json.max_current }}",
-            "command_topic": f"{clean_base}/{cp_slug}/set/max_current",
+            "schema": "basic",
+            "state_value_template": "{{ value_json.down_light }}",
+            "command_topic": f"{clean_base}/{cp_slug}/set/downlight",
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "icon": "mdi:wall-sconce-flat",
         })
-        _add("number", "max_current", p)
+        _add("light", "downlight", p)
 
-    p = _base_cfg("reboot", "Reboot")
-    p.update({
-        "device_class": "restart",
-        "entity_category": "config",
-        "command_topic": f"{clean_base}/{cp_slug}/set/reboot",
-        "payload_press": "PRESS",
-    })
-    _add("button", "reboot", p)
+        p = _base_cfg("led_ring", "LED Ring", station_state_topic)
+        p.update({
+            "schema": "basic",
+            "state_value_template": "{{ value_json.led_ring_state }}",
+            "command_topic": f"{clean_base}/{cp_slug}/set/led_ring/state",
+            "brightness_state_topic": station_state_topic,
+            "brightness_value_template": "{{ value_json.led_ring_brightness }}",
+            "brightness_command_topic": f"{clean_base}/{cp_slug}/set/led_ring/brightness",
+            "brightness_scale": 3,
+            "on_command_type": "brightness",
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "icon": "mdi:led-outline",
+        })
+        _add("light", "led_ring", p)
+
+        p = _base_cfg("dimmer", "LED Ring Level", station_state_topic)
+        p.update({
+            "options": list(DIMMER_VALUES),
+            "entity_category": "config",
+            "value_template": "{{ value_json.dimmer }}",
+            "command_topic": f"{clean_base}/{cp_slug}/set/dimmer",
+            "icon": "mdi:brightness-6",
+        })
+        _add("select", "dimmer", p)
+
+        cp_max_cur = getattr(cp_settings, "max_current", None) if cp_settings else None
+        cp_inst_cur = getattr(cp_settings, "installation_current", None) if cp_settings else None
+        if cp_settings is not None and (cp_max_cur is not None or cp_inst_cur is not None):
+            p = _base_cfg("max_current", "Station Max Current", station_state_topic)
+            p.update({
+                "min": 6,
+                "max": max(16, int(cp_inst_cur or 32)),
+                "step": 1,
+                "unit_of_measurement": "A",
+                "device_class": "current",
+                "entity_category": "config",
+                "mode": "slider",
+                "value_template": "{{ value_json.max_current }}",
+                "command_topic": f"{clean_base}/{cp_slug}/set/max_current",
+            })
+            _add("number", "max_current", p)
+
+        rfid_select_options = ["None"]
+        seen_opts = {"none"}
+        for _tag_u, label in rfid_entries or []:
+            lbl = str(label or "").strip()
+            if lbl and lbl.lower() not in seen_opts:
+                rfid_select_options.append(lbl)
+                seen_opts.add(lbl.lower())
+        p = _base_cfg("remote_start_rfid", "Remote Start RFID", station_state_topic)
+        p.update({
+            "options": rfid_select_options,
+            "entity_category": "config",
+            "value_template": "{{ value_json.remote_start_rfid }}",
+            "command_topic": f"{clean_base}/{cp_slug}/set/remote_start_rfid",
+            "icon": "mdi:card-account-details-outline",
+        })
+        _add("select", "remote_start_rfid", p)
+
+        p = _base_cfg("reboot", "Reboot")
+        p.update({
+            "device_class": "restart",
+            "entity_category": "config",
+            "command_topic": f"{clean_base}/{cp_slug}/set/reboot",
+            "payload_press": "PRESS",
+        })
+        _add("button", "reboot", p)
 
     # --- Per-connector entities ---
     connectors = list(getattr(cp, "connectors", None) or [])
@@ -443,6 +532,15 @@ def build_discovery_messages(
         })
         _add("sensor", f"{c_prefix}_installation_current", p)
 
+        if getattr(conn, "connector_user_id", None):
+            p = _base_cfg(f"{c_prefix}_connector_user_id", f"{c_label} User ID", c_state_topic)
+            p.update({
+                "entity_category": "diagnostic",
+                "icon": "mdi:account-outline",
+                "value_template": "{{ value_json.connector_user_id }}",
+            })
+            _add("sensor", f"{c_prefix}_connector_user_id", p)
+
         # Per-phase electrical sensors (L1 only for Schuko, L1-L3 otherwise)
         phase_nums = (1,) if is_schuko else (1, 2, 3)
         for pn in phase_nums:
@@ -477,86 +575,87 @@ def build_discovery_messages(
             })
             _add("sensor", f"{c_prefix}_{pk}_power", p)
 
-        # Per-connector controls
-        p = _base_cfg(f"{c_prefix}_mode", f"{c_label} Mode", c_state_topic)
-        p.update({
-            "options": list(CONNECTOR_MODES),
-            "value_template": "{{ value_json.mode }}",
-            "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/mode",
-            "icon": "mdi:ev-plug-type2",
-        })
-        _add("select", f"{c_prefix}_mode", p)
+        # Per-connector controls (omitted when owner_read_only is True)
+        if not is_read_only:
+            p = _base_cfg(f"{c_prefix}_mode", f"{c_label} Mode", c_state_topic)
+            p.update({
+                "options": list(CONNECTOR_MODES),
+                "value_template": "{{ value_json.mode }}",
+                "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/mode",
+                "icon": "mdi:ev-plug-type2",
+            })
+            _add("select", f"{c_prefix}_mode", p)
 
-        p = _base_cfg(f"{c_prefix}_enabled", f"{c_label} Enabled", c_state_topic)
-        p.update({
-            "value_template": "{{ value_json.enabled }}",
-            "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/enabled",
-            "payload_on": "ON",
-            "payload_off": "OFF",
-            "icon": "mdi:power",
-        })
-        _add("switch", f"{c_prefix}_enabled", p)
+            p = _base_cfg(f"{c_prefix}_enabled", f"{c_label} Enabled", c_state_topic)
+            p.update({
+                "value_template": "{{ value_json.enabled }}",
+                "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/enabled",
+                "payload_on": "ON",
+                "payload_off": "OFF",
+                "icon": "mdi:power",
+            })
+            _add("switch", f"{c_prefix}_enabled", p)
 
-        p = _base_cfg(f"{c_prefix}_rfid_lock", f"{c_label} RFID Lock", c_state_topic)
-        p.update({
-            "entity_category": "config",
-            "value_template": "{{ value_json.rfid_lock }}",
-            "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/rfid_lock",
-            "payload_on": "ON",
-            "payload_off": "OFF",
-            "icon": "mdi:credit-card-wireless",
-        })
-        _add("switch", f"{c_prefix}_rfid_lock", p)
+            p = _base_cfg(f"{c_prefix}_rfid_lock", f"{c_label} RFID Lock", c_state_topic)
+            p.update({
+                "entity_category": "config",
+                "value_template": "{{ value_json.rfid_lock }}",
+                "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/rfid_lock",
+                "payload_on": "ON",
+                "payload_off": "OFF",
+                "icon": "mdi:credit-card-wireless",
+            })
+            _add("switch", f"{c_prefix}_rfid_lock", p)
 
-        p = _base_cfg(f"{c_prefix}_cable_lock", f"{c_label} Cable Lock", c_state_topic)
-        p.update({
-            "entity_category": "config",
-            "value_template": "{{ value_json.cable_lock }}",
-            "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/cable_lock",
-            "payload_on": "ON",
-            "payload_off": "OFF",
-            "icon": "mdi:lock",
-        })
-        _add("switch", f"{c_prefix}_cable_lock", p)
+            p = _base_cfg(f"{c_prefix}_cable_lock", f"{c_label} Cable Lock", c_state_topic)
+            p.update({
+                "entity_category": "config",
+                "value_template": "{{ value_json.cable_lock }}",
+                "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/cable_lock",
+                "payload_on": "ON",
+                "payload_off": "OFF",
+                "icon": "mdi:lock",
+            })
+            _add("switch", f"{c_prefix}_cable_lock", p)
 
-        c_inst_cur = getattr(c_settings, "installation_current", None) if c_settings else None
-        max_slider = 16 if is_schuko else max(16, int(c_inst_cur or 32))
-        p = _base_cfg(f"{c_prefix}_max_current", f"{c_label} Max Current", c_state_topic)
-        p.update({
-            "min": 6,
-            "max": max_slider,
-            "step": 1,
-            "unit_of_measurement": "A",
-            "device_class": "current",
-            "mode": "slider",
-            "value_template": "{{ value_json.max_current }}",
-            "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/max_current",
-        })
-        _add("number", f"{c_prefix}_max_current", p)
+            c_inst_cur = getattr(c_settings, "installation_current", None) if c_settings else None
+            max_slider = 16 if is_schuko else max(16, int(c_inst_cur or 32))
+            p = _base_cfg(f"{c_prefix}_max_current", f"{c_label} Max Current", c_state_topic)
+            p.update({
+                "min": 6,
+                "max": max_slider,
+                "step": 1,
+                "unit_of_measurement": "A",
+                "device_class": "current",
+                "mode": "slider",
+                "value_template": "{{ value_json.max_current }}",
+                "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/max_current",
+            })
+            _add("number", f"{c_prefix}_max_current", p)
 
-        p = _base_cfg(f"{c_prefix}_remote_start", f"{c_label} Remote Start")
-        p.update({
-            "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/remote_start",
-            "payload_press": "PRESS",
-            "icon": "mdi:play-circle-outline",
-        })
-        _add("button", f"{c_prefix}_remote_start", p)
+            p = _base_cfg(f"{c_prefix}_remote_start", f"{c_label} Remote Start")
+            p.update({
+                "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/remote_start",
+                "payload_press": "PRESS",
+                "icon": "mdi:play-circle-outline",
+            })
+            _add("button", f"{c_prefix}_remote_start", p)
 
-        p = _base_cfg(f"{c_prefix}_remote_stop", f"{c_label} Remote Stop")
-        p.update({
-            "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/remote_stop",
-            "payload_press": "PRESS",
-            "icon": "mdi:stop-circle-outline",
-        })
-        _add("button", f"{c_prefix}_remote_stop", p)
+            p = _base_cfg(f"{c_prefix}_remote_stop", f"{c_label} Remote Stop")
+            p.update({
+                "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/remote_stop",
+                "payload_press": "PRESS",
+                "icon": "mdi:stop-circle-outline",
+            })
+            _add("button", f"{c_prefix}_remote_stop", p)
 
-        p = _base_cfg(f"{c_prefix}_schedule_override", f"{c_label} Override Schedule")
-        p.update({
-            "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/schedule_override",
-            "payload_press": "PRESS",
-            "icon": "mdi:calendar-clock",
-        })
-        _add("button", f"{c_prefix}_schedule_override", p)
+            p = _base_cfg(f"{c_prefix}_schedule_override", f"{c_label} Override Schedule")
+            p.update({
+                "command_topic": f"{clean_base}/{cp_slug}/set/connector/{cid}/schedule_override",
+                "payload_press": "PRESS",
+                "icon": "mdi:calendar-clock",
+            })
+            _add("button", f"{c_prefix}_schedule_override", p)
 
         # Active RFID & Last Session sensors
         p = _base_cfg(f"{c_prefix}_active_rfid", f"{c_label} Active RFID", c_state_topic)
@@ -644,6 +743,30 @@ def build_discovery_messages(
         })
         _add("sensor", f"rfid_{rfid_slug}_month_sessions", p)
 
+    # --- Controllable CAPI Schedule switches (omitted when owner_read_only is True) ---
+    if not is_read_only and schedules:
+        for sc in schedules:
+            sc_id = int(getattr(sc, "id", 0) or 0)
+            sc_name = str(getattr(sc, "name", "") or "").strip() or f"Schedule {sc_id}"
+            sc_state_topic = f"{clean_base}/{cp_slug}/schedule/{sc_id}/state"
+            p = _base_cfg(f"schedule_{sc_id}", f"Schedule {sc_name}", sc_state_topic)
+            p.update({
+                "entity_category": "config",
+                "icon": "mdi:calendar-clock",
+                "value_template": "{{ value_json.active }}",
+                "payload_on": "ON",
+                "payload_off": "OFF",
+                "command_topic": f"{clean_base}/{cp_slug}/set/schedule/{sc_id}",
+                "json_attributes_topic": sc_state_topic,
+                "json_attributes_template": (
+                    "{{ {'schedule_id': value_json.schedule_id, 'name': value_json.name, "
+                    "'start_time': value_json.start_time, 'end_time': value_json.end_time, "
+                    "'time_zone': value_json.time_zone, 'days': value_json.days, "
+                    "'connectors': value_json.connectors} | tojson }}"
+                ),
+            })
+            _add("switch", f"schedule_{sc_id}", p)
+
     return msgs
 
 
@@ -660,6 +783,7 @@ def build_state_payloads(
     rfid_aliases: dict[str, str] | None = None,
     previous_connector_states: dict[int, dict[str, Any]] | None = None,
     lang: str | None = None,
+    remote_start_rfid_label: str | None = None,
 ) -> tuple[dict[str, Any], dict[int, dict[str, Any]]]:
     """Build retained JSON state dictionaries for a station and each connector."""
     lang_code = normalize_language(lang or DEFAULT_LANGUAGE)
@@ -831,6 +955,7 @@ def build_state_payloads(
             "session_id": sid_str,
             "start_time": start_iso,
             "connector_type": ctype,
+            "connector_user_id": str(getattr(conn, "connector_user_id", "") or "") or None,
             "installation_current": int(inst_cur_raw) if inst_cur_raw is not None else None,
             "l1_current": round(phases_data[1]["current"], 2),
             "l1_voltage": round(phases_data[1]["voltage"], 1),
@@ -869,6 +994,9 @@ def build_state_payloads(
         "installation_current": int(cp_inst_cur) if cp_inst_cur is not None else None,
         "schedules_count": active_schedules,
         "firmware_version": str(getattr(cp, "firmware_version", "") or ""),
+        "ocpp_version": str(getattr(cp, "ocpp_version", "") or "") or None,
+        "owner_read_only": "ON" if bool(getattr(cp, "owner_read_only", False)) else "OFF",
+        "remote_start_rfid": remote_start_rfid_label or "None",
         "price_eur_kwh": round(float(price_kwh) / 100.0, 4) if price_kwh is not None else None,
         "down_light": "ON" if down_light else "OFF",
         "dimmer": dimmer_str,
@@ -1070,6 +1198,13 @@ class ChargeAmpsMqttBridge:
         self._last_sessions_fetch_mono: dict[str, float] = {}
         self._last_seen_session_markers: dict[str, dict[int, tuple[str | None, bool]]] = {}
         self._known_rfid_signatures: dict[str, tuple[tuple[str, str], ...]] = {}
+        self._installation_current_station: dict[str, int | None] = {}
+        self._installation_current_connector: dict[tuple[str, int], int | None] = {}
+        self._station_read_only: dict[str, bool] = {}
+        self._selected_remote_start_rfid: dict[str, str | None] = {}
+        self._known_rfid_entries: dict[str, list[tuple[str, str]]] = {}
+        self._cached_schedules: dict[tuple[str, int], Any] = {}
+        self._known_schedule_signatures: dict[str, tuple[tuple[int, str], ...]] = {}
 
         self._running = False
         self._connected = False
@@ -1137,6 +1272,13 @@ class ChargeAmpsMqttBridge:
                 self._last_sessions_fetch_mono.clear()
                 self._last_seen_session_markers.clear()
                 self._known_rfid_signatures.clear()
+                self._installation_current_station.clear()
+                self._installation_current_connector.clear()
+                self._station_read_only.clear()
+                self._selected_remote_start_rfid.clear()
+                self._known_rfid_entries.clear()
+                self._cached_schedules.clear()
+                self._known_schedule_signatures.clear()
             self._thread = threading.Thread(
                 target=self._run_worker,
                 args=(mqtt_cfg,),
@@ -1409,6 +1551,7 @@ class ChargeAmpsMqttBridge:
                         cp_slug = _sanitize_id(cp_id)
                         with self._state_lock:
                             self._slug_to_cp_id[cp_slug] = cp_id
+                            self._station_read_only[cp_id] = bool(getattr(cp, "owner_read_only", False))
 
                         cp_status = None
                         try:
@@ -1423,44 +1566,108 @@ class ChargeAmpsMqttBridge:
                             log.debug("MQTT status fetch failed for %s (%s)", cp_id, type(exc).__name__)
 
                         cp_settings = None
-                        try:
-                            cp_settings = await api_client.get_chargepoint_settings(cp_id)
-                            if cp_settings is not None:
-                                d_norm = _normalize_dimmer(getattr(cp_settings, "dimmer", "Off"))
-                                if d_norm != "Off":
-                                    with self._state_lock:
-                                        self._last_led_level[cp_id] = d_norm
-                        except ClientResponseError as exc:
-                            if exc.status == 401 and attempt == 0 and self._using_persistent_loop(client_cls):
-                                raise
-                            log.debug("MQTT settings fetch failed for %s (%s)", cp_id, type(exc).__name__)
-                        except Exception as exc:
-                            log.debug("MQTT settings fetch failed for %s (%s)", cp_id, type(exc).__name__)
-                        if cp_settings is None:
-                            with self._state_lock:
-                                cp_settings = self._cached_station_settings.get(cp_id)
-
                         c_settings_map: dict[int, Any] = {}
-                        for c in getattr(cp, "connectors", None) or []:
-                            cid = int(getattr(c, "connector_id", 1) or 1)
+                        used_expand = False
+                        with self._state_lock:
+                            has_inst_cache = cp_id in self._installation_current_station
+                            cached_cp_inst = self._installation_current_station.get(cp_id)
+                        get_cp_fn = getattr(api_client, "get_chargepoint", None)
+                        if has_inst_cache and inspect.iscoroutinefunction(get_cp_fn):
                             try:
-                                c_settings_map[cid] = await api_client.get_chargepoint_connector_settings(cp_id, cid)
+                                expanded_cp = await get_cp_fn(cp_id, expand="settings")
+                                exp_settings = getattr(expanded_cp, "settings", None)
+                                if isinstance(exp_settings, ChargePointSettings):
+                                    cp_settings = ChargePointSettings(
+                                        id=exp_settings.id or cp_id,
+                                        dimmer=exp_settings.dimmer,
+                                        down_light=bool(exp_settings.down_light),
+                                        max_current=exp_settings.max_current,
+                                        installation_current=cached_cp_inst,
+                                    )
+                                    d_norm = _normalize_dimmer(getattr(cp_settings, "dimmer", "Off"))
+                                    if d_norm != "Off":
+                                        with self._state_lock:
+                                            self._last_led_level[cp_id] = d_norm
+                                    for exp_conn in getattr(expanded_cp, "connectors", None) or []:
+                                        exp_cid = int(getattr(exp_conn, "connector_id", 1) or 1)
+                                        exp_cs = getattr(exp_conn, "settings", None)
+                                        if isinstance(exp_cs, ChargePointConnectorSettings):
+                                            with self._state_lock:
+                                                cached_c_inst = self._installation_current_connector.get((cp_id, exp_cid))
+                                            c_settings_map[exp_cid] = ChargePointConnectorSettings(
+                                                charge_point_id=exp_cs.charge_point_id or cp_id,
+                                                connector_id=exp_cs.connector_id,
+                                                mode=exp_cs.mode,
+                                                rfid_lock=exp_cs.rfid_lock,
+                                                cable_lock=exp_cs.cable_lock,
+                                                max_current=exp_cs.max_current,
+                                                installation_current=cached_c_inst,
+                                            )
+                                    used_expand = True
                             except ClientResponseError as exc:
                                 if exc.status == 401 and attempt == 0 and self._using_persistent_loop(client_cls):
                                     raise
                                 log.debug(
-                                    "MQTT connector settings fetch failed for %s/%d (%s)",
+                                    "MQTT expand=settings fetch failed for %s (%s); falling back to /settings",
                                     cp_id,
-                                    cid,
                                     type(exc).__name__,
                                 )
                             except Exception as exc:
                                 log.debug(
-                                    "MQTT connector settings fetch failed for %s/%d (%s)",
+                                    "MQTT expand=settings fetch failed for %s (%s); falling back to /settings",
                                     cp_id,
-                                    cid,
                                     type(exc).__name__,
                                 )
+
+                        if not used_expand:
+                            try:
+                                cp_settings = await api_client.get_chargepoint_settings(cp_id)
+                                if cp_settings is not None:
+                                    d_norm = _normalize_dimmer(getattr(cp_settings, "dimmer", "Off"))
+                                    with self._state_lock:
+                                        self._installation_current_station[cp_id] = getattr(
+                                            cp_settings, "installation_current", None
+                                        )
+                                        if d_norm != "Off":
+                                            self._last_led_level[cp_id] = d_norm
+                            except ClientResponseError as exc:
+                                if exc.status == 401 and attempt == 0 and self._using_persistent_loop(client_cls):
+                                    raise
+                                log.debug("MQTT settings fetch failed for %s (%s)", cp_id, type(exc).__name__)
+                            except Exception as exc:
+                                log.debug("MQTT settings fetch failed for %s (%s)", cp_id, type(exc).__name__)
+
+                        if cp_settings is None:
+                            with self._state_lock:
+                                cp_settings = self._cached_station_settings.get(cp_id)
+
+                        for c in getattr(cp, "connectors", None) or []:
+                            cid = int(getattr(c, "connector_id", 1) or 1)
+                            if cid not in c_settings_map:
+                                try:
+                                    fetched_cs = await api_client.get_chargepoint_connector_settings(cp_id, cid)
+                                    if fetched_cs is not None:
+                                        c_settings_map[cid] = fetched_cs
+                                        with self._state_lock:
+                                            self._installation_current_connector[(cp_id, cid)] = getattr(
+                                                fetched_cs, "installation_current", None
+                                            )
+                                except ClientResponseError as exc:
+                                    if exc.status == 401 and attempt == 0 and self._using_persistent_loop(client_cls):
+                                        raise
+                                    log.debug(
+                                        "MQTT connector settings fetch failed for %s/%d (%s)",
+                                        cp_id,
+                                        cid,
+                                        type(exc).__name__,
+                                    )
+                                except Exception as exc:
+                                    log.debug(
+                                        "MQTT connector settings fetch failed for %s/%d (%s)",
+                                        cp_id,
+                                        cid,
+                                        type(exc).__name__,
+                                    )
                             if cid not in c_settings_map or c_settings_map[cid] is None:
                                 with self._state_lock:
                                     cached_cs = self._cached_connector_settings.get((cp_id, cid))
@@ -1561,9 +1768,28 @@ class ChargeAmpsMqttBridge:
                             connector_states=conn_states_candidate if cp_status is not None else prev_conn_states,
                         )
                         rfid_sig = tuple(rfid_entries)
+                        schedule_sig = tuple(
+                            sorted(
+                                (int(getattr(sc, "id", 0) or 0), str(getattr(sc, "name", "") or ""))
+                                for sc in schedules
+                            )
+                        )
                         with self._state_lock:
                             rfid_changed = rfid_sig != self._known_rfid_signatures.get(cp_id)
                             self._known_rfid_signatures[cp_id] = rfid_sig
+                            self._known_rfid_entries[cp_id] = list(rfid_entries)
+                            selected_raw = self._selected_remote_start_rfid.get(cp_id)
+                            schedule_changed = schedule_sig != self._known_schedule_signatures.get(cp_id)
+                            self._known_schedule_signatures[cp_id] = schedule_sig
+                            for sc in schedules:
+                                self._cached_schedules[(cp_id, int(getattr(sc, "id", 0) or 0))] = sc
+
+                        selected_label = (
+                            dict(rfid_entries).get(selected_raw)
+                            or _format_rfid_label(selected_raw, rfid_aliases)
+                            or "None"
+                        )
+                        station_state_candidate["remote_start_rfid"] = selected_label
 
                         disc_msgs = build_discovery_messages(
                             cp=cp,
@@ -1573,9 +1799,10 @@ class ChargeAmpsMqttBridge:
                             discovery_prefix=disc_prefix,
                             has_price=True,
                             rfid_entries=rfid_entries,
+                            schedules=schedules,
                         )
                         total_entities += len(disc_msgs)
-                        if publish_discovery or rfid_changed:
+                        if publish_discovery or rfid_changed or schedule_changed:
                             for disc_topic, disc_payload in disc_msgs:
                                 publish(disc_topic, json.dumps(disc_payload, separators=(",", ":")), True)
 
@@ -1619,6 +1846,13 @@ class ChargeAmpsMqttBridge:
                             publish(
                                 f"{base_topic}/{cp_slug}/rfid/{rfid_slug}/state",
                                 json.dumps(r_state, separators=(",", ":")),
+                                True,
+                            )
+                        for sc in schedules:
+                            sc_id = int(getattr(sc, "id", 0) or 0)
+                            publish(
+                                f"{base_topic}/{cp_slug}/schedule/{sc_id}/state",
+                                json.dumps(_build_schedule_payload(sc), separators=(",", ":")),
                                 True,
                             )
                 break
@@ -1665,14 +1899,37 @@ class ChargeAmpsMqttBridge:
 
         station_match = _CMD_STATION_RE.match(suffix)
         conn_match = _CMD_CONNECTOR_RE.match(suffix)
-        if not station_match and not conn_match:
+        sched_match = _CMD_SCHEDULE_RE.match(suffix)
+        if not station_match and not conn_match and not sched_match:
             return False
 
         publish = mqtt_publish_fn or self._publish_with_active_client
-        cp_slug = station_match.group(1) if station_match else conn_match.group(1)
+        if station_match:
+            cp_slug = station_match.group(1)
+        elif conn_match:
+            cp_slug = conn_match.group(1)
+        else:
+            assert sched_match is not None
+            cp_slug = sched_match.group(1)
 
         with self._state_lock:
             cp_id = self._slug_to_cp_id.get(cp_slug)
+
+        def _resolve_rfid_tag(raw_value: str, target_cp_id: str) -> tuple[str | None, str]:
+            val = str(raw_value or "").strip()
+            if not val or val.lower() in ("none", "-"):
+                return None, "None"
+            aliases_cfg = cfg.get_rfid_aliases() or {}
+            with self._state_lock:
+                known_entries = list(self._known_rfid_entries.get(target_cp_id, []))
+            for tag_u, label in known_entries:
+                if val.lower() == label.lower() or val.upper() == tag_u.upper():
+                    return tag_u.upper(), label
+            for tag_k, alias_v in aliases_cfg.items():
+                if val.lower() == str(alias_v).strip().lower() or val.upper() == str(tag_k).strip().upper():
+                    clean_k = str(tag_k).strip().upper()
+                    return clean_k, str(alias_v).strip()
+            return val.upper(), val.upper()
 
         handled = False
         immediate_published = False
@@ -1689,15 +1946,43 @@ class ChargeAmpsMqttBridge:
                             slug = _sanitize_id(cp.id)
                             with self._state_lock:
                                 self._slug_to_cp_id[slug] = str(cp.id)
+                                self._station_read_only[str(cp.id)] = bool(getattr(cp, "owner_read_only", False))
                             if slug == cp_slug:
                                 cp_id = str(cp.id)
                     if not cp_id:
                         log.warning("MQTT command ignored: unknown chargepoint slug=%s", cp_slug)
                         return False
+                    with self._state_lock:
+                        is_ro = self._station_read_only.get(cp_id, False)
+                    if is_ro:
+                        log.warning("MQTT command ignored: chargepoint=%s is owner_read_only", cp_id)
+                        return False
 
                     if station_match:
                         action = station_match.group(2)
-                        if action == "reboot":
+                        if action == "remote_start_rfid":
+                            tag_raw, display_label = _resolve_rfid_tag(payload, cp_id)
+                            with self._state_lock:
+                                self._selected_remote_start_rfid[cp_id] = tag_raw
+                                cached_state = self._cached_station_state.get(cp_id)
+                                patched_state = dict(cached_state) if cached_state is not None else None
+                                if patched_state is not None:
+                                    patched_state["remote_start_rfid"] = display_label
+                                    self._cached_station_state[cp_id] = dict(patched_state)
+                            if patched_state is not None:
+                                publish(
+                                    f"{base_topic}/{cp_slug}/state",
+                                    json.dumps(patched_state, separators=(",", ":")),
+                                    True,
+                                )
+                            immediate_published = True
+                            handled = True
+                            log.info(
+                                "MQTT command executed: remote_start_rfid=%s on chargepoint=%s",
+                                display_label,
+                                cp_id,
+                            )
+                        elif action == "reboot":
                             await api_client.reboot(cp_id)
                             log.info("MQTT command executed: reboot chargepoint=%s", cp_id)
                             handled = True
@@ -1800,15 +2085,65 @@ class ChargeAmpsMqttBridge:
                                     payload,
                                     cp_id,
                                 )
+                    elif sched_match:
+                        sched_id = int(sched_match.group(2))
+                        parsed = _parse_bool_payload(payload)
+                        if parsed is None:
+                            return False
+                        with self._state_lock:
+                            current_sc = self._cached_schedules.get((cp_id, sched_id))
+                        if current_sc is None:
+                            current_sc = await api_client.get_chargepoint_schedule(cp_id, sched_id)
+                        if current_sc is None:
+                            return False
+                        updated_sc = ChargePointSchedule(
+                            id=int(getattr(current_sc, "id", sched_id)),
+                            chargePointId=str(getattr(current_sc, "chargePointId", cp_id) or cp_id),
+                            name=str(getattr(current_sc, "name", "") or f"Schedule {sched_id}"),
+                            active=parsed,
+                            startHours=int(getattr(current_sc, "startHours", 0) or 0),
+                            startMinutes=int(getattr(current_sc, "startMinutes", 0) or 0),
+                            endHours=int(getattr(current_sc, "endHours", 0) or 0),
+                            endMinutes=int(getattr(current_sc, "endMinutes", 0) or 0),
+                            timeZone=str(getattr(current_sc, "timeZone", "") or "UTC"),
+                            monday=bool(getattr(current_sc, "monday", False)),
+                            tuesday=bool(getattr(current_sc, "tuesday", False)),
+                            wednesday=bool(getattr(current_sc, "wednesday", False)),
+                            thursday=bool(getattr(current_sc, "thursday", False)),
+                            friday=bool(getattr(current_sc, "friday", False)),
+                            saturday=bool(getattr(current_sc, "saturday", False)),
+                            sunday=bool(getattr(current_sc, "sunday", False)),
+                            connectorIdList=str(getattr(current_sc, "connectorIdList", "") or ""),
+                        )
+                        await api_client.update_schedule(cp_id, updated_sc)
+                        with self._state_lock:
+                            self._cached_schedules[(cp_id, sched_id)] = updated_sc
+                        publish(
+                            f"{base_topic}/{cp_slug}/schedule/{sched_id}/state",
+                            json.dumps(_build_schedule_payload(updated_sc), separators=(",", ":")),
+                            True,
+                        )
+                        immediate_published = True
+                        handled = True
+                        log.info(
+                            "MQTT command executed: schedule %s/%d active=%s",
+                            cp_id,
+                            sched_id,
+                            parsed,
+                        )
                     elif conn_match:
                         cid = int(conn_match.group(2))
                         action = conn_match.group(3)
                         if action == "remote_start":
-                            auth = StartAuth(
-                                rfid_length=0,
-                                rfid_format="Hex",
-                                rfid="",
-                                external_transaction_id=f"ha-mqtt-{int(datetime.now(timezone.utc).timestamp())}",
+                            payload_clean = str(payload or "").strip()
+                            if payload_clean and payload_clean.upper() != "PRESS":
+                                chosen_rfid, _ = _resolve_rfid_tag(payload_clean, cp_id)
+                            else:
+                                with self._state_lock:
+                                    chosen_rfid = self._selected_remote_start_rfid.get(cp_id)
+                            auth = _build_start_auth(
+                                chosen_rfid,
+                                f"ha-mqtt-{int(datetime.now(timezone.utc).timestamp())}",
                             )
                             await api_client.remote_start(cp_id, cid, auth)
                             log.info("MQTT command executed: remote_start %s/%d", cp_id, cid)

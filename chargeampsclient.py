@@ -17,7 +17,8 @@ from chargeampsdata import (
     ChargePointSettings, ChargePointConnectorSettings, ChargePointPartner,
     ChargePointStatus,
     ChargePointScheduleOverrideStatus, ChargePointSchedule, ChargeAmpsUser,
-    StartAuth, ChargePointAuth, ChargePointIds)
+    StartAuth, ChargePointAuth, ChargePointRegistrationInfo, ChargePointIds,
+    RFIDTag, RfidTagCreate, UserCreate, Organisation)
 from utils.logging_setup import get_logger
 
 API_BASE_URL = "https://eapi.charge.space"
@@ -119,6 +120,12 @@ class Client:
        :return: list of ChargePoint objects"""
         return await self._session.get_chargepoints()
 
+    async def get_chargepoint(
+            self, charge_point_id: str, expand: str | None = None) -> ChargePoint:
+        """Get a single charge point (optionally with `expand='settings'`)."""
+        return await self._session.get_chargepoint(
+            charge_point_id=charge_point_id, expand=expand)
+
     async def get_chargepoint_status(
             self, charge_point_id: str) -> ChargePointStatus:
         """Get charge point status
@@ -131,51 +138,47 @@ class Client:
             charge_point_id: str,
             connector_id: int,
             start_time: datetime | None = None,
-            end_time: datetime | None = None) -> list[ChargingSession]:
-        """Get all charging sessions of a specific connector
-        :param charge_point_id: ID of the charge point
-        :param connector_id: ID of the connector
-        :param start_time: start time of the charging session
-        :param end_time: end time of the charging session
-        :return: list of ChargingSession objects"""
+            end_time: datetime | None = None,
+            max_count: int | None = None,
+            rfid_decimal_format_length: int | None = None) -> list[ChargingSession]:
+        """Get all charging sessions of a specific connector."""
         return await self._session.get_connector_chargingsessions(
             charge_point_id=charge_point_id,
             connector_id=connector_id,
             start_time=start_time,
-            end_time=end_time)
+            end_time=end_time,
+            max_count=max_count,
+            rfid_decimal_format_length=rfid_decimal_format_length)
 
     async def get_chargingsessions(
             self,
             charge_point_id: str,
             start_time: datetime | None = None,
-            end_time: datetime | None = None) -> list[ChargingSession]:
-        """Get all charging sessions of a specific connector
-        :param charge_point_id: ID of the charge point
-        :param start_time: start time of the charging session
-        :param end_time: end time of the charging session
-        :return: list of ChargingSession objects"""
+            end_time: datetime | None = None,
+            max_count: int | None = None,
+            rfid_decimal_format_length: int | None = None) -> list[ChargingSession]:
+        """Get all charging sessions for a charge point."""
         return await self._session.get_chargingsessions(
             charge_point_id=charge_point_id,
             start_time=start_time,
-            end_time=end_time)
+            end_time=end_time,
+            max_count=max_count,
+            rfid_decimal_format_length=rfid_decimal_format_length)
 
     async def get_specific_chargingsession(
             self,
             charge_point_id: str,
             session_id: int,
             start_time: datetime | None = None,
-            end_time: datetime | None = None) -> list[ChargingSession]:
-        """Get all charging sessions of a specific connector
-        :param charge_point_id: ID of the charge point
-        :param session_id: ID of the charging session
-        :param start_time: start time of the charging session
-        :param end_time: end time of the charging session
-        :return: list of ChargingSession objects"""
+            end_time: datetime | None = None,
+            rfid_decimal_format_length: int | None = None) -> list[ChargingSession]:
+        """Get a specific charging session by ID."""
         return await self._session.get_specific_chargingsession(
             charge_point_id=charge_point_id,
             session_id=session_id,
             start_time=start_time,
-            end_time=end_time)
+            end_time=end_time,
+            rfid_decimal_format_length=rfid_decimal_format_length)
 
     async def get_rfid_chargingsessions(
             self,
@@ -183,20 +186,18 @@ class Client:
             connector_id: int,
             rfid: str,
             start_time: datetime | None = None,
-            end_time: datetime | None = None) -> list[ChargingSession]:
-        """Get all charging sessions of a specific connector
-        :param charge_point_id: ID of the charge point
-        :param connector_id: ID of the connector
-        :param rfid: RFID tag of the user
-        :param start_time: start time of the charging session
-        :param end_time: end time of the charging session
-        :return: list of ChargingSession objects"""
+            end_time: datetime | None = None,
+            max_count: int | None = None,
+            rfid_decimal_format_length: int | None = None) -> list[ChargingSession]:
+        """Get charging sessions of a specific connector filtered by RFID tag."""
         return await self._session.get_rfid_chargingsessions(
             charge_point_id=charge_point_id,
             connector_id=connector_id,
             rfid=rfid,
             start_time=start_time,
-            end_time=end_time)
+            end_time=end_time,
+            max_count=max_count,
+            rfid_decimal_format_length=rfid_decimal_format_length)
 
     async def get_chargepoint_connector_settings(
             self, charge_point_id: str,
@@ -291,6 +292,43 @@ class Client:
         :return: ChargeAmpsUser object"""
         return await self._session.get_user(user_id=user_id)
 
+    async def update_schedule(
+            self, charge_point_id: str, chrg_schedule: ChargePointSchedule) -> None:
+        """Update charge schedule (CAPI chargers only)."""
+        await self._session.update_schedule(charge_point_id, chrg_schedule)
+
+    async def create_schedule(
+            self, charge_point_id: str, chrg_schedule: ChargePointSchedule) -> None:
+        """Create charge schedule (CAPI chargers only)."""
+        await self._session.create_schedule(charge_point_id, chrg_schedule)
+
+    async def delete_schedule(
+            self, charge_point_id: str, schedule_id: int) -> None:
+        """Delete charge schedule (CAPI chargers only)."""
+        await self._session.delete_schedule(charge_point_id, schedule_id)
+
+    async def register(
+            self,
+            charge_point_id: str,
+            chrg_point_auth: ChargePointRegistrationInfo | ChargePointAuth) -> None:
+        """Register charge point to authenticated user."""
+        await self._session.register(charge_point_id, chrg_point_auth)
+
+    async def unregister(
+            self,
+            charge_point_id: str,
+            chrg_point_auth: ChargePointAuth | ChargePointRegistrationInfo) -> None:
+        """Unregister charge point from authenticated user."""
+        await self._session.unregister(charge_point_id, chrg_point_auth)
+
+    async def enable_callbacks(self, chrg_point_ids: ChargePointIds) -> None:
+        """Enable callbacks on charge points."""
+        await self._session.enable(chrg_point_ids)
+
+    async def disable_callbacks(self, chrg_point_ids: ChargePointIds) -> None:
+        """Disable callbacks on charge points."""
+        await self._session.disable(chrg_point_ids)
+
     async def get_registered_rfid_tags(
         self, charge_point_id: str, lookback_days: int = 365
     ) -> list:
@@ -300,6 +338,159 @@ class Client:
         :return: list of RFID tags"""
         return await self._session.get_registered_rfid_tags(
             charge_point_id=charge_point_id, lookback_days=lookback_days)
+
+    # --- Opt-in Swagger v5 Auth/Register, Partner & Enterprise Organisation APIs ---
+    # Not invoked automatically by the private wallbox UI, MQTT bridge, or poller.
+
+    async def register_user(self, user: UserCreate) -> None:
+        """Register a new Charge Amps user account (`POST /api/v5/auth/register`)."""
+        await self._session.register_user(user)
+
+    async def get_partner_rfids(self, partner_id: int) -> list[RFIDTag]:
+        """List partner RFID tags (`GET /api/v5/partners/{partnerId}/rfids`)."""
+        return await self._session.get_partner_rfids(partner_id)
+
+    async def create_partner_rfid(
+            self, partner_id: int, rfid_tag: RfidTagCreate) -> RFIDTag:
+        """Create a partner RFID tag (`POST /api/v5/partners/{partnerId}/rfids`)."""
+        return await self._session.create_partner_rfid(partner_id, rfid_tag)
+
+    async def get_partner_rfid(
+            self,
+            partner_id: int,
+            rfid: str,
+            rfid_format: str | None = None,
+            rfid_length: int | None = None,
+            rfid_decimal_format_length: int | None = None) -> RFIDTag:
+        """Get a partner RFID tag (`GET /api/v5/partners/{partnerId}/rfids/{rfid}`)."""
+        return await self._session.get_partner_rfid(
+            partner_id,
+            rfid,
+            rfid_format=rfid_format,
+            rfid_length=rfid_length,
+            rfid_decimal_format_length=rfid_decimal_format_length,
+        )
+
+    async def revoke_partner_rfid(self, partner_id: int, rfid: str) -> None:
+        """Revoke a partner RFID tag (`PUT /api/v5/partners/{partnerId}/rfids/{rfid}/revoke`)."""
+        await self._session.revoke_partner_rfid(partner_id, rfid)
+
+    async def get_organisations(self) -> list[Organisation]:
+        """List organisations (`GET /api/v5/organisations`)."""
+        return await self._session.get_organisations()
+
+    async def get_organisation(self, organisation_id: str) -> Organisation:
+        """Get organisation details (`GET /api/v5/organisations/{organisationId}`)."""
+        return await self._session.get_organisation(organisation_id)
+
+    async def get_organisation_chargepoints(
+            self, organisation_id: str) -> list[ChargePoint]:
+        """List organisation charge points (`GET /api/v5/organisations/{organisationId}/chargepoints`)."""
+        return await self._session.get_organisation_chargepoints(organisation_id)
+
+    async def get_organisation_chargepoint_statuses(
+            self, organisation_id: str) -> list[ChargePointStatus]:
+        """List organisation charge point statuses (`GET /api/v5/organisations/{organisationId}/chargepoints/statuses`)."""
+        return await self._session.get_organisation_chargepoint_statuses(organisation_id)
+
+    async def get_organisation_chargingsessions(
+            self,
+            organisation_id: str,
+            start_time: datetime | None = None,
+            end_time: datetime | None = None,
+            rfid: str | None = None,
+            rfid_format: str | None = None,
+            rfid_length: int | None = None,
+            rfid_decimal_format_length: int | None = None) -> list[ChargingSession]:
+        """List organisation charging sessions (`GET /api/v5/organisations/{organisationId}/chargingsessions`)."""
+        return await self._session.get_organisation_chargingsessions(
+            organisation_id,
+            start_time=start_time,
+            end_time=end_time,
+            rfid=rfid,
+            rfid_format=rfid_format,
+            rfid_length=rfid_length,
+            rfid_decimal_format_length=rfid_decimal_format_length,
+        )
+
+    async def get_organisation_users(
+            self,
+            organisation_id: str,
+            expand: str | None = None,
+            rfid_decimal_format_length: int | None = None) -> list[ChargeAmpsUser]:
+        """List organisation users (`GET /api/v5/organisations/{organisationId}/users`)."""
+        return await self._session.get_organisation_users(
+            organisation_id,
+            expand=expand,
+            rfid_decimal_format_length=rfid_decimal_format_length,
+        )
+
+    async def create_organisation_user(
+            self, organisation_id: str, user: UserCreate) -> ChargeAmpsUser:
+        """Create an organisation user (`POST /api/v5/organisations/{organisationId}/users`)."""
+        return await self._session.create_organisation_user(organisation_id, user)
+
+    async def get_organisation_user(
+            self,
+            organisation_id: str,
+            user_id: str,
+            expand: str | None = None,
+            rfid_decimal_format_length: int | None = None) -> ChargeAmpsUser:
+        """Get an organisation user (`GET /api/v5/organisations/{organisationId}/users/{userId}`)."""
+        return await self._session.get_organisation_user(
+            organisation_id,
+            user_id,
+            expand=expand,
+            rfid_decimal_format_length=rfid_decimal_format_length,
+        )
+
+    async def get_organisation_partner(
+            self, organisation_id: str) -> ChargePointPartner:
+        """Get organisation partner (`GET /api/v5/organisations/{organisationId}/partner`)."""
+        return await self._session.get_organisation_partner(organisation_id)
+
+    async def get_organisation_rfids(
+            self,
+            organisation_id: str,
+            rfid_decimal_format_length: int | None = None) -> list[RFIDTag]:
+        """List organisation RFID tags (`GET /api/v5/organisations/{organisationId}/rfids`)."""
+        return await self._session.get_organisation_rfids(
+            organisation_id,
+            rfid_decimal_format_length=rfid_decimal_format_length,
+        )
+
+    async def create_organisation_rfid(
+            self,
+            organisation_id: str,
+            rfid_tag: RfidTagCreate,
+            rfid_decimal_format_length: int | None = None) -> RFIDTag:
+        """Create an organisation RFID tag (`POST /api/v5/organisations/{organisationId}/rfids`)."""
+        return await self._session.create_organisation_rfid(
+            organisation_id,
+            rfid_tag,
+            rfid_decimal_format_length=rfid_decimal_format_length,
+        )
+
+    async def get_organisation_rfid(
+            self,
+            organisation_id: str,
+            rfid: str,
+            rfid_format: str | None = None,
+            rfid_length: int | None = None,
+            rfid_decimal_format_length: int | None = None) -> RFIDTag:
+        """Get an organisation RFID tag (`GET /api/v5/organisations/{organisationId}/rfids/{rfid}`)."""
+        return await self._session.get_organisation_rfid(
+            organisation_id,
+            rfid,
+            rfid_format=rfid_format,
+            rfid_length=rfid_length,
+            rfid_decimal_format_length=rfid_decimal_format_length,
+        )
+
+    async def revoke_organisation_rfid(
+            self, organisation_id: str, rfid: str) -> None:
+        """Revoke an organisation RFID tag (`PUT /api/v5/organisations/{organisationId}/rfids/{rfid}/revoke`)."""
+        await self._session.revoke_organisation_rfid(organisation_id, rfid)
 
 
 class Session:
@@ -377,7 +568,7 @@ class Session:
                 self._logger.info("Found refresh token, try refresh")
                 response = await self._csession.post(
                     urljoin(self._base_url,
-                            f"/api/{API_VERSION}/auth/refreshToken"),
+                            f"/api/{API_VERSION}/auth/refreshtoken"),
                     ssl=self._ssl,
                     headers={"apiKey": self._user._apiKey},
                     json={
@@ -474,6 +665,13 @@ class Session:
         finally:
             self._release_response(response)
 
+    async def _post_json(self, path, **kwargs):
+        response = await self._post(path, **kwargs)
+        try:
+            return await response.json()
+        finally:
+            self._release_response(response)
+
     async def _put(self, path, **kwargs) -> ClientResponse:
         """Put request to the server
         :param path: path of the request
@@ -507,6 +705,16 @@ class Session:
         for chargepoint in payload:
             res.append(ChargePoint.from_dict(chargepoint))
         return res
+
+    async def get_chargepoint(
+            self, charge_point_id: str, expand: str | None = None) -> ChargePoint:
+        """Get a single charge point (supports `expand='settings'`)."""
+        query_params = {}
+        if expand:
+            query_params["expand"] = expand
+        request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}"
+        payload = await self._get_json(request_uri, params=query_params)
+        return ChargePoint.from_dict(payload)
 
     async def get_registered_rfid_tags(
         self, charge_point_id: str, lookback_days: int = 365
@@ -545,24 +753,22 @@ class Session:
             charge_point_id: str,
             connector_id: int,
             start_time: datetime | None = None,
-            end_time: datetime | None = None) -> list[ChargingSession]:
-        """Get all charging sessions of a specific connector
-        :param charge_point_id: ID of the charge point
-        :param connector_id: ID of the connector
-        :param start_time: start time of the charging session
-        :param end_time: end time of the charging session
-        :return: list of ChargingSession objects"""
-        query_params = {}
+            end_time: datetime | None = None,
+            max_count: int | None = None,
+            rfid_decimal_format_length: int | None = None) -> list[ChargingSession]:
+        """Get all charging sessions of a specific connector."""
+        query_params: dict = {}
         if start_time:
             query_params["startTime"] = start_time.isoformat()
         if end_time:
             query_params["endTime"] = end_time.isoformat()
+        if max_count is not None:
+            query_params["maxCount"] = int(max_count)
+        if rfid_decimal_format_length is not None:
+            query_params["rfidDecimalFormatLength"] = int(rfid_decimal_format_length)
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/connectors/{connector_id}/chargingsessions"
         payload = await self._get_json(request_uri, params=query_params)
-        res = []
-        for session in payload:
-            res.append(ChargingSession.from_dict(session))
-        return res
+        return [ChargingSession.from_dict(session) for session in payload]
 
     async def get_rfid_chargingsessions(
             self,
@@ -570,67 +776,52 @@ class Session:
             connector_id: int,
             rfid: str,
             start_time: datetime | None = None,
-            end_time: datetime | None = None) -> list[ChargingSession]:
-        """Get all charging sessions of a specific connector
-        :param charge_point_id: ID of the charge point
-        :param connector_id: ID of the connector
-        :param rfid: RFID tag of the user
-        :param start_time: start time of the charging session
-        :param end_time: end time of the charging session
-        :return: list of ChargingSession objects"""
-        query_params = {}
-        if start_time:
-            query_params["startTime"] = start_time.isoformat()
-        if end_time:
-            query_params["endTime"] = end_time.isoformat()
-        request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/connectors/{connector_id}/chargingsessions"
-        payload = await self._get_json(request_uri, params=query_params)
-        res = []
-        for session in payload:
-            chrgSession = ChargingSession.from_dict(session)
-            if chrgSession.rfid == rfid:
-                res.append(chrgSession)
-        return res
+            end_time: datetime | None = None,
+            max_count: int | None = None,
+            rfid_decimal_format_length: int | None = None) -> list[ChargingSession]:
+        """Get charging sessions of a specific connector filtered by RFID tag."""
+        sessions = await self.get_connector_chargingsessions(
+            charge_point_id=charge_point_id,
+            connector_id=connector_id,
+            start_time=start_time,
+            end_time=end_time,
+            max_count=max_count,
+            rfid_decimal_format_length=rfid_decimal_format_length,
+        )
+        return [chrg_session for chrg_session in sessions if chrg_session.rfid == rfid]
 
     async def get_chargingsessions(
             self,
             charge_point_id: str,
             start_time: datetime | None = None,
-            end_time: datetime | None = None) -> list[ChargingSession]:
-        """Get all charging sessions
-        :param charge_point_id: ID of the charge point
-        :param start_time: start time of the charging session
-        :param end_time: end time of the charging session
-        :return: list of ChargingSession objects"""
-        query_params = {}
+            end_time: datetime | None = None,
+            max_count: int | None = None,
+            rfid_decimal_format_length: int | None = None) -> list[ChargingSession]:
+        """Get all charging sessions for a charge point."""
+        query_params: dict = {}
         if start_time:
             query_params["startTime"] = start_time.isoformat()
         if end_time:
             query_params["endTime"] = end_time.isoformat()
+        if max_count is not None:
+            query_params["maxCount"] = int(max_count)
+        if rfid_decimal_format_length is not None:
+            query_params["rfidDecimalFormatLength"] = int(rfid_decimal_format_length)
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/chargingsessions"
         payload = await self._get_json(request_uri, params=query_params)
-        res = []
-        for session in payload:
-            res.append(ChargingSession.from_dict(session))
-        return res
+        return [ChargingSession.from_dict(session) for session in payload]
 
     async def get_specific_chargingsession(
             self,
             charge_point_id: str,
             session_id: int,
             start_time: datetime | None = None,
-            end_time: datetime | None = None) -> list[ChargingSession]:
-        """Get all charging sessions of a specific connector
-        :param charge_point_id: ID of the charge point
-        :param session_id: ID of the charging session
-        :param start_time: start time of the charging session
-        :param end_time: end time of the charging session
-        :return: list of ChargingSession objects"""
-        query_params = {}
-        if start_time:
-            query_params["startTime"] = start_time.isoformat()
-        if end_time:
-            query_params["endTime"] = end_time.isoformat()
+            end_time: datetime | None = None,
+            rfid_decimal_format_length: int | None = None) -> list[ChargingSession]:
+        """Get a specific charging session by ID (Swagger only accepts `rfidDecimalFormatLength`)."""
+        query_params: dict = {}
+        if rfid_decimal_format_length is not None:
+            query_params["rfidDecimalFormatLength"] = int(rfid_decimal_format_length)
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/chargingsessions/{session_id}"
         payload = await self._get_json(request_uri, params=query_params)
         items = payload if isinstance(payload, list) else ([payload] if payload else [])
@@ -772,12 +963,11 @@ class Session:
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/reboot"
         self._release_response(await self._put(request_uri, json={}))
 
-    async def register(self, charge_point_id: str,
-                       chrg_point_auth: ChargePointAuth) -> None:
-        """Register chargepoint to auth user
-        :param charge_point_id: ID of the charge point
-        :param chrg_point_auth: ChargePointAuth object
-        :return: None"""
+    async def register(
+            self,
+            charge_point_id: str,
+            chrg_point_auth: ChargePointRegistrationInfo | ChargePointAuth) -> None:
+        """Register chargepoint to auth user (Swagger `ChargePointRegistrationInfo`)."""
         payload = chrg_point_auth.to_dict()
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/register"
         self._release_response(await self._put(request_uri, json=payload))
@@ -792,13 +982,15 @@ class Session:
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/schedules"
         self._release_response(await self._put(request_uri, json=payload))
 
-    async def unregister(self, charge_point_id: str,
-                         chrg_point_auth: ChargePointAuth) -> None:
-        """Unregister chargepoint from user
-        :param charge_point_id: ID of the charge point
-        :param chrg_point_auth: ChargePointAuth object
-        :return: None"""
-        payload = chrg_point_auth.to_dict()
+    async def unregister(
+            self,
+            charge_point_id: str,
+            chrg_point_auth: ChargePointAuth | ChargePointRegistrationInfo) -> None:
+        """Unregister chargepoint from user (strictly Swagger `ChargePointAuth`)."""
+        payload = {
+            "chargePointId": chrg_point_auth.chargePointId,
+            "password": chrg_point_auth.password,
+        }
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/unregister"
         self._release_response(await self._put(request_uri, json=payload))
 
@@ -836,3 +1028,216 @@ class Session:
         :return: None"""
         request_uri = f"/api/{API_VERSION}/chargepoints/{charge_point_id}/schedules/{schedule_id}"
         self._release_response(await self._delete(request_uri, json={}))
+
+    # --- Opt-in Swagger v5 Auth/Register, Partner & Enterprise Organisation APIs ---
+
+    async def register_user(self, user: UserCreate) -> None:
+        """Register a new Charge Amps user account (`POST /api/v5/auth/register`)."""
+        request_uri = f"/api/{API_VERSION}/auth/register"
+        headers = {"apiKey": self._user._apiKey}
+        payload = user.to_post_dict()
+        if self._csession is not None and not self._csession.closed:
+            response = await self._csession.post(
+                urljoin(self._base_url, request_uri),
+                ssl=self._ssl,
+                headers=headers,
+                json=payload,
+            )
+            self._release_response(response)
+            return
+        timeout = ClientTimeout(total=25)
+        async with ClientSession(raise_for_status=True, timeout=timeout) as tmp_sess:
+            response = await tmp_sess.post(
+                urljoin(self._base_url, request_uri),
+                ssl=self._ssl,
+                headers=headers,
+                json=payload,
+            )
+            self._release_response(response)
+
+    async def get_partner_rfids(self, partner_id: int) -> list[RFIDTag]:
+        """List partner RFID tags (`GET /api/v5/partners/{partnerId}/rfids`)."""
+        request_uri = f"/api/{API_VERSION}/partners/{partner_id}/rfids"
+        payload = await self._get_json(request_uri)
+        return [RFIDTag.from_dict(item) for item in payload]
+
+    async def create_partner_rfid(
+            self, partner_id: int, rfid_tag: RfidTagCreate) -> RFIDTag:
+        """Create a partner RFID tag (`POST /api/v5/partners/{partnerId}/rfids`)."""
+        request_uri = f"/api/{API_VERSION}/partners/{partner_id}/rfids"
+        payload = await self._post_json(request_uri, json=rfid_tag.to_dict())
+        return RFIDTag.from_dict(payload)
+
+    async def get_partner_rfid(
+            self,
+            partner_id: int,
+            rfid: str,
+            rfid_format: str | None = None,
+            rfid_length: int | None = None,
+            rfid_decimal_format_length: int | None = None) -> RFIDTag:
+        """Get a partner RFID tag (`GET /api/v5/partners/{partnerId}/rfids/{rfid}`)."""
+        query_params: dict = {}
+        if rfid_format is not None:
+            query_params["rfidFormat"] = rfid_format
+        if rfid_length is not None:
+            query_params["rfidLength"] = int(rfid_length)
+        if rfid_decimal_format_length is not None:
+            query_params["rfidDecimalFormatLength"] = int(rfid_decimal_format_length)
+        request_uri = f"/api/{API_VERSION}/partners/{partner_id}/rfids/{rfid}"
+        payload = await self._get_json(request_uri, params=query_params)
+        return RFIDTag.from_dict(payload)
+
+    async def revoke_partner_rfid(self, partner_id: int, rfid: str) -> None:
+        """Revoke a partner RFID tag (`PUT /api/v5/partners/{partnerId}/rfids/{rfid}/revoke`)."""
+        request_uri = f"/api/{API_VERSION}/partners/{partner_id}/rfids/{rfid}/revoke"
+        self._release_response(await self._put(request_uri, json={}))
+
+    async def get_organisations(self) -> list[Organisation]:
+        """List organisations (`GET /api/v5/organisations`)."""
+        request_uri = f"/api/{API_VERSION}/organisations"
+        payload = await self._get_json(request_uri)
+        return [Organisation.from_dict(item) for item in payload]
+
+    async def get_organisation(self, organisation_id: str) -> Organisation:
+        """Get organisation details (`GET /api/v5/organisations/{organisationId}`)."""
+        request_uri = f"/api/{API_VERSION}/organisations/{organisation_id}"
+        payload = await self._get_json(request_uri)
+        return Organisation.from_dict(payload)
+
+    async def get_organisation_chargepoints(
+            self, organisation_id: str) -> list[ChargePoint]:
+        """List organisation charge points (`GET /api/v5/organisations/{organisationId}/chargepoints`)."""
+        request_uri = f"/api/{API_VERSION}/organisations/{organisation_id}/chargepoints"
+        payload = await self._get_json(request_uri)
+        return [ChargePoint.from_dict(item) for item in payload]
+
+    async def get_organisation_chargepoint_statuses(
+            self, organisation_id: str) -> list[ChargePointStatus]:
+        """List organisation charge point statuses (`GET /api/v5/organisations/{organisationId}/chargepoints/statuses`)."""
+        request_uri = f"/api/{API_VERSION}/organisations/{organisation_id}/chargepoints/statuses"
+        payload = await self._get_json(request_uri)
+        return [ChargePointStatus.from_dict(item) for item in payload]
+
+    async def get_organisation_chargingsessions(
+            self,
+            organisation_id: str,
+            start_time: datetime | None = None,
+            end_time: datetime | None = None,
+            rfid: str | None = None,
+            rfid_format: str | None = None,
+            rfid_length: int | None = None,
+            rfid_decimal_format_length: int | None = None) -> list[ChargingSession]:
+        """List organisation charging sessions (`GET /api/v5/organisations/{organisationId}/chargingsessions`)."""
+        query_params: dict = {}
+        if start_time:
+            query_params["startTime"] = start_time.isoformat()
+        if end_time:
+            query_params["endTime"] = end_time.isoformat()
+        if rfid is not None:
+            query_params["rfid"] = rfid
+        if rfid_format is not None:
+            query_params["rfidFormat"] = rfid_format
+        if rfid_length is not None:
+            query_params["rfidLength"] = int(rfid_length)
+        if rfid_decimal_format_length is not None:
+            query_params["rfidDecimalFormatLength"] = int(rfid_decimal_format_length)
+        request_uri = f"/api/{API_VERSION}/organisations/{organisation_id}/chargingsessions"
+        payload = await self._get_json(request_uri, params=query_params)
+        return [ChargingSession.from_dict(item) for item in payload]
+
+    async def get_organisation_users(
+            self,
+            organisation_id: str,
+            expand: str | None = None,
+            rfid_decimal_format_length: int | None = None) -> list[ChargeAmpsUser]:
+        """List organisation users (`GET /api/v5/organisations/{organisationId}/users`)."""
+        query_params: dict = {}
+        if expand:
+            query_params["expand"] = expand
+        if rfid_decimal_format_length is not None:
+            query_params["rfidDecimalFormatLength"] = int(rfid_decimal_format_length)
+        request_uri = f"/api/{API_VERSION}/organisations/{organisation_id}/users"
+        payload = await self._get_json(request_uri, params=query_params)
+        return [ChargeAmpsUser.from_dict(item) for item in payload]
+
+    async def create_organisation_user(
+            self, organisation_id: str, user: UserCreate) -> ChargeAmpsUser:
+        """Create an organisation user (`POST /api/v5/organisations/{organisationId}/users`)."""
+        request_uri = f"/api/{API_VERSION}/organisations/{organisation_id}/users"
+        payload = await self._post_json(request_uri, json=user.to_post_dict())
+        return ChargeAmpsUser.from_dict(payload)
+
+    async def get_organisation_user(
+            self,
+            organisation_id: str,
+            user_id: str,
+            expand: str | None = None,
+            rfid_decimal_format_length: int | None = None) -> ChargeAmpsUser:
+        """Get an organisation user (`GET /api/v5/organisations/{organisationId}/users/{userId}`)."""
+        query_params: dict = {}
+        if expand:
+            query_params["expand"] = expand
+        if rfid_decimal_format_length is not None:
+            query_params["rfidDecimalFormatLength"] = int(rfid_decimal_format_length)
+        request_uri = f"/api/{API_VERSION}/organisations/{organisation_id}/users/{user_id}"
+        payload = await self._get_json(request_uri, params=query_params)
+        return ChargeAmpsUser.from_dict(payload)
+
+    async def get_organisation_partner(
+            self, organisation_id: str) -> ChargePointPartner:
+        """Get organisation partner (`GET /api/v5/organisations/{organisationId}/partner`)."""
+        request_uri = f"/api/{API_VERSION}/organisations/{organisation_id}/partner"
+        payload = await self._get_json(request_uri)
+        return ChargePointPartner.from_dict(payload)
+
+    async def get_organisation_rfids(
+            self,
+            organisation_id: str,
+            rfid_decimal_format_length: int | None = None) -> list[RFIDTag]:
+        """List organisation RFID tags (`GET /api/v5/organisations/{organisationId}/rfids`)."""
+        query_params: dict = {}
+        if rfid_decimal_format_length is not None:
+            query_params["rfidDecimalFormatLength"] = int(rfid_decimal_format_length)
+        request_uri = f"/api/{API_VERSION}/organisations/{organisation_id}/rfids"
+        payload = await self._get_json(request_uri, params=query_params)
+        return [RFIDTag.from_dict(item) for item in payload]
+
+    async def create_organisation_rfid(
+            self,
+            organisation_id: str,
+            rfid_tag: RfidTagCreate,
+            rfid_decimal_format_length: int | None = None) -> RFIDTag:
+        """Create an organisation RFID tag (`POST /api/v5/organisations/{organisationId}/rfids`)."""
+        query_params: dict = {}
+        if rfid_decimal_format_length is not None:
+            query_params["rfidDecimalFormatLength"] = int(rfid_decimal_format_length)
+        request_uri = f"/api/{API_VERSION}/organisations/{organisation_id}/rfids"
+        payload = await self._post_json(
+            request_uri, json=rfid_tag.to_dict(), params=query_params
+        )
+        return RFIDTag.from_dict(payload)
+
+    async def get_organisation_rfid(
+            self,
+            organisation_id: str,
+            rfid: str,
+            rfid_format: str | None = None,
+            rfid_length: int | None = None,
+            rfid_decimal_format_length: int | None = None) -> RFIDTag:
+        """Get an organisation RFID tag (`GET /api/v5/organisations/{organisationId}/rfids/{rfid}`)."""
+        query_params: dict = {}
+        if rfid_format is not None:
+            query_params["rfidFormat"] = rfid_format
+        if rfid_length is not None:
+            query_params["rfidLength"] = int(rfid_length)
+        if rfid_decimal_format_length is not None:
+            query_params["rfidDecimalFormatLength"] = int(rfid_decimal_format_length)
+        request_uri = f"/api/{API_VERSION}/organisations/{organisation_id}/rfids/{rfid}"
+        payload = await self._get_json(request_uri, params=query_params)
+        return RFIDTag.from_dict(payload)
+
+    async def revoke_organisation_rfid(
+            self, organisation_id: str, rfid: str) -> None:
+        """Revoke an organisation RFID tag (`PUT /api/v5/organisations/{organisationId}/rfids/{rfid}/revoke`)."""
+        request_uri = f"/api/{API_VERSION}/organisations/{organisation_id}/rfids/{rfid}/revoke"
+        self._release_response(await self._put(request_uri, json={}))

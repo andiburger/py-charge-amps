@@ -8,11 +8,61 @@ from dataclasses_json import LetterCase, dataclass_json
 
 @dataclass_json(letter_case=LetterCase.CAMEL)
 @dataclass(frozen=True)
+class ChargePointSettings:
+    """Class representing settings for a charge point."""
+    id: str | None
+    dimmer: str
+    down_light: bool | None
+    max_current: float | None = None
+    installation_current: int | None = None
+
+    def to_put_dict(self) -> dict:
+        """Build Swagger v5 PUT payload omitting read-only `installationCurrent`."""
+        payload: dict = {
+            "id": self.id,
+            "dimmer": self.dimmer,
+            "downLight": self.down_light,
+        }
+        if self.max_current is not None:
+            payload["maxCurrent"] = self.max_current
+        return payload
+
+
+@dataclass_json(letter_case=LetterCase.CAMEL)
+@dataclass(frozen=True)
+class ChargePointConnectorSettings:
+    """Class representing settings for a connector of a charge point."""
+    charge_point_id: str | None
+    connector_id: int
+    mode: str
+    rfid_lock: bool
+    cable_lock: bool
+    max_current: float | None = None
+    installation_current: int | None = None
+
+    def to_put_dict(self) -> dict:
+        """Build Swagger v5 PUT payload omitting read-only `installationCurrent`."""
+        payload: dict = {
+            "chargePointId": self.charge_point_id,
+            "connectorId": self.connector_id,
+            "mode": self.mode,
+            "rfidLock": self.rfid_lock,
+            "cableLock": self.cable_lock,
+        }
+        if self.max_current is not None:
+            payload["maxCurrent"] = self.max_current
+        return payload
+
+
+@dataclass_json(letter_case=LetterCase.CAMEL)
+@dataclass(frozen=True)
 class ChargePointConnector:
     """Class representing a connector of a charge point."""
     charge_point_id: str
     connector_id: int
     type: str
+    settings: ChargePointConnectorSettings | None = None
+    connector_user_id: str | None = None
 
 
 @dataclass_json(letter_case=LetterCase.CAMEL)
@@ -29,6 +79,7 @@ class ChargePoint:
     connectors: list[ChargePointConnector]
     owner_read_only: bool | None = None
     ocpp_version: str | None = None
+    settings: ChargePointSettings | None = None
 
 
 @dataclass_json(letter_case=LetterCase.CAMEL)
@@ -49,54 +100,6 @@ class ChargingSession:
     externalId: str | None
     start_time: datetime | None = datetime_field()
     end_time: datetime | None = datetime_field()
-
-
-@dataclass_json(letter_case=LetterCase.CAMEL)
-@dataclass(frozen=True)
-class ChargePointSettings:
-    """Class representing settings for a charge point."""
-    id: str
-    dimmer: str
-    down_light: bool
-    max_current: float | None = None
-    installation_current: int | None = None
-
-    def to_put_dict(self) -> dict:
-        """Build Swagger v5 PUT payload omitting read-only `installationCurrent`."""
-        payload: dict = {
-            "id": self.id,
-            "dimmer": self.dimmer,
-            "downLight": self.down_light,
-        }
-        if self.max_current is not None:
-            payload["maxCurrent"] = self.max_current
-        return payload
-
-
-@dataclass_json(letter_case=LetterCase.CAMEL)
-@dataclass(frozen=True)
-class ChargePointConnectorSettings:
-    """Class representing settings for a connector of a charge point."""
-    charge_point_id: str
-    connector_id: int
-    mode: str
-    rfid_lock: bool
-    cable_lock: bool
-    max_current: float | None = None
-    installation_current: int | None = None
-
-    def to_put_dict(self) -> dict:
-        """Build Swagger v5 PUT payload omitting read-only `installationCurrent`."""
-        payload: dict = {
-            "chargePointId": self.charge_point_id,
-            "connectorId": self.connector_id,
-            "mode": self.mode,
-            "rfidLock": self.rfid_lock,
-            "cableLock": self.cable_lock,
-        }
-        if self.max_current is not None:
-            payload["maxCurrent"] = self.max_current
-        return payload
 
 
 @dataclass_json(letter_case=LetterCase.CAMEL)
@@ -182,10 +185,11 @@ class ChargePointSchedule:
 
 
 class UserStatus(Enum):
-    """Enum representing the status of a user."""
-    Valid = 1
-    Invaild = 2
-    Undef = 3
+    """Enum representing the status of a user (Swagger EAPI v5)."""
+    New = 1
+    Valid = 2
+    Locked = 3
+    Undef = 4
 
 
 @dataclass_json(letter_case=LetterCase.CAMEL)
@@ -200,15 +204,60 @@ class RFIDTag:
 
 @dataclass_json(letter_case=LetterCase.CAMEL)
 @dataclass(frozen=True)
+class RfidTagCreate:
+    """Class representing an RFID tag creation payload (Swagger `RfidTagCreate`)."""
+    rfid_length: int
+    rfid_format: str
+    rfid: str
+
+
+@dataclass_json(letter_case=LetterCase.CAMEL)
+@dataclass(frozen=True)
+class UserCreate:
+    """Class representing a user creation payload (Swagger `UserCreate`)."""
+    first_name: str
+    last_name: str
+    email: str
+    password: str | None = None
+    mobile: str | None = None
+    rfid_tags: list[RfidTagCreate] | None = None
+
+    def to_post_dict(self) -> dict:
+        """Build Swagger v5 POST payload omitting `None` optional keys."""
+        payload: dict = {
+            "firstName": self.first_name,
+            "lastName": self.last_name,
+            "email": self.email,
+        }
+        if self.password is not None:
+            payload["password"] = self.password
+        if self.mobile is not None:
+            payload["mobile"] = self.mobile
+        if self.rfid_tags is not None:
+            payload["rfidTags"] = [tag.to_dict() for tag in self.rfid_tags]
+        return payload
+
+
+@dataclass_json(letter_case=LetterCase.CAMEL)
+@dataclass(frozen=True)
+class Organisation:
+    """Class representing an enterprise organisation (Swagger `Organisation`)."""
+    id: str
+    name: str | None = None
+    description: str | None = None
+
+
+@dataclass_json(letter_case=LetterCase.CAMEL)
+@dataclass(frozen=True)
 class ChargeAmpsUser:
     """Class representing a user in the ChargeAmps system."""
     id: str
-    firstName: str
-    lastName: str
-    email: str
-    mobile: str
-    rfidTags: list[RFIDTag]
-    userStatus: str
+    firstName: str | None = None
+    lastName: str | None = None
+    email: str | None = None
+    mobile: str | None = None
+    rfidTags: list[RFIDTag] | None = None
+    userStatus: str = "Valid"
 
 
 @dataclass_json(letter_case=LetterCase.CAMEL)
@@ -224,14 +273,22 @@ class StartAuth:
 @dataclass_json(letter_case=LetterCase.CAMEL)
 @dataclass(frozen=True)
 class ChargePointAuth:
-    """Class representing the authentication information for a charge point."""
+    """Class representing authentication credentials for a charge point (Swagger `ChargePointAuth`)."""
     chargePointId: str
     password: str
-    chargePointName: str
+
+
+@dataclass_json(letter_case=LetterCase.CAMEL)
+@dataclass(frozen=True)
+class ChargePointRegistrationInfo:
+    """Class representing charge point registration payload (Swagger `ChargePointRegistrationInfo`)."""
+    chargePointId: str
+    password: str
+    chargePointName: str | None = None
 
 
 @dataclass_json(letter_case=LetterCase.CAMEL)
 @dataclass(frozen=True)
 class ChargePointIds:
-    """Class representing a list of charge point IDs."""
-    chargePointId: list[str]
+    """Class representing a list of charge point IDs (Swagger `Callback`)."""
+    chargePointIds: list[str]

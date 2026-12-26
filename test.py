@@ -37,13 +37,17 @@ from chargeampsdata import (
     ChargePointIds,
     ChargePointMeasurement,
     ChargePointPartner,
+    ChargePointRegistrationInfo,
     ChargePointSchedule,
     ChargePointScheduleOverrideStatus,
     ChargePointSettings,
     ChargePointStatus,
     ChargingSession,
+    Organisation,
     RFIDTag,
+    RfidTagCreate,
     StartAuth,
+    UserCreate,
     UserStatus,
 )
 from utils.auth import (
@@ -698,12 +702,18 @@ class TestChargeAmpsClientAndSession(unittest.IsolatedAsyncioTestCase):
         await s.remote_start("CP-1", 1, StartAuth(8, "Hex", "ABCD", "tx1"))
         await s.remote_stop("CP-1", 1)
         await s.reboot("CP-1")
-        auth_obj = ChargePointAuth("CP-1", "pin", "Home")
-        await s.register("CP-1", auth_obj)
+        reg_info = ChargePointRegistrationInfo("CP-1", "pin", "Home")
+        auth_obj = ChargePointAuth("CP-1", "pin")
+        await s.register("CP-1", reg_info)
         await s.unregister("CP-1", auth_obj)
+        unreg_payload = mock_http.put.call_args.kwargs["json"]
+        self.assertEqual(unreg_payload, {"chargePointId": "CP-1", "password": "pin"})
+        self.assertNotIn("chargePointName", unreg_payload)
         await s.update_schedule("CP-1", single_sched)
-        await s.disable(ChargePointIds(["CP-1"]))
-        await s.enable(ChargePointIds(["CP-1"]))
+        cb_ids = ChargePointIds(["CP-1"])
+        self.assertEqual(cb_ids.to_dict(), {"chargePointIds": ["CP-1"]})
+        await s.disable(cb_ids)
+        await s.enable(cb_ids)
         await s.create_schedule("CP-1", single_sched)
         await s.delete_schedule("CP-1", 7)
         self.assertEqual(put_resp.release.call_count, 11)
@@ -716,6 +726,339 @@ class TestChargeAmpsClientAndSession(unittest.IsolatedAsyncioTestCase):
         ):
             async with Client("a@b.com", "pw", "key", API_BASE_URL) as ctx_client:
                 self.assertIsNotNone(ctx_client)
+
+    async def test_swagger_v5_schema_fixes_and_client_wrappers(self):
+        # UserStatus enum matches Swagger EAPI v5 (New, Valid, Locked, Undef)
+        self.assertEqual(
+            set(UserStatus.__members__.keys()),
+            {"New", "Valid", "Locked", "Undef"},
+        )
+        u = User("a@b.com", "pw", "key")
+        u.update_user_info({"id": "u1", "userStatus": "New"})
+        self.assertEqual(u._userStatus, UserStatus.New)
+        u.update_user_info({"id": "u1", "userStatus": "Locked"})
+        self.assertEqual(u._userStatus, UserStatus.Locked)
+
+        # Token refresh uses exact lowercase Swagger path `/api/v5/auth/refreshtoken`
+        session = Session(API_BASE_URL, u)
+        mock_http = MagicMock()
+        mock_http.closed = False
+        mock_http.close = AsyncMock()
+        session._csession = mock_http
+        session._token = _make_jwt(-10)
+        session._token_expire = time.time() - 10
+        session._refreshToken = "ref-xyz"
+        refresh_resp = MagicMock()
+        refresh_resp.json = AsyncMock(return_value={"token": _make_jwt(3600), "refreshToken": "ref-2"})
+        refresh_resp.release = MagicMock()
+        mock_http.post = AsyncMock(return_value=refresh_resp)
+        await session._get_token()
+        called_url = mock_http.post.call_args.args[0]
+        self.assertTrue(called_url.endswith("/api/v5/auth/refreshtoken"), called_url)
+        refresh_resp.release.assert_called_once()
+
+        # Client wrapper tests: get_chargepoint(expand='settings'), query params, and pass-throughs
+        client = Client("a@b.com", "pw", "key", API_BASE_URL)
+        client._session._token = _make_jwt(3600)
+        client._session._token_expire = time.time() + 3600
+        client._session._csession = mock_http
+
+        def _json_resp(payload):
+            r = MagicMock()
+            r.json = AsyncMock(return_value=payload)
+            r.release = MagicMock()
+            return r
+
+        mock_http.get = AsyncMock(
+            return_value=_json_resp({
+                "id": "CP-1",
+                "name": "Zuhause",
+                "password": "p",
+                "type": "Halo",
+                "isLoadbalanced": False,
+                "firmwareVersion": "1.2",
+                "hardwareVersion": "3.0",
+                "ownerReadOnly": False,
+                "ocppVersion": "1.6",
+                "settings": {
+                    "id": "CP-1",
+                    "dimmer": "Medium",
+                    "downLight": True,
+                    "maxCurrent": 16.0,
+                },
+                "connectors": [
+                    {
+                        "chargePointId": "CP-1",
+                        "connectorId": 1,
+                        "type": "Charger",
+                        "connectorUserId": "USR-42",
+                        "settings": {
+                            "chargePointId": "CP-1",
+                            "connectorId": 1,
+                            "mode": "On",
+                            "rfidLock": True,
+                            "cableLock": False,
+                            "maxCurrent": 16.0,
+                        },
+                    }
+                ],
+            })
+        )
+        expanded = await client.get_chargepoint("CP-1", expand="settings")
+        self.assertEqual(mock_http.get.call_args.kwargs["params"], {"expand": "settings"})
+        self.assertIsInstance(expanded.settings, ChargePointSettings)
+        self.assertEqual(expanded.settings.dimmer, "Medium")
+        self.assertEqual(expanded.connectors[0].connector_user_id, "USR-42")
+        self.assertIsInstance(expanded.connectors[0].settings, ChargePointConnectorSettings)
+        self.assertTrue(expanded.connectors[0].settings.rfid_lock)
+
+        # Query parameters: maxCount & rfidDecimalFormatLength
+        dt_start = datetime(2025, 6, 1, tzinfo=timezone.utc)
+        dt_end = datetime(2025, 6, 30, tzinfo=timezone.utc)
+        mock_http.get = AsyncMock(return_value=_json_resp([_sample_session_dict(1, "TAG_A", 10.0)]))
+        await client.get_chargingsessions("CP-1", dt_start, dt_end, max_count=5, rfid_decimal_format_length=10)
+        self.assertEqual(mock_http.get.call_args.kwargs["params"]["maxCount"], 5)
+        self.assertEqual(mock_http.get.call_args.kwargs["params"]["rfidDecimalFormatLength"], 10)
+
+        await client.get_connector_chargingsessions("CP-1", 1, dt_start, dt_end, max_count=3, rfid_decimal_format_length=8)
+        self.assertEqual(mock_http.get.call_args.kwargs["params"]["maxCount"], 3)
+        self.assertEqual(mock_http.get.call_args.kwargs["params"]["rfidDecimalFormatLength"], 8)
+
+        filtered = await client.get_rfid_chargingsessions("CP-1", 1, "TAG_A", dt_start, dt_end, max_count=2, rfid_decimal_format_length=8)
+        self.assertEqual(len(filtered), 1)
+        self.assertEqual(mock_http.get.call_args.kwargs["params"]["maxCount"], 2)
+
+        # get_specific_chargingsession sends ONLY rfidDecimalFormatLength (no startTime/endTime)
+        mock_http.get = AsyncMock(return_value=_json_resp(_sample_session_dict(99, "TAG_Z", 7.5)))
+        await client.get_specific_chargingsession("CP-1", 99, dt_start, dt_end, rfid_decimal_format_length=10)
+        spec_params = mock_http.get.call_args.kwargs["params"]
+        self.assertEqual(spec_params, {"rfidDecimalFormatLength": 10})
+        self.assertNotIn("startTime", spec_params)
+        self.assertNotIn("endTime", spec_params)
+
+        # Client pass-through wrappers + unregister strips chargePointName even from ChargePointRegistrationInfo
+        put_resp = _json_resp({})
+        post_resp = _json_resp({})
+        del_resp = _json_resp({})
+        mock_http.put = AsyncMock(return_value=put_resp)
+        mock_http.post = AsyncMock(return_value=post_resp)
+        mock_http.delete = AsyncMock(return_value=del_resp)
+
+        sched = ChargePointSchedule(
+            id=7,
+            chargePointId="CP-1",
+            name="Night",
+            active=True,
+            startHours=22,
+            startMinutes=0,
+            endHours=6,
+            endMinutes=0,
+            timeZone="Europe/Berlin",
+            monday=True,
+            tuesday=True,
+            wednesday=True,
+            thursday=True,
+            friday=True,
+            saturday=True,
+            sunday=True,
+            connectorIdList="1",
+        )
+        await client.update_schedule("CP-1", sched)
+        await client.create_schedule("CP-1", sched)
+        await client.delete_schedule("CP-1", 7)
+        reg = ChargePointRegistrationInfo("CP-1", "pin", "Home")
+        await client.register("CP-1", reg)
+        self.assertEqual(mock_http.put.call_args.kwargs["json"]["chargePointName"], "Home")
+        await client.unregister("CP-1", reg)
+        self.assertEqual(mock_http.put.call_args.kwargs["json"], {"chargePointId": "CP-1", "password": "pin"})
+        await client.enable_callbacks(ChargePointIds(["CP-1"]))
+        self.assertEqual(mock_http.put.call_args.kwargs["json"], {"chargePointIds": ["CP-1"]})
+        await client.disable_callbacks(ChargePointIds(["CP-1"]))
+        self.assertEqual(mock_http.put.call_args.kwargs["json"], {"chargePointIds": ["CP-1"]})
+        self.assertEqual(put_resp.release.call_count, 5)
+        post_resp.release.assert_called_once()
+        del_resp.release.assert_called_once()
+
+    async def test_enterprise_and_auth_register_endpoints(self):
+        client = Client("fleet@example.com", "pw", "api-key-fleet", API_BASE_URL)
+        client._session._token = _make_jwt(3600)
+        client._session._token_expire = time.time() + 3600
+
+        def _json_resp(payload):
+            r = MagicMock()
+            r.json = AsyncMock(return_value=payload)
+            r.release = MagicMock()
+            return r
+
+        # 1. register_user WITHOUT prior init_session (temporary ClientSession path)
+        user_payload = UserCreate(
+            first_name="Ada",
+            last_name="Lovelace",
+            email="ada@example.com",
+            password="SecretPassword1!",
+            mobile="+491234",
+            rfid_tags=[RfidTagCreate(rfid_length=4, rfid_format="Hex", rfid="DEADBEEF")],
+        )
+        self.assertEqual(
+            user_payload.to_post_dict(),
+            {
+                "firstName": "Ada",
+                "lastName": "Lovelace",
+                "email": "ada@example.com",
+                "password": "SecretPassword1!",
+                "mobile": "+491234",
+                "rfidTags": [{"rfidLength": 4, "rfidFormat": "Hex", "rfid": "DEADBEEF"}],
+            },
+        )
+        tmp_resp = _json_resp({})
+        tmp_sess = MagicMock()
+        tmp_sess.post = AsyncMock(return_value=tmp_resp)
+        tmp_sess.__aenter__ = AsyncMock(return_value=tmp_sess)
+        tmp_sess.__aexit__ = AsyncMock(return_value=None)
+        with patch("chargeampsclient.ClientSession", return_value=tmp_sess):
+            await client.register_user(user_payload)
+        self.assertTrue(tmp_sess.post.call_args.args[0].endswith("/api/v5/auth/register"))
+        self.assertEqual(tmp_sess.post.call_args.kwargs["headers"], {"apiKey": "api-key-fleet"})
+        tmp_resp.release.assert_called_once()
+
+        # Attach active mocked session for all remaining calls (including register_user active path)
+        mock_http = MagicMock()
+        mock_http.closed = False
+        mock_http.close = AsyncMock()
+        client._session._csession = mock_http
+
+        active_reg_resp = _json_resp({})
+        mock_http.post = AsyncMock(return_value=active_reg_resp)
+        await client.register_user(UserCreate(first_name="Bob", last_name="Builder", email="bob@example.com"))
+        self.assertEqual(mock_http.post.call_args.kwargs["json"], {"firstName": "Bob", "lastName": "Builder", "email": "bob@example.com"})
+        active_reg_resp.release.assert_called_once()
+
+        # 2. Partner RFID endpoints (4)
+        rfid_dict = {"active": True, "rfid": "AABBCCDD", "rfidDec": "123", "rfidDecReverse": "321"}
+        rfid_create = RfidTagCreate(rfid_length=4, rfid_format="Hex", rfid="AABBCCDD")
+
+        get_r = _json_resp([rfid_dict])
+        mock_http.get = AsyncMock(return_value=get_r)
+        p_rfids = await client.get_partner_rfids(42)
+        self.assertEqual(len(p_rfids), 1)
+        self.assertTrue(mock_http.get.call_args.args[0].endswith("/api/v5/partners/42/rfids"))
+        get_r.release.assert_called_once()
+
+        post_r = _json_resp(rfid_dict)
+        mock_http.post = AsyncMock(return_value=post_r)
+        created_pr = await client.create_partner_rfid(42, rfid_create)
+        self.assertEqual(created_pr.rfid, "AABBCCDD")
+        self.assertTrue(mock_http.post.call_args.args[0].endswith("/api/v5/partners/42/rfids"))
+        self.assertEqual(mock_http.post.call_args.kwargs["json"], {"rfidLength": 4, "rfidFormat": "Hex", "rfid": "AABBCCDD"})
+        post_r.release.assert_called_once()
+
+        get_one_r = _json_resp(rfid_dict)
+        mock_http.get = AsyncMock(return_value=get_one_r)
+        one_pr = await client.get_partner_rfid(42, "AABBCCDD", rfid_format="Hex", rfid_length=4, rfid_decimal_format_length=10)
+        self.assertTrue(one_pr.active)
+        self.assertEqual(
+            mock_http.get.call_args.kwargs["params"],
+            {"rfidFormat": "Hex", "rfidLength": 4, "rfidDecimalFormatLength": 10},
+        )
+        get_one_r.release.assert_called_once()
+
+        put_r = _json_resp({})
+        mock_http.put = AsyncMock(return_value=put_r)
+        await client.revoke_partner_rfid(42, "AABBCCDD")
+        self.assertTrue(mock_http.put.call_args.args[0].endswith("/api/v5/partners/42/rfids/AABBCCDD/revoke"))
+        put_r.release.assert_called_once()
+
+        # 3. Organisation endpoints (13)
+        org_id = "org-uuid-1"
+        org_dict = {"id": org_id, "name": "Acme Fleet", "description": "Test org"}
+        user_dict = {"id": "usr-1", "firstName": "Eve", "lastName": "Fleet", "email": "eve@example.com", "userStatus": "Valid"}
+        partner_dict = {"id": 42, "name": "Partner", "description": "Desc", "email": "p@e.com", "phone": "123"}
+        cp_dict = {
+            "id": "CP-ORG-1",
+            "name": "Depot 1",
+            "password": "p",
+            "type": "Aura",
+            "isLoadbalanced": True,
+            "firmwareVersion": "2.0",
+            "hardwareVersion": "1.0",
+            "connectors": [{"chargePointId": "CP-ORG-1", "connectorId": 1, "type": "Charger"}],
+        }
+        status_dict = {"id": "CP-ORG-1", "status": "Online", "connectorStatuses": []}
+
+        mock_http.get = AsyncMock(return_value=_json_resp([org_dict]))
+        orgs = await client.get_organisations()
+        self.assertEqual(orgs, [Organisation(id=org_id, name="Acme Fleet", description="Test org")])
+
+        mock_http.get = AsyncMock(return_value=_json_resp(org_dict))
+        org = await client.get_organisation(org_id)
+        self.assertEqual(org.name, "Acme Fleet")
+
+        mock_http.get = AsyncMock(return_value=_json_resp([cp_dict]))
+        org_cps = await client.get_organisation_chargepoints(org_id)
+        self.assertEqual(len(org_cps), 1)
+
+        mock_http.get = AsyncMock(return_value=_json_resp([status_dict]))
+        org_st = await client.get_organisation_chargepoint_statuses(org_id)
+        self.assertEqual(org_st[0].status, "Online")
+
+        dt_s = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        dt_e = datetime(2025, 1, 31, tzinfo=timezone.utc)
+        mock_http.get = AsyncMock(return_value=_json_resp([_sample_session_dict(10, "AABBCCDD", 12.5)]))
+        org_sess = await client.get_organisation_chargingsessions(
+            org_id,
+            start_time=dt_s,
+            end_time=dt_e,
+            rfid="AABBCCDD",
+            rfid_format="Hex",
+            rfid_length=4,
+            rfid_decimal_format_length=10,
+        )
+        self.assertEqual(len(org_sess), 1)
+        self.assertEqual(mock_http.get.call_args.kwargs["params"]["rfidFormat"], "Hex")
+        self.assertEqual(mock_http.get.call_args.kwargs["params"]["rfidLength"], 4)
+        self.assertEqual(mock_http.get.call_args.kwargs["params"]["rfidDecimalFormatLength"], 10)
+
+        mock_http.get = AsyncMock(return_value=_json_resp([user_dict]))
+        org_users = await client.get_organisation_users(org_id, expand="rfidTags", rfid_decimal_format_length=10)
+        self.assertEqual(len(org_users), 1)
+        self.assertEqual(mock_http.get.call_args.kwargs["params"], {"expand": "rfidTags", "rfidDecimalFormatLength": 10})
+
+        mock_http.post = AsyncMock(return_value=_json_resp(user_dict))
+        created_u = await client.create_organisation_user(org_id, user_payload)
+        self.assertEqual(created_u.id, "usr-1")
+
+        mock_http.get = AsyncMock(return_value=_json_resp(user_dict))
+        one_u = await client.get_organisation_user(org_id, "usr-1", expand="rfidTags", rfid_decimal_format_length=8)
+        self.assertEqual(one_u.email, "eve@example.com")
+        self.assertEqual(mock_http.get.call_args.kwargs["params"], {"expand": "rfidTags", "rfidDecimalFormatLength": 8})
+
+        mock_http.get = AsyncMock(return_value=_json_resp(partner_dict))
+        org_p = await client.get_organisation_partner(org_id)
+        self.assertEqual(org_p.id, 42)
+
+        mock_http.get = AsyncMock(return_value=_json_resp([rfid_dict]))
+        org_rfids = await client.get_organisation_rfids(org_id, rfid_decimal_format_length=10)
+        self.assertEqual(len(org_rfids), 1)
+        self.assertEqual(mock_http.get.call_args.kwargs["params"], {"rfidDecimalFormatLength": 10})
+
+        mock_http.post = AsyncMock(return_value=_json_resp(rfid_dict))
+        created_or = await client.create_organisation_rfid(org_id, rfid_create, rfid_decimal_format_length=10)
+        self.assertEqual(created_or.rfid, "AABBCCDD")
+        self.assertEqual(mock_http.post.call_args.kwargs["params"], {"rfidDecimalFormatLength": 10})
+
+        mock_http.get = AsyncMock(return_value=_json_resp(rfid_dict))
+        one_or = await client.get_organisation_rfid(org_id, "AABBCCDD", rfid_format="Hex", rfid_length=4, rfid_decimal_format_length=10)
+        self.assertEqual(one_or.rfid, "AABBCCDD")
+        self.assertEqual(
+            mock_http.get.call_args.kwargs["params"],
+            {"rfidFormat": "Hex", "rfidLength": 4, "rfidDecimalFormatLength": 10},
+        )
+
+        revoke_org_r = _json_resp({})
+        mock_http.put = AsyncMock(return_value=revoke_org_r)
+        await client.revoke_organisation_rfid(org_id, "AABBCCDD")
+        self.assertTrue(mock_http.put.call_args.args[0].endswith(f"/api/v5/organisations/{org_id}/rfids/AABBCCDD/revoke"))
+        revoke_org_r.release.assert_called_once()
 
 
 class TestXlsxExport(unittest.TestCase):
@@ -2889,7 +3232,7 @@ class TestMqttHomeAssistantIntegration(unittest.TestCase):
         self.assertTrue(ovr_v5.overridden)
 
     def test_discovery_payloads_units_and_state_calculations(self):
-        cp, cp_settings, c_settings, cp_status, schedules = self._make_sample_hardware()
+        cp, cp_settings, c_settings, cp_status, schedules = TestMqttHomeAssistantIntegration._make_sample_hardware(self)
         msgs = build_discovery_messages(
             cp=cp,
             cp_settings=cp_settings,
@@ -2994,7 +3337,7 @@ class TestMqttHomeAssistantIntegration(unittest.TestCase):
         cfg.save_price_kwh("25.0")
         cfg.save_mqtt_config(enabled=True, host="broker.local", key=key)
 
-        cp, cp_settings, c_settings, cp_status, schedules = self._make_sample_hardware()
+        cp, cp_settings, c_settings, cp_status, schedules = TestMqttHomeAssistantIntegration._make_sample_hardware(self)
 
         api_inst = MagicMock()
         api_inst.__aenter__ = AsyncMock(return_value=api_inst)
@@ -3156,7 +3499,7 @@ class TestMqttHomeAssistantIntegration(unittest.TestCase):
         cfg.save_mqtt_config(enabled=True, host="broker.local", poll_interval=60, key=key)
         mqtt_cfg = cfg.get_mqtt_config(key)
 
-        cp, cp_settings, c_settings, cp_status, schedules = self._make_sample_hardware()
+        cp, cp_settings, c_settings, cp_status, schedules = TestMqttHomeAssistantIntegration._make_sample_hardware(self)
         api_inst = MagicMock()
         api_inst.init_session = AsyncMock(return_value=None)
         api_inst.close_session = AsyncMock(return_value=None)
@@ -3257,7 +3600,7 @@ class TestMqttHomeAssistantIntegration(unittest.TestCase):
         cfg.save_connection_config("ev@example.com", "pw", "api-key-1234", "https://eapi.charge.space", key=key)
         cfg.save_mqtt_config(enabled=True, host="broker.local", poll_interval=60, key=key)
         mqtt_cfg = cfg.get_mqtt_config(key)
-        cp, cp_settings, c_settings, cp_status, schedules = self._make_sample_hardware()
+        cp, cp_settings, c_settings, cp_status, schedules = TestMqttHomeAssistantIntegration._make_sample_hardware(self)
 
         # Fix #1: Transient status failure must NOT emit 0.0 kWh; settings failure keeps cache
         api_inst = MagicMock()
@@ -3985,6 +4328,260 @@ class TestTariffHistoryAndRfidMqttSensors(unittest.TestCase):
             r_lang = self.client.post("/api/config/language", json={"language": "en"})
             self.assertEqual(r_lang.status_code, 200)
             mock_wake.assert_called_once()
+
+    def test_mqtt_remote_start_rfid_expand_settings_schedules_and_readonly_isolation(self):
+        cfg = ChargeAmpsCfgParser(self.cfg_file)
+        key = flask_app.get_or_create_encryption_key(self.env_file)
+        cfg.save_connection_config("ev@example.com", "pw", "api-1234", "https://eapi.charge.space", key=key)
+        cfg.save_rfid_alias("04A1B2C3", "Skoda Enyaq 85x")
+        cfg.save_rfid_alias("04D1E2F3", "Renault Zoe")
+        cfg.save_mqtt_config(enabled=True, host="broker.local", key=key)
+
+        cp, cp_settings, c_settings, cp_status, schedules = TestMqttHomeAssistantIntegration._make_sample_hardware(self)
+        expanded_cp = ChargePoint(
+            id=cp.id,
+            name=cp.name,
+            password=cp.password,
+            type=cp.type,
+            is_loadbalanced=cp.is_loadbalanced,
+            firmware_version=cp.firmware_version,
+            hardware_version=cp.hardware_version,
+            connectors=[
+                ChargePointConnector(
+                    cp.id,
+                    1,
+                    "Charger",
+                    settings=ChargePointConnectorSettings(
+                        charge_point_id=cp.id,
+                        connector_id=1,
+                        mode="On",
+                        rfid_lock=True,
+                        cable_lock=False,
+                        max_current=15.0,
+                    ),
+                    connector_user_id="USER-99",
+                ),
+                ChargePointConnector(
+                    cp.id,
+                    2,
+                    "Schuko",
+                    settings=ChargePointConnectorSettings(
+                        charge_point_id=cp.id,
+                        connector_id=2,
+                        mode="Off",
+                        rfid_lock=False,
+                        cable_lock=False,
+                        max_current=10.0,
+                    ),
+                ),
+            ],
+            owner_read_only=False,
+            ocpp_version="1.6",
+            settings=ChargePointSettings(
+                id=cp.id,
+                dimmer="High",
+                down_light=False,
+                max_current=22.0,
+            ),
+        )
+
+        api_inst = MagicMock()
+        api_inst.__aenter__ = AsyncMock(return_value=api_inst)
+        api_inst.__aexit__ = AsyncMock(return_value=None)
+        api_inst.get_chargepoints = AsyncMock(return_value=[cp])
+        api_inst.get_chargepoint = AsyncMock(return_value=expanded_cp)
+        api_inst.get_chargepoint_status = AsyncMock(return_value=cp_status)
+        api_inst.get_chargepoint_settings = AsyncMock(return_value=cp_settings)
+        api_inst.get_chargepoint_connector_settings = AsyncMock(side_effect=lambda _cp, cid: c_settings[cid])
+        api_inst.get_chargepoint_override_statuses = AsyncMock(return_value=[])
+        api_inst.get_chargepoint_schedules = AsyncMock(return_value=schedules)
+        api_inst.get_chargepoint_schedule = AsyncMock(return_value=schedules[0])
+        api_inst.get_chargingsessions = AsyncMock(return_value=[])
+        api_inst.remote_start = AsyncMock()
+        api_inst.update_schedule = AsyncMock()
+
+        # Guard: none of the B2B / Enterprise / Auth-Register endpoints may be called for private wallboxes
+        forbidden_methods = (
+            "register_user",
+            "get_partner_rfids",
+            "create_partner_rfid",
+            "get_partner_rfid",
+            "revoke_partner_rfid",
+            "get_organisations",
+            "get_organisation",
+            "get_organisation_chargepoints",
+            "get_organisation_chargepoint_statuses",
+            "get_organisation_chargingsessions",
+            "get_organisation_users",
+            "create_organisation_user",
+            "get_organisation_user",
+            "get_organisation_partner",
+            "get_organisation_rfids",
+            "create_organisation_rfid",
+            "get_organisation_rfid",
+            "revoke_organisation_rfid",
+        )
+        for m_name in forbidden_methods:
+            setattr(api_inst, m_name, AsyncMock(side_effect=AssertionError(f"Unexpected enterprise call: {m_name}")))
+
+        published: list[tuple[str, str, bool]] = []
+        pub = lambda t, p, r=False: published.append((t, p, r))
+
+        bridge = ChargeAmpsMqttBridge(
+            flask_app._get_cfg,
+            flask_app.get_or_create_encryption_key,
+            flask_app._get_telemetry_store,
+            MagicMock(return_value=api_inst),
+        )
+
+        # Poll 1: learns installationCurrent via dedicated /settings endpoints
+        res1 = asyncio.run(bridge.poll_and_publish_once(mqtt_publish_fn=pub))
+        self.assertTrue(res1["ok"])
+        self.assertEqual(api_inst.get_chargepoint_settings.await_count, 1)
+        self.assertEqual(api_inst.get_chargepoint_connector_settings.await_count, 2)
+        self.assertEqual(api_inst.get_chargepoint.await_count, 0)
+
+        disc_map = {t: json.loads(p) for t, p, _ in published if t.startswith("homeassistant/")}
+        # Remote Start RFID select options include None + aliases
+        rfid_sel = disc_map["homeassistant/select/chargeamps_ca-12345/remote_start_rfid/config"]
+        self.assertIn("None", rfid_sel["options"])
+        self.assertIn("Skoda Enyaq 85x", rfid_sel["options"])
+        self.assertIn("Renault Zoe", rfid_sel["options"])
+
+        # Diagnostic sensors present
+        self.assertIn("homeassistant/sensor/chargeamps_ca-12345/ocpp_version/config", disc_map)
+        self.assertIn("homeassistant/binary_sensor/chargeamps_ca-12345/owner_read_only/config", disc_map)
+        # No connector_user_id on sample hardware (None)
+        self.assertNotIn("homeassistant/sensor/chargeamps_ca-12345/c1_connector_user_id/config", disc_map)
+
+        # CAPI schedule switch discovered and state published
+        sched_id = int(schedules[0].id)
+        sched_disc = disc_map[f"homeassistant/switch/chargeamps_ca-12345/schedule_{sched_id}/config"]
+        self.assertEqual(sched_disc["command_topic"], f"chargeamps/ca-12345/set/schedule/{sched_id}")
+        sched_states = [json.loads(p) for t, p, r in published if t == f"chargeamps/ca-12345/schedule/{sched_id}/state" and r]
+        self.assertTrue(sched_states)
+        self.assertEqual(sched_states[-1]["active"], "ON")
+
+        # Poll 2: uses single expand=settings call instead of 3 /settings calls, keeping installationCurrent
+        api_inst.get_chargepoint_settings.reset_mock()
+        api_inst.get_chargepoint_connector_settings.reset_mock()
+        published.clear()
+        res2 = asyncio.run(bridge.poll_and_publish_once(mqtt_publish_fn=pub))
+        self.assertTrue(res2["ok"])
+        api_inst.get_chargepoint.assert_awaited_once_with(cp.id, expand="settings")
+        self.assertEqual(api_inst.get_chargepoint_settings.await_count, 0)
+        self.assertEqual(api_inst.get_chargepoint_connector_settings.await_count, 0)
+        st2 = json.loads(next(p for t, p, _ in published if t == "chargeamps/ca-12345/state"))
+        self.assertEqual(st2["dimmer"], "High")
+        self.assertEqual(st2["down_light"], "OFF")
+        self.assertEqual(st2["max_current"], 22.0)
+        self.assertEqual(st2["installation_current"], 32)
+        c1_st2 = json.loads(next(p for t, p, _ in published if t == "chargeamps/ca-12345/connector/1/state"))
+        self.assertEqual(c1_st2["max_current"], 15.0)
+        self.assertEqual(c1_st2["installation_current"], 32)
+
+        # Poll 3: transient expand=settings error falls back gracefully to /settings
+        api_inst.get_chargepoint = AsyncMock(side_effect=ClientConnectionError("expand failed"))
+        api_inst.get_chargepoint_settings.reset_mock()
+        api_inst.get_chargepoint_connector_settings.reset_mock()
+        res3 = asyncio.run(bridge.poll_and_publish_once(mqtt_publish_fn=pub))
+        self.assertTrue(res3["ok"])
+        self.assertEqual(api_inst.get_chargepoint_settings.await_count, 1)
+        self.assertEqual(api_inst.get_chargepoint_connector_settings.await_count, 2)
+
+        # Remote Start RFID selection via alias + PRESS uses 4-byte Hex StartAuth
+        published.clear()
+        self.assertTrue(asyncio.run(bridge.handle_command_async("chargeamps/ca-12345/set/remote_start_rfid", "Skoda Enyaq 85x", mqtt_publish_fn=pub)))
+        st_rfid = json.loads(next(p for t, p, r in published if t == "chargeamps/ca-12345/state" and r))
+        self.assertEqual(st_rfid["remote_start_rfid"], "Skoda Enyaq 85x")
+
+        self.assertTrue(asyncio.run(bridge.handle_command_async("chargeamps/ca-12345/set/connector/1/remote_start", "PRESS", mqtt_publish_fn=pub)))
+        sent_auth = api_inst.remote_start.call_args.args[2]
+        self.assertEqual(sent_auth.rfid, "04A1B2C3")
+        self.assertEqual(sent_auth.rfid_format, "Hex")
+        self.assertEqual(sent_auth.rfid_length, 4)
+
+        # Direct RFID payload override (7-byte Hex)
+        self.assertTrue(asyncio.run(bridge.handle_command_async("chargeamps/ca-12345/set/connector/1/remote_start", "04a1b2c3d4e5f6", mqtt_publish_fn=pub)))
+        sent_auth2 = api_inst.remote_start.call_args.args[2]
+        self.assertEqual(sent_auth2.rfid, "04A1B2C3D4E5F6")
+        self.assertEqual(sent_auth2.rfid_format, "Hex")
+        self.assertEqual(sent_auth2.rfid_length, 7)
+
+        # Decimal RFID fallback
+        self.assertTrue(asyncio.run(bridge.handle_command_async("chargeamps/ca-12345/set/connector/1/remote_start", "1234567", mqtt_publish_fn=pub)))
+        sent_auth_dec = api_inst.remote_start.call_args.args[2]
+        self.assertEqual(sent_auth_dec.rfid, "1234567")
+        self.assertEqual(sent_auth_dec.rfid_format, "Dec")
+        self.assertEqual(sent_auth_dec.rfid_length, 7)
+
+        # Reset selection to None -> empty StartAuth
+        self.assertTrue(asyncio.run(bridge.handle_command_async("chargeamps/ca-12345/set/remote_start_rfid", "None", mqtt_publish_fn=pub)))
+        self.assertTrue(asyncio.run(bridge.handle_command_async("chargeamps/ca-12345/set/connector/1/remote_start", "PRESS", mqtt_publish_fn=pub)))
+        sent_auth_empty = api_inst.remote_start.call_args.args[2]
+        self.assertEqual(sent_auth_empty.rfid, "")
+        self.assertEqual(sent_auth_empty.rfid_length, 0)
+
+        # CAPI Schedule toggle OFF + invalid payload rejected
+        published.clear()
+        self.assertFalse(asyncio.run(bridge.handle_command_async(f"chargeamps/ca-12345/set/schedule/{sched_id}", "maybe", mqtt_publish_fn=pub)))
+        self.assertTrue(asyncio.run(bridge.handle_command_async(f"chargeamps/ca-12345/set/schedule/{sched_id}", "OFF", mqtt_publish_fn=pub)))
+        updated_sched = api_inst.update_schedule.call_args.args[1]
+        self.assertFalse(updated_sched.active)
+        self.assertEqual(updated_sched.name, schedules[0].name)
+        sc_pub = json.loads(next(p for t, p, r in published if t == f"chargeamps/ca-12345/schedule/{sched_id}/state" and r))
+        self.assertEqual(sc_pub["active"], "OFF")
+
+        # Diagnostic connector_user_id emitted when present, and owner_read_only hides & blocks all writes
+        ro_cp = ChargePoint(
+            id="CA-RO",
+            name="Shared Garage",
+            password="x",
+            type="Aura",
+            is_loadbalanced=True,
+            firmware_version="2.0",
+            hardware_version="1.0",
+            connectors=[ChargePointConnector("CA-RO", 1, "Charger", connector_user_id="USR-SHARED")],
+            owner_read_only=True,
+            ocpp_version="1.6",
+        )
+        ro_disc = dict(build_discovery_messages(cp=ro_cp, cp_settings=cp_settings, schedules=schedules))
+        self.assertIn("homeassistant/sensor/chargeamps_ca-ro/c1_connector_user_id/config", ro_disc)
+        self.assertIn("homeassistant/sensor/chargeamps_ca-ro/ocpp_version/config", ro_disc)
+        self.assertIn("homeassistant/binary_sensor/chargeamps_ca-ro/owner_read_only/config", ro_disc)
+        for t in ro_disc:
+            comp = t.split("/")[1]
+            self.assertNotIn(comp, {"light", "switch", "select", "number", "button"}, f"Writable entity leaked on read-only CP: {t}")
+
+        ro_api = MagicMock()
+        ro_api.__aenter__ = AsyncMock(return_value=ro_api)
+        ro_api.__aexit__ = AsyncMock(return_value=None)
+        ro_api.get_chargepoints = AsyncMock(return_value=[ro_cp])
+        ro_api.get_chargepoint_status = AsyncMock(return_value=None)
+        ro_api.get_chargepoint_settings = AsyncMock(return_value=None)
+        ro_api.get_chargepoint_connector_settings = AsyncMock(return_value=None)
+        ro_api.get_chargepoint_override_statuses = AsyncMock(return_value=[])
+        ro_api.get_chargepoint_schedules = AsyncMock(return_value=schedules)
+        ro_api.get_chargingsessions = AsyncMock(return_value=[])
+        ro_api.set_chargepoint_settings = AsyncMock()
+        ro_bridge = ChargeAmpsMqttBridge(
+            flask_app._get_cfg,
+            flask_app.get_or_create_encryption_key,
+            flask_app._get_telemetry_store,
+            MagicMock(return_value=ro_api),
+        )
+        asyncio.run(ro_bridge.poll_and_publish_once(mqtt_publish_fn=pub))
+        self.assertFalse(asyncio.run(ro_bridge.handle_command_async("chargeamps/ca-ro/set/downlight", "OFF", mqtt_publish_fn=pub)))
+        self.assertFalse(asyncio.run(ro_bridge.handle_command_async("chargeamps/ca-ro/set/schedule/7", "OFF", mqtt_publish_fn=pub)))
+        ro_api.set_chargepoint_settings.assert_not_awaited()
+
+        # Verify web API endpoints also never invoke enterprise/partner/register methods on private wallbox
+        api_inst.get_registered_rfid_tags = AsyncMock(return_value=["04A1B2C3"])
+        with patch.object(flask_app, "Client", MagicMock(return_value=api_inst)):
+            self.assertEqual(self.client.get("/api/status").status_code, 200)
+            self.assertEqual(self.client.get("/api/metadata").status_code, 200)
+        for m_name in forbidden_methods:
+            getattr(api_inst, m_name).assert_not_awaited()
 
 
 if __name__ == "__main__":
