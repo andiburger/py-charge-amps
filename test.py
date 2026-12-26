@@ -59,7 +59,13 @@ from utils.auth import (
     verify_webauthn_registration,
 )
 from utils.cfg_file_generator import prompt_cfg_interactive
-from utils.i18n import SUPPORTED_LANGUAGES, TRANSLATIONS, normalize_language, translate
+from utils.i18n import (
+    SUPPORTED_LANGUAGES,
+    TRANSLATIONS,
+    normalize_language,
+    translate,
+    translate_connector_status,
+)
 from utils.logging_setup import (
     RedactingFilter,
     get_logger,
@@ -3850,6 +3856,135 @@ class TestTariffHistoryAndRfidMqttSensors(unittest.TestCase):
             )
         )
         self.assertEqual(api_inst.get_chargingsessions.await_count, 2)
+
+    def test_mqtt_connector_status_localization_and_language_sync(self):
+        expected_de = {
+            "Available": "Verfügbar",
+            "Preparing": "Vorbereitung",
+            "Charging": "Lädt",
+            "SuspendedEVSE": "Pausiert (Wallbox)",
+            "SuspendedEV": "Pausiert (Fahrzeug)",
+            "Finishing": "Wird beendet",
+            "Reserved": "Reserviert",
+            "Unavailable": "Nicht verfügbar",
+            "Faulted": "Störung",
+            "Connected": "Verbunden",
+            "Disconnected": "Getrennt",
+            "Unknown": "Unbekannt",
+        }
+        expected_en = {
+            "Available": "Available",
+            "Preparing": "Preparing",
+            "Charging": "Charging",
+            "SuspendedEVSE": "Suspended (EVSE)",
+            "SuspendedEV": "Suspended (EV)",
+            "Finishing": "Finishing",
+            "Reserved": "Reserved",
+            "Unavailable": "Unavailable",
+            "Faulted": "Faulted",
+            "Connected": "Connected",
+            "Disconnected": "Disconnected",
+            "Unknown": "Unknown",
+        }
+        expected_sv = {
+            "Available": "Tillgänglig",
+            "Preparing": "Förbereder",
+            "Charging": "Laddar",
+            "SuspendedEVSE": "Pausad (Laddbox)",
+            "SuspendedEV": "Pausad (Fordon)",
+            "Finishing": "Avslutar",
+            "Reserved": "Reserverad",
+            "Unavailable": "Otillgänglig",
+            "Faulted": "Fel",
+            "Connected": "Ansluten",
+            "Disconnected": "Frånkopplad",
+            "Unknown": "Okänd",
+        }
+        for raw, de_val in expected_de.items():
+            self.assertEqual(translate_connector_status(raw, "de"), de_val)
+            self.assertEqual(translate_connector_status(raw, "en"), expected_en[raw])
+            self.assertEqual(translate_connector_status(raw, "sv"), expected_sv[raw])
+        self.assertEqual(translate_connector_status("CustomFutureState", "de"), "CustomFutureState")
+        self.assertEqual(translate_connector_status("", "de"), "Unbekannt")
+
+        cp = ChargePoint(
+            id="CA-HALO",
+            name="Zuhause",
+            password="x",
+            type="Halo",
+            is_loadbalanced=False,
+            firmware_version="v120",
+            hardware_version="rev3",
+            connectors=[ChargePointConnector("CA-HALO", 1, "Charger")],
+            owner_read_only=False,
+            ocpp_version=None,
+        )
+        msgs = dict(build_discovery_messages(cp=cp))
+        status_cfg = msgs["homeassistant/sensor/chargeamps_ca-halo/c1_status/config"]
+        self.assertEqual(status_cfg["json_attributes_topic"], "chargeamps/ca-halo/connector/1/state")
+        self.assertIn("raw_status", status_cfg["json_attributes_template"])
+
+        # CAPI "Connected" maps to localized "Verbunden" + raw_status="Connected" + is_connected="ON"
+        capi_status = ChargePointStatus(
+            id="CA-HALO",
+            status="Online",
+            connector_statuses=[
+                ChargePointConnectorStatus(
+                    charge_point_id="CA-HALO",
+                    connector_id=1,
+                    total_consumption_kwh=1.0,
+                    status="Connected",
+                    measurements=None,
+                )
+            ],
+        )
+        _, conn_de = build_state_payloads(
+            cp=cp,
+            cp_status=capi_status,
+            cp_settings=None,
+            connector_settings_map={},
+            override_map={},
+            schedules=[],
+            price_kwh=30.0,
+            lang="de",
+        )
+        self.assertEqual(conn_de[1]["status"], "Verbunden")
+        self.assertEqual(conn_de[1]["raw_status"], "Connected")
+        self.assertEqual(conn_de[1]["is_connected"], "ON")
+
+        # poll_and_publish_once respects configured language ("sv")
+        cfg = ChargeAmpsCfgParser(self.cfg_file)
+        key = flask_app.get_or_create_encryption_key(self.env_file)
+        cfg.save_connection_config("ev@example.com", "pw", "api-1234", "https://eapi.charge.space", key=key)
+        cfg.save_language("sv")
+        api_inst = MagicMock()
+        api_inst.__aenter__ = AsyncMock(return_value=api_inst)
+        api_inst.__aexit__ = AsyncMock(return_value=None)
+        api_inst.get_chargepoints = AsyncMock(return_value=[cp])
+        api_inst.get_chargepoint_status = AsyncMock(return_value=capi_status)
+        api_inst.get_chargepoint_settings = AsyncMock(return_value=None)
+        api_inst.get_chargepoint_connector_settings = AsyncMock(return_value=None)
+        api_inst.get_chargepoint_override_statuses = AsyncMock(return_value=[])
+        api_inst.get_chargepoint_schedules = AsyncMock(return_value=[])
+        api_inst.get_chargingsessions = AsyncMock(return_value=[])
+
+        bridge = ChargeAmpsMqttBridge(
+            flask_app._get_cfg,
+            flask_app.get_or_create_encryption_key,
+            flask_app._get_telemetry_store,
+            MagicMock(return_value=api_inst),
+        )
+        pub_log: list[tuple[str, str, bool]] = []
+        asyncio.run(bridge.poll_and_publish_once(mqtt_publish_fn=lambda t, p, r=False: pub_log.append((t, p, r))))
+        c1_payload = json.loads(next(p for t, p, _ in pub_log if t == "chargeamps/ca-halo/connector/1/state"))
+        self.assertEqual(c1_payload["status"], "Ansluten")
+        self.assertEqual(c1_payload["raw_status"], "Connected")
+
+        # POST /api/config/language as admin wakes MQTT bridge immediately
+        with patch.object(flask_app.mqtt_bridge, "trigger_sync") as mock_wake:
+            r_lang = self.client.post("/api/config/language", json={"language": "en"})
+            self.assertEqual(r_lang.status_code, 200)
+            mock_wake.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ from chargeampsdata import (
     ChargePointSettings,
     StartAuth,
 )
+from utils.i18n import DEFAULT_LANGUAGE, normalize_language, translate_connector_status
 from utils.logging_setup import get_logger
 from utils.utils import get_app_timezone, resolve_price_for_date, to_local_naive
 
@@ -39,6 +40,7 @@ DIMMER_TO_BRIGHTNESS = {"Off": 0, "Low": 1, "Medium": 2, "High": 3}
 BRIGHTNESS_TO_DIMMER = {0: "Off", 1: "Low", 2: "Medium", 3: "High"}
 CONNECTOR_MODES = ("Off", "On", "Schedule")
 CONNECTED_STATES = frozenset({
+    "connected",
     "preparing",
     "charging",
     "suspendedev",
@@ -330,7 +332,12 @@ def build_discovery_messages(
         c_settings = c_settings_map.get(cid)
 
         p = _base_cfg(f"{c_prefix}_status", f"{c_label} Status", c_state_topic)
-        p.update({"value_template": "{{ value_json.status }}", "icon": "mdi:ev-station"})
+        p.update({
+            "value_template": "{{ value_json.status }}",
+            "json_attributes_topic": c_state_topic,
+            "json_attributes_template": "{{ {'raw_status': value_json.raw_status} | tojson }}",
+            "icon": "mdi:ev-station",
+        })
         _add("sensor", f"{c_prefix}_status", p)
 
         p = _base_cfg(f"{c_prefix}_charging", f"{c_label} Charging", c_state_topic)
@@ -652,8 +659,10 @@ def build_state_payloads(
     cloud_sessions: list[Any] | None = None,
     rfid_aliases: dict[str, str] | None = None,
     previous_connector_states: dict[int, dict[str, Any]] | None = None,
+    lang: str | None = None,
 ) -> tuple[dict[str, Any], dict[int, dict[str, Any]]]:
     """Build retained JSON state dictionaries for a station and each connector."""
+    lang_code = normalize_language(lang or DEFAULT_LANGUAGE)
     c_settings_map = connector_settings_map or {}
     ovr_map = override_map or {}
     prev_map = previous_connector_states or {}
@@ -710,8 +719,11 @@ def build_state_payloads(
             power_kw = round(meas_watts / 1000.0, 2)
         total_power_kw += power_kw
 
-        conn_status_str = str(getattr(cs, "status", None) or "Unknown") if cs else "Unknown"
-        status_norm = conn_status_str.strip().lower()
+        conn_status_raw = str(getattr(cs, "status", None) or "Unknown").strip() if cs else "Unknown"
+        if not conn_status_raw:
+            conn_status_raw = "Unknown"
+        status_norm = conn_status_raw.lower()
+        conn_status_localized = translate_connector_status(conn_status_raw, lang_code)
         is_charging = status_norm == "charging" or power_kw > 0.05
         is_connected = status_norm in CONNECTED_STATES or power_kw > 0.05
 
@@ -806,7 +818,8 @@ def build_state_payloads(
         inst_cur_raw = getattr(c_set, "installation_current", None) if c_set else None
 
         connector_states[cid] = {
-            "status": conn_status_str,
+            "status": conn_status_localized,
+            "raw_status": conn_status_raw,
             "is_charging": "ON" if is_charging else "OFF",
             "is_connected": "ON" if is_connected else "OFF",
             "schedule_overridden": "ON" if ovr_map.get(cid, False) else "OFF",
@@ -1378,6 +1391,7 @@ class ChargeAmpsMqttBridge:
         price_kwh = cfg.get_effective_price_kwh()
         price_history = cfg.get_price_history()
         rfid_aliases = cfg.get_rfid_aliases()
+        lang_code = normalize_language(cfg.get_language() or DEFAULT_LANGUAGE)
         telemetry_store = self._telemetry_store_getter() if self._telemetry_store_getter else None
 
         publish_discovery = force_discovery or not self._discovery_published
@@ -1537,6 +1551,7 @@ class ChargeAmpsMqttBridge:
                             cloud_sessions=cloud_sessions,
                             rfid_aliases=rfid_aliases,
                             previous_connector_states=prev_conn_states,
+                            lang=lang_code,
                         )
                         rfid_entries, rfid_states = build_rfid_month_payloads(
                             cloud_sessions=cloud_sessions,

@@ -1397,6 +1397,7 @@ def api_save_language():
     session["ui_lang"] = raw_lang
     if getattr(g, "current_user", None) and g.current_user.get("role") == "admin":
         _get_cfg().save_language(raw_lang)
+        mqtt_bridge.trigger_sync()
         log.info("Language preference saved: %s", raw_lang)
     return jsonify({"ok": True, "language": raw_lang})
 

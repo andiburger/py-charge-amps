@@ -327,6 +327,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "ok_price_history_deleted": "Tarifeintrag gelöscht.",
         "err_invalid_price_date": "Bitte ein gültiges Datum (YYYY-MM-DD) angeben.",
         "col_cost_historic": "Kosten (Tarifhistorie)",
+        "conn_status_available": "Verfügbar",
+        "conn_status_preparing": "Vorbereitung",
+        "conn_status_charging": "Lädt",
+        "conn_status_suspendedevse": "Pausiert (Wallbox)",
+        "conn_status_suspendedev": "Pausiert (Fahrzeug)",
+        "conn_status_finishing": "Wird beendet",
+        "conn_status_reserved": "Reserviert",
+        "conn_status_unavailable": "Nicht verfügbar",
+        "conn_status_faulted": "Störung",
+        "conn_status_connected": "Verbunden",
+        "conn_status_disconnected": "Getrennt",
+        "conn_status_unknown": "Unbekannt",
     },
     "en": {
         # App & Header
@@ -651,6 +663,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "ok_price_history_deleted": "Tariff entry deleted.",
         "err_invalid_price_date": "Please enter a valid date (YYYY-MM-DD).",
         "col_cost_historic": "Cost (Tariff history)",
+        "conn_status_available": "Available",
+        "conn_status_preparing": "Preparing",
+        "conn_status_charging": "Charging",
+        "conn_status_suspendedevse": "Suspended (EVSE)",
+        "conn_status_suspendedev": "Suspended (EV)",
+        "conn_status_finishing": "Finishing",
+        "conn_status_reserved": "Reserved",
+        "conn_status_unavailable": "Unavailable",
+        "conn_status_faulted": "Faulted",
+        "conn_status_connected": "Connected",
+        "conn_status_disconnected": "Disconnected",
+        "conn_status_unknown": "Unknown",
     },
     "sv": {
         # App & Header
@@ -975,6 +999,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "ok_price_history_deleted": "Tariffpost raderad.",
         "err_invalid_price_date": "Ange ett giltigt datum (YYYY-MM-DD).",
         "col_cost_historic": "Kostnad (Tariffhistorik)",
+        "conn_status_available": "Tillgänglig",
+        "conn_status_preparing": "Förbereder",
+        "conn_status_charging": "Laddar",
+        "conn_status_suspendedevse": "Pausad (Laddbox)",
+        "conn_status_suspendedev": "Pausad (Fordon)",
+        "conn_status_finishing": "Avslutar",
+        "conn_status_reserved": "Reserverad",
+        "conn_status_unavailable": "Otillgänglig",
+        "conn_status_faulted": "Fel",
+        "conn_status_connected": "Ansluten",
+        "conn_status_disconnected": "Frånkopplad",
+        "conn_status_unknown": "Okänd",
     },
 }
 
@@ -1000,3 +1036,13 @@ def translate(key: str, lang: str | None = None, **kwargs) -> str:
         except (KeyError, ValueError):
             return template
     return template
+
+
+def translate_connector_status(raw_status: str | None, lang: str | None = None) -> str:
+    """Translate a Charge Amps OCPP 1.6 / CAPI connector status into `lang`, preserving unknown values."""
+    raw = str(raw_status or "").strip() or "Unknown"
+    norm = raw.lower().replace(" ", "").replace("_", "").replace("-", "")
+    key = f"conn_status_{norm}"
+    if key in TRANSLATIONS[DEFAULT_LANGUAGE]:
+        return translate(key, lang)
+    return raw
