@@ -4583,6 +4583,270 @@ class TestTariffHistoryAndRfidMqttSensors(unittest.TestCase):
         for m_name in forbidden_methods:
             getattr(api_inst, m_name).assert_not_awaited()
 
+    def test_organisations_opt_in_isolation_api_and_admin_management(self):
+        cfg = ChargeAmpsCfgParser(self.cfg_file)
+        key = flask_app.get_or_create_encryption_key(self.env_file)
+        cfg.save_connection_config("fleet@example.com", "pw", "api-1234", "https://eapi.charge.space", key=key)
+        cfg.save_price_kwh("30.0")
+
+        # 1. Config persistence & ORG_ENABLED kill switch / env default
+        self.assertEqual(cfg.get_organisations_config(), {"enabled": False, "env_forced_off": False})
+        with patch.dict(os.environ, {"ORG_ENABLED": "true"}):
+            self.assertEqual(cfg.get_organisations_config(), {"enabled": True, "env_forced_off": False})
+        cfg.save_organisations_config(True)
+        self.assertTrue(cfg.get_organisations_config()["enabled"])
+        with patch.dict(os.environ, {"ORG_ENABLED": "false"}):
+            self.assertEqual(cfg.get_organisations_config(), {"enabled": False, "env_forced_off": True})
+        cfg.save_organisations_config(False)
+        self.assertFalse(cfg.get_organisations_config()["enabled"])
+
+        # Prepare mocked Client with both private and org responses
+        org_cp = ChargePoint(
+            id="CP-ORG-1",
+            name="Depot 1",
+            password="p",
+            type="Aura",
+            is_loadbalanced=True,
+            firmware_version="2.0",
+            hardware_version="1.0",
+            connectors=[ChargePointConnector("CP-ORG-1", 1, "Charger"), ChargePointConnector("CP-ORG-1", 2, "Charger")],
+        )
+        org_status = ChargePointStatus(
+            id="CP-ORG-1",
+            status="Online",
+            connector_statuses=[
+                ChargePointConnectorStatus(
+                    charge_point_id="CP-ORG-1",
+                    connector_id=1,
+                    total_consumption_kwh=12.0,
+                    status="Charging",
+                    measurements=[ChargePointMeasurement("L1", 16.0, 230.0)],
+                    start_time=datetime(2025, 6, 10, 10, 0, tzinfo=timezone.utc),
+                )
+            ],
+        )
+        org_sess = ChargingSession(
+            id=501,
+            charge_point_id="CP-ORG-1",
+            connector_id=1,
+            user_id="usr-1",
+            rfid="AABBCCDD",
+            rfidDec="123",
+            rfidDecReverse="321",
+            organisationId="org-1",
+            session_type="ThreePhase",
+            total_consumption_kwh=20.0,
+            externalTransactionId=None,
+            externalId=None,
+            start_time=datetime(2025, 6, 10, 10, 0, tzinfo=timezone.utc),
+            end_time=datetime(2025, 6, 10, 12, 0, tzinfo=timezone.utc),
+        )
+        priv_cp = ChargePoint(
+            id="CP-PRIV",
+            name="Home",
+            password="p",
+            type="Halo",
+            is_loadbalanced=False,
+            firmware_version="1.0",
+            hardware_version="1.0",
+            connectors=[ChargePointConnector("CP-PRIV", 1, "Charger")],
+        )
+        org_user = ChargeAmpsUser(
+            id="usr-1",
+            firstName="Eve",
+            lastName="Fleet",
+            email="eve@example.com",
+            mobile="+49123",
+            rfidTags=[RFIDTag(True, "AABBCCDD", "1", "1")],
+            userStatus="Valid",
+        )
+        org_rfid = RFIDTag(True, "AABBCCDD", "123", "321")
+        org_partner = ChargePointPartner(7, "Partner AG", "Fleet partner", "p@example.com", "+49999")
+
+        mock_api = MagicMock()
+        mock_api.__aenter__ = AsyncMock(return_value=mock_api)
+        mock_api.__aexit__ = AsyncMock(return_value=None)
+        mock_api.get_chargepoints = AsyncMock(return_value=[priv_cp])
+        mock_api.get_chargepoint_status = AsyncMock(return_value=ChargePointStatus("CP-PRIV", "Online", []))
+        mock_api.get_registered_rfid_tags = AsyncMock(return_value=[])
+        mock_api.get_chargingsessions = AsyncMock(return_value=[])
+        mock_api.get_organisations = AsyncMock(return_value=[Organisation("org-1", "Acme Fleet", "Test fleet")])
+        mock_api.get_organisation = AsyncMock(return_value=Organisation("org-1", "Acme Fleet", "Test fleet"))
+        mock_api.get_organisation_chargepoints = AsyncMock(return_value=[org_cp])
+        mock_api.get_organisation_chargepoint_statuses = AsyncMock(return_value=[org_status])
+        mock_api.get_organisation_chargingsessions = AsyncMock(return_value=[org_sess])
+        mock_api.get_organisation_users = AsyncMock(return_value=[org_user])
+        mock_api.get_organisation_rfids = AsyncMock(return_value=[org_rfid])
+        mock_api.get_organisation_partner = AsyncMock(return_value=org_partner)
+        mock_api.create_organisation_rfid = AsyncMock(return_value=RFIDTag(True, "04A1B2C3", "111", "222"))
+        mock_api.revoke_organisation_rfid = AsyncMock(return_value=None)
+        mock_api.create_organisation_user = AsyncMock(return_value=org_user)
+
+        with patch.object(flask_app, "Client", MagicMock(return_value=mock_api)):
+            # 2. Private wallbox isolation while Organisations mode is OFF (default)
+            r_home = self.client.get("/")
+            self.assertEqual(r_home.status_code, 200)
+            self.assertIn(b'"enabled": false', r_home.data)
+            self.assertEqual(self.client.get("/api/organisations").status_code, 403)
+            self.assertEqual(self.client.get("/api/metadata?organisation_id=org-1").status_code, 403)
+            self.assertEqual(self.client.get("/api/status?organisation_id=org-1").status_code, 403)
+            self.assertEqual(
+                self.client.post("/api/sessions", json={"organisation_id": "org-1", "start_date": "2025-06-01", "end_date": "2025-06-30"}).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.post("/api/export", json={"organisation_id": "org-1", "start_date": "2025-06-01", "end_date": "2025-06-30"}).status_code,
+                403,
+            )
+            self.assertEqual(self.client.get("/api/organisations/org-1/overview").status_code, 403)
+            self.assertEqual(self.client.post("/api/organisations/org-1/rfids", json={"rfid": "04A1B2C3"}).status_code, 403)
+            self.assertEqual(self.client.put("/api/organisations/org-1/rfids/AABBCCDD/revoke").status_code, 403)
+            self.assertEqual(
+                self.client.post("/api/organisations/org-1/users", json={"first_name": "A", "last_name": "B", "email": "a@b.de"}).status_code,
+                403,
+            )
+            mock_api.get_organisations.assert_not_awaited()
+            mock_api.get_organisation_chargepoints.assert_not_awaited()
+
+            # Private endpoints keep working untouched
+            self.assertEqual(self.client.get("/api/metadata").status_code, 200)
+            self.assertEqual(self.client.get("/api/status").status_code, 200)
+
+            # 3. Admin enables Organisations mode
+            self.assertEqual(self.client.get("/api/config/organisations").get_json()["organisations"]["enabled"], False)
+            r_enable = self.client.post("/api/config/organisations", json={"enabled": True})
+            self.assertEqual(r_enable.status_code, 200)
+            self.assertTrue(r_enable.get_json()["organisations"]["enabled"])
+
+            # Invalid org ID rejected cleanly
+            self.assertEqual(self.client.get("/api/metadata?organisation_id=bad!id").status_code, 400)
+            self.assertEqual(self.client.get("/api/status?organisation_id=bad!id").status_code, 400)
+            self.assertEqual(
+                self.client.post("/api/sessions", json={"organisation_id": "bad!id", "start_date": "2025-06-01", "end_date": "2025-06-30"}).status_code,
+                400,
+            )
+
+            # List organisations, metadata, live status
+            r_orgs = self.client.get("/api/organisations")
+            self.assertEqual(r_orgs.status_code, 200)
+            self.assertEqual(r_orgs.get_json()["organisations"][0]["name"], "Acme Fleet")
+
+            r_meta = self.client.get("/api/metadata?organisation_id=org-1")
+            self.assertEqual(r_meta.status_code, 200)
+            self.assertEqual(r_meta.get_json()["chargepoints"][0]["id"], "CP-ORG-1")
+            self.assertEqual(r_meta.get_json()["tags"], ["AABBCCDD"])
+
+            r_st = self.client.get("/api/status?organisation_id=org-1")
+            self.assertEqual(r_st.status_code, 200)
+            self.assertEqual(r_st.get_json()["stations"][0]["status"], "Online")
+            self.assertGreater(r_st.get_json()["stations"][0]["total_power_kw"], 3.0)
+
+            # Sessions & Exports: fleet-wide + station/connector filtered
+            r_sess = self.client.post(
+                "/api/sessions",
+                json={
+                    "organisation_id": "org-1",
+                    "charge_point_id": "all",
+                    "start_date": "2025-06-01",
+                    "end_date": "2025-06-30",
+                    "rfid": "AABBCCDD",
+                },
+            )
+            self.assertEqual(r_sess.status_code, 200)
+            self.assertEqual(r_sess.get_json()["count"], 1)
+
+            r_sess_filt = self.client.post(
+                "/api/sessions",
+                json={
+                    "organisation_id": "org-1",
+                    "charge_point_id": "CP-ORG-1",
+                    "connector_id": "1",
+                    "start_date": "2025-06-01",
+                    "end_date": "2025-06-30",
+                },
+            )
+            self.assertEqual(r_sess_filt.status_code, 200)
+            self.assertEqual(r_sess_filt.get_json()["count"], 1)
+            self.assertEqual(
+                self.client.post(
+                    "/api/sessions",
+                    json={"organisation_id": "org-1", "connector_id": "bad", "start_date": "2025-06-01", "end_date": "2025-06-30"},
+                ).status_code,
+                400,
+            )
+
+            for exp_path in ("/api/export", "/api/export/pdf", "/api/export/csv"):
+                r_exp = self.client.post(
+                    exp_path,
+                    json={
+                        "organisation_id": "org-1",
+                        "charge_point_id": "all",
+                        "start_date": "2025-06-01",
+                        "end_date": "2025-06-30",
+                        "price_kwh": "30",
+                    },
+                )
+                self.assertEqual(r_exp.status_code, 200, exp_path)
+
+            # Admin overview, RFID create/revoke, User create + validation
+            r_ov = self.client.get("/api/organisations/org-1/overview")
+            self.assertEqual(r_ov.status_code, 200)
+            ov_data = r_ov.get_json()
+            self.assertEqual(ov_data["counts"]["stations"], 1)
+            self.assertEqual(ov_data["counts"]["online"], 1)
+            self.assertEqual(ov_data["counts"]["users"], 1)
+            self.assertEqual(ov_data["counts"]["active_rfids"], 1)
+            self.assertEqual(ov_data["partner"]["name"], "Partner AG")
+
+            # RFID validation & create
+            self.assertEqual(self.client.post("/api/organisations/org-1/rfids", json={"rfid": "bad!!"}).status_code, 400)
+            self.assertEqual(
+                self.client.post("/api/organisations/org-1/rfids", json={"rfid": "04A1B2C3", "rfid_format": "Octal"}).status_code,
+                400,
+            )
+            r_rfid = self.client.post(
+                "/api/organisations/org-1/rfids",
+                json={"rfid": "04a1b2c3", "rfid_format": "Hex"},
+            )
+            self.assertEqual(r_rfid.status_code, 201)
+            sent_tag = mock_api.create_organisation_rfid.call_args.args[1]
+            self.assertEqual(sent_tag.rfid, "04A1B2C3")
+            self.assertEqual(sent_tag.rfid_length, 4)
+
+            # RFID revoke validation & success
+            self.assertEqual(self.client.put("/api/organisations/org-1/rfids/bad!/revoke").status_code, 400)
+            r_rev = self.client.put("/api/organisations/org-1/rfids/AABBCCDD/revoke")
+            self.assertEqual(r_rev.status_code, 200)
+            mock_api.revoke_organisation_rfid.assert_awaited_once_with("org-1", "AABBCCDD")
+
+            # User validation & create
+            self.assertEqual(
+                self.client.post("/api/organisations/org-1/users", json={"first_name": "A"}).status_code,
+                400,
+            )
+            r_usr = self.client.post(
+                "/api/organisations/org-1/users",
+                json={"first_name": "Max", "last_name": "Fleet", "email": "max@example.com", "mobile": "+49111"},
+            )
+            self.assertEqual(r_usr.status_code, 201)
+            mock_api.create_organisation_user.assert_awaited_once()
+
+            # 4. Standard `user` role can list/query orgs when enabled, cannot toggle config or mutate orgs
+            store = flask_app._get_user_store()
+            store.create_user("viewer", "ViewerPass123!", role="user")
+            self.client.post("/api/auth/logout")
+            r_login = self.client.post("/api/auth/login", json={"username": "viewer", "password": "ViewerPass123!"})
+            self.assertEqual(r_login.status_code, 200)
+            self.assertEqual(self.client.get("/api/organisations").status_code, 200)
+            self.assertEqual(self.client.post("/api/config/organisations", json={"enabled": False}).status_code, 403)
+            self.assertEqual(self.client.get("/api/organisations/org-1/overview").status_code, 403)
+            self.assertEqual(self.client.post("/api/organisations/org-1/rfids", json={"rfid": "04A1B2C3"}).status_code, 403)
+            self.assertEqual(self.client.put("/api/organisations/org-1/rfids/AABBCCDD/revoke").status_code, 403)
+            self.assertEqual(
+                self.client.post("/api/organisations/org-1/users", json={"first_name": "A", "last_name": "B", "email": "a@b.de"}).status_code,
+                403,
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

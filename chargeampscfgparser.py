@@ -586,3 +586,25 @@ class ChargeAmpsCfgParser:
 
         self._write()
         return self.get_mqtt_config(enc_key)
+
+    def get_organisations_config(self) -> dict:
+        """Return opt-in Enterprise Organisations configuration (disabled by default)."""
+        env_raw = (os.getenv("ORG_ENABLED") or "").strip().lower()
+        if env_raw in ("0", "false", "no"):
+            return {"enabled": False, "env_forced_off": True}
+
+        sec = dict(self.__config.items("ORGANISATIONS")) if self.__config.has_section("ORGANISATIONS") else {}
+        if "enabled" in sec and sec["enabled"].strip() not in ("", "None"):
+            enabled = sec["enabled"].strip().lower() in ("1", "true", "yes")
+        else:
+            enabled = env_raw in ("1", "true", "yes")
+        return {"enabled": bool(enabled), "env_forced_off": False}
+
+    def save_organisations_config(self, enabled: bool) -> dict:
+        """Persist opt-in Enterprise Organisations toggle atomically."""
+        self._ensure_sections()
+        if not self.__config.has_section("ORGANISATIONS"):
+            self.__config.add_section("ORGANISATIONS")
+        self.__config.set("ORGANISATIONS", "enabled", "true" if enabled else "false")
+        self._write()
+        return self.get_organisations_config()

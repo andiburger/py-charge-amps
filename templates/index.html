@@ -1621,6 +1621,15 @@
           </div>
         </div>
 
+        <div class="field" id="orgRow" style="display: none;">
+          <div class="label-row" style="margin-bottom:0.3rem;">
+            <label for="orgSelect" data-i18n="label_scope">{{ t['label_scope'] }}</label>
+          </div>
+          <select id="orgSelect" onchange="onOrganisationScopeChange()">
+            <option value="">{{ t['scope_private'] }}</option>
+          </select>
+        </div>
+
         <div class="date-grid field" id="cpRow" style="display: none;">
           <div>
             <div class="label-row" style="margin-bottom:0.3rem;">
@@ -1756,6 +1765,9 @@
           </button>
           <button type="button" id="connTabMqttBtn" class="seg-btn" style="flex:1;" data-i18n="tab_conn_mqtt" onclick="switchConnTab('mqtt')">
             {{ t['tab_conn_mqtt'] }}
+          </button>
+          <button type="button" id="connTabOrgBtn" class="seg-btn" style="flex:1;" data-i18n="tab_conn_org" onclick="switchConnTab('org')">
+            {{ t['tab_conn_org'] }}
           </button>
         </div>
       </div>
@@ -1979,6 +1991,120 @@
               </button>
             </div>
           </form>
+        </div>
+
+        <!-- Tab 3: Enterprise Organisations (Opt-in) -->
+        <div id="connPaneOrg" style="display: none;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.25rem;">
+            <h3 style="margin:0; font-size:0.95rem;" data-i18n="org_heading">{{ t['org_heading'] }}</h3>
+            <span id="orgStatusBadge" class="hint-badge {{ 'saved' if organisations.enabled else '' }}">
+              {{ t['org_status_active'] if organisations.enabled else t['org_status_off'] }}
+            </span>
+          </div>
+          <p style="margin:0 0 0.85rem; font-size:0.8rem; color:var(--text-muted);" data-i18n="org_desc">{{ t['org_desc'] }}</p>
+
+          <form id="orgConfigForm" onsubmit="saveOrgSettings(event)">
+            <label class="item-row" style="cursor:pointer; margin-bottom:0.75rem;">
+              <span data-i18n="org_toggle_label" style="font-weight:600;">{{ t['org_toggle_label'] }}</span>
+              <input
+                type="checkbox"
+                id="orgEnabledCheckbox"
+                style="width:20px; height:20px; min-height:20px; accent-color:var(--primary); cursor:pointer;"
+                {{ 'checked' if organisations.enabled else '' }}
+                {{ 'disabled' if organisations.env_forced_off else '' }}
+              >
+            </label>
+            <div style="display:flex; gap:0.6rem; justify-content:flex-end; flex-wrap:wrap;">
+              <button type="submit" id="saveOrgBtn" class="btn btn-primary btn-sm" data-i18n="btn_save_org" {{ 'disabled' if organisations.env_forced_off else '' }}>
+                {{ t['btn_save_org'] }}
+              </button>
+            </div>
+          </form>
+
+          <div id="orgManageSection" style="display: none; margin-top: 1rem; padding-top: 0.9rem; border-top: 1px solid var(--border);">
+            <div class="field" style="margin-bottom:0.75rem;">
+              <div class="label-row">
+                <label for="orgAdminSelect" data-i18n="org_select_label">{{ t['org_select_label'] }}</label>
+                <button type="button" id="orgRefreshBtn" class="chip" style="padding:0.12rem 0.5rem; font-size:0.73rem;" data-i18n="btn_load_orgs" onclick="loadOrganisations(false, true)">
+                  {{ t['btn_load_orgs'] }}
+                </button>
+              </div>
+              <select id="orgAdminSelect" onchange="onOrgAdminSelectChange()"></select>
+            </div>
+
+            <div id="orgEmptyListNote" class="info-note" style="display:none; margin-top:0;" data-i18n="org_empty_list">
+              {{ t['org_empty_list'] }}
+            </div>
+
+            <div id="orgDetailsWrap" style="display:none;">
+              <div class="kpi-grid" style="grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)); gap:0.5rem; margin-bottom:0.75rem;">
+                <div class="kpi-box" style="padding:0.55rem 0.65rem;">
+                  <div class="kpi-label" data-i18n="org_kpi_stations">{{ t['org_kpi_stations'] }}</div>
+                  <div class="kpi-value" id="orgKpiStations" style="font-size:1.05rem;">–</div>
+                </div>
+                <div class="kpi-box" style="padding:0.55rem 0.65rem;">
+                  <div class="kpi-label" data-i18n="org_kpi_online">{{ t['org_kpi_online'] }}</div>
+                  <div class="kpi-value" id="orgKpiOnline" style="font-size:1.05rem;">–</div>
+                </div>
+                <div class="kpi-box" style="padding:0.55rem 0.65rem;">
+                  <div class="kpi-label" data-i18n="org_kpi_users">{{ t['org_kpi_users'] }}</div>
+                  <div class="kpi-value" id="orgKpiUsers" style="font-size:1.05rem;">–</div>
+                </div>
+                <div class="kpi-box" style="padding:0.55rem 0.65rem;">
+                  <div class="kpi-label" data-i18n="org_kpi_rfids">{{ t['org_kpi_rfids'] }}</div>
+                  <div class="kpi-value" id="orgKpiRfids" style="font-size:1.05rem;">–</div>
+                </div>
+              </div>
+
+              <div id="orgPartnerInfo" class="info-note" style="display:none; margin-top:0; margin-bottom:0.75rem;"></div>
+
+              <div class="seg-control" style="width:100%; margin-bottom:0.75rem;">
+                <button type="button" id="orgSubTabRfidsBtn" class="seg-btn active" style="flex:1;" data-i18n="org_subtab_rfids" onclick="switchOrgSubTab('rfids')">
+                  {{ t['org_subtab_rfids'] }}
+                </button>
+                <button type="button" id="orgSubTabUsersBtn" class="seg-btn" style="flex:1;" data-i18n="org_subtab_users" onclick="switchOrgSubTab('users')">
+                  {{ t['org_subtab_users'] }}
+                </button>
+                <button type="button" id="orgSubTabStationsBtn" class="seg-btn" style="flex:1;" data-i18n="org_subtab_stations" onclick="switchOrgSubTab('stations')">
+                  {{ t['org_subtab_stations'] }}
+                </button>
+              </div>
+
+              <div id="orgSubPaneRfids">
+                <form onsubmit="createOrgRfid(event)" style="display:flex; gap:0.45rem; flex-wrap:wrap; margin-bottom:0.75rem;">
+                  <input type="text" id="orgNewRfidInput" style="flex:1; min-width:130px; padding:0.4rem 0.55rem; font-size:0.82rem;" data-i18n-placeholder="org_rfid_input_placeholder" placeholder="{{ t['org_rfid_input_placeholder'] }}" required>
+                  <select id="orgNewRfidFormatSelect" style="width:110px; padding:0.4rem 0.5rem; font-size:0.82rem;" aria-label="RFID format">
+                    <option value="Hex">Hex</option>
+                    <option value="Dec">Dec</option>
+                    <option value="ReverseDec">ReverseDec</option>
+                  </select>
+                  <button type="submit" id="orgAddRfidBtn" class="btn btn-soft btn-sm" data-i18n="btn_org_add_rfid">{{ t['btn_org_add_rfid'] }}</button>
+                </form>
+                <div id="orgRfidsList" style="display:flex; flex-direction:column; gap:0.4rem;"></div>
+              </div>
+
+              <div id="orgSubPaneUsers" style="display:none;">
+                <form onsubmit="createOrgUser(event)" style="display:flex; flex-direction:column; gap:0.45rem; margin-bottom:0.75rem;">
+                  <div class="date-grid" style="gap:0.45rem;">
+                    <input type="text" id="orgNewUserFirst" style="padding:0.4rem 0.55rem; font-size:0.82rem;" data-i18n-placeholder="org_user_first_name" placeholder="{{ t['org_user_first_name'] }}" required>
+                    <input type="text" id="orgNewUserLast" style="padding:0.4rem 0.55rem; font-size:0.82rem;" data-i18n-placeholder="org_user_last_name" placeholder="{{ t['org_user_last_name'] }}" required>
+                  </div>
+                  <div class="date-grid" style="gap:0.45rem;">
+                    <input type="email" id="orgNewUserEmail" style="padding:0.4rem 0.55rem; font-size:0.82rem;" data-i18n-placeholder="org_user_email" placeholder="{{ t['org_user_email'] }}" required>
+                    <input type="text" id="orgNewUserMobile" style="padding:0.4rem 0.55rem; font-size:0.82rem;" data-i18n-placeholder="org_user_mobile" placeholder="{{ t['org_user_mobile'] }}">
+                  </div>
+                  <div style="display:flex; justify-content:flex-end;">
+                    <button type="submit" id="orgAddUserBtn" class="btn btn-soft btn-sm" data-i18n="btn_org_add_user">{{ t['btn_org_add_user'] }}</button>
+                  </div>
+                </form>
+                <div id="orgUsersList" style="display:flex; flex-direction:column; gap:0.4rem;"></div>
+              </div>
+
+              <div id="orgSubPaneStations" style="display:none;">
+                <div id="orgStationsList" style="display:flex; flex-direction:column; gap:0.4rem;"></div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -2305,6 +2431,12 @@
       email: {{ connection.email | tojson }},
       oidc: {{ oidc | tojson }},
       mqtt: {{ mqtt | tojson }},
+      organisations: {{ organisations | tojson }},
+      organisationsList: [],
+      selectedOrgId: "",
+      orgAdminSelectedId: "",
+      orgOverview: null,
+      orgSubTab: "rfids",
       rfidAliases: {{ rfid_aliases | tojson }},
       currentUser: {{ current_user | tojson }},
       adminUsers: [],
@@ -2412,6 +2544,8 @@
       renderSecretButtons();
       renderOidcState();
       renderMqttState();
+      renderOrgScopeSelector();
+      renderOrgState();
       renderWallboxStatus();
       renderPasskeysList();
       if (state.adminUsers.length) renderAdminUsersList();
@@ -2706,7 +2840,10 @@
       btn.disabled = true;
       btn.textContent = tr("btn_loading");
       try {
-        const res = await fetch("/api/metadata", {
+        const metaUrl = state.selectedOrgId
+          ? `/api/metadata?organisation_id=${encodeURIComponent(state.selectedOrgId)}`
+          : "/api/metadata";
+        const res = await fetch(metaUrl, {
           method: "POST",
           headers: apiHeaders(false),
         });
@@ -2744,6 +2881,12 @@
       }
       row.style.display = "grid";
       cpSelect.innerHTML = "";
+      if (state.selectedOrgId) {
+        const allCpOpt = document.createElement("option");
+        allCpOpt.value = "all";
+        allCpOpt.textContent = tr("all_org_chargepoints");
+        cpSelect.appendChild(allCpOpt);
+      }
       state.chargepoints.forEach(cp => {
         const opt = document.createElement("option");
         opt.value = cp.id;
@@ -2765,7 +2908,7 @@
       allOpt.textContent = tr("all_connectors");
       connSelect.appendChild(allOpt);
 
-      const connectors = (cp && cp.connectors && cp.connectors.length) ? cp.connectors : [1];
+      const connectors = cpId === "all" ? [] : ((cp && cp.connectors && cp.connectors.length) ? cp.connectors : [1]);
       connectors.forEach(cid => {
         const opt = document.createElement("option");
         opt.value = String(cid);
@@ -2799,7 +2942,10 @@
       btn.disabled = true;
       btn.classList.add("spinning");
       try {
-        const res = await fetch("/api/status", { headers: apiHeaders(false) });
+        const statusUrl = state.selectedOrgId
+          ? `/api/status?organisation_id=${encodeURIComponent(state.selectedOrgId)}`
+          : "/api/status";
+        const res = await fetch(statusUrl, { headers: apiHeaders(false) });
         const data = await res.json();
         if (res.ok && data.ok) {
           state.wallboxStations = data.stations || [];
@@ -2974,6 +3120,7 @@
         start_date: document.getElementById("startDate").value,
         end_date: document.getElementById("endDate").value,
         rfid: document.getElementById("rfidInput").value.trim(),
+        organisation_id: state.selectedOrgId || null,
         charge_point_id: document.getElementById("cpSelect").value || null,
         connector_id: document.getElementById("connectorSelect").value || "all",
         price_kwh: document.getElementById("priceInput").value.trim(),
@@ -3390,18 +3537,377 @@
       document.getElementById("connAlert").className = "alert";
       const apiPane = document.getElementById("connPaneApi");
       const mqttPane = document.getElementById("connPaneMqtt");
+      const orgPane = document.getElementById("connPaneOrg");
       if (apiPane) apiPane.style.display = tab === "api" ? "block" : "none";
       if (mqttPane) mqttPane.style.display = tab === "mqtt" ? "block" : "none";
+      if (orgPane) orgPane.style.display = tab === "org" ? "block" : "none";
 
       const apiBtn = document.getElementById("connTabApiBtn");
       const mqttBtn = document.getElementById("connTabMqttBtn");
+      const orgBtn = document.getElementById("connTabOrgBtn");
       if (apiBtn) apiBtn.classList.toggle("active", tab === "api");
       if (mqttBtn) mqttBtn.classList.toggle("active", tab === "mqtt");
+      if (orgBtn) orgBtn.classList.toggle("active", tab === "org");
 
       const bodyEl = document.getElementById("connModalBody");
       if (bodyEl) bodyEl.scrollTop = 0;
 
       if (tab === "mqtt") renderMqttState();
+      if (tab === "org") {
+        renderOrgState();
+        if (state.organisations && state.organisations.enabled && state.isConfigured) {
+          loadOrganisations(true, true);
+        }
+      }
+    }
+
+    /* Enterprise Organisations (strictly opt-in) */
+    function renderOrgScopeSelector() {
+      const row = document.getElementById("orgRow");
+      const sel = document.getElementById("orgSelect");
+      if (!row || !sel) return;
+      const enabled = Boolean(state.organisations && state.organisations.enabled);
+      if (!enabled || !state.organisationsList.length) {
+        row.style.display = "none";
+        if (!enabled) state.selectedOrgId = "";
+        return;
+      }
+      row.style.display = "block";
+      const prev = state.selectedOrgId || "";
+      sel.innerHTML = "";
+      const privOpt = document.createElement("option");
+      privOpt.value = "";
+      privOpt.textContent = tr("scope_private");
+      sel.appendChild(privOpt);
+      state.organisationsList.forEach(org => {
+        const opt = document.createElement("option");
+        opt.value = org.id;
+        opt.textContent = org.name || org.id;
+        sel.appendChild(opt);
+      });
+      sel.value = [...sel.options].some(o => o.value === prev) ? prev : "";
+      state.selectedOrgId = sel.value;
+    }
+
+    function onOrganisationScopeChange() {
+      const sel = document.getElementById("orgSelect");
+      state.selectedOrgId = sel ? (sel.value || "") : "";
+      state.sessions = [];
+      state.hasQueriedSessions = false;
+      loadMetadata(true);
+    }
+
+    function renderOrgState() {
+      const badge = document.getElementById("orgStatusBadge");
+      const cb = document.getElementById("orgEnabledCheckbox");
+      const manageSec = document.getElementById("orgManageSection");
+      const emptyNote = document.getElementById("orgEmptyListNote");
+      const detailsWrap = document.getElementById("orgDetailsWrap");
+      const adminSel = document.getElementById("orgAdminSelect");
+      const enabled = Boolean(state.organisations && state.organisations.enabled);
+      const envOff = Boolean(state.organisations && state.organisations.env_forced_off);
+
+      if (badge) {
+        badge.textContent = enabled ? tr("org_status_active") : tr("org_status_off");
+        badge.classList.toggle("saved", enabled);
+      }
+      if (cb) {
+        cb.checked = enabled;
+        cb.disabled = envOff;
+      }
+      if (manageSec) {
+        manageSec.style.display = (enabled && state.isConfigured) ? "block" : "none";
+      }
+      if (!enabled || !state.isConfigured) return;
+
+      if (adminSel) {
+        adminSel.innerHTML = "";
+        state.organisationsList.forEach(org => {
+          const opt = document.createElement("option");
+          opt.value = org.id;
+          opt.textContent = org.name || org.id;
+          adminSel.appendChild(opt);
+        });
+        if (state.organisationsList.length) {
+          if (!state.organisationsList.some(o => o.id === state.orgAdminSelectedId)) {
+            state.orgAdminSelectedId = state.organisationsList[0].id;
+          }
+          adminSel.value = state.orgAdminSelectedId;
+        }
+      }
+      if (emptyNote) emptyNote.style.display = state.organisationsList.length ? "none" : "block";
+      if (detailsWrap) detailsWrap.style.display = (state.organisationsList.length && state.orgOverview) ? "block" : "none";
+      if (state.orgOverview) renderOrgOverview();
+    }
+
+    async function saveOrgSettings(e) {
+      e.preventDefault();
+      const btn = document.getElementById("saveOrgBtn");
+      const enabled = Boolean(document.getElementById("orgEnabledCheckbox").checked);
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch("/api/config/organisations", {
+          method: "POST",
+          headers: apiHeaders(true),
+          body: JSON.stringify({ enabled }),
+        });
+        const data = await res.json();
+        if (checkSessionExpired(res, data)) return;
+        if (!res.ok || !data.ok) {
+          setModalAlert(data.error || tr("msg_network_error"), "err");
+          return;
+        }
+        state.organisations = data.organisations || { enabled: false, env_forced_off: false };
+        if (!state.organisations.enabled) {
+          state.organisationsList = [];
+          state.selectedOrgId = "";
+          state.orgAdminSelectedId = "";
+          state.orgOverview = null;
+          renderOrgScopeSelector();
+          if (state.isConfigured) loadMetadata(true);
+        } else if (state.isConfigured) {
+          await loadOrganisations(true, true);
+        }
+        renderOrgState();
+        setModalAlert(data.message || tr("ok_org_saved"), "ok");
+      } catch (_) {
+        setModalAlert(tr("msg_network_error"), "err");
+      } finally {
+        if (btn) btn.disabled = Boolean(state.organisations && state.organisations.env_forced_off);
+      }
+    }
+
+    async function loadOrganisations(silent = true, fetchOverview = false) {
+      if (!state.isConfigured || !state.organisations || !state.organisations.enabled) {
+        renderOrgScopeSelector();
+        return;
+      }
+      try {
+        const res = await fetch("/api/organisations", { headers: apiHeaders(false) });
+        const data = await res.json();
+        if (checkSessionExpired(res, data)) return;
+        if (!res.ok || !data.ok) {
+          if (!silent) setModalAlert(data.error || tr("msg_network_error"), "err");
+          return;
+        }
+        state.organisationsList = data.organisations || [];
+        renderOrgScopeSelector();
+        if (state.organisationsList.length && fetchOverview) {
+          if (!state.organisationsList.some(o => o.id === state.orgAdminSelectedId)) {
+            state.orgAdminSelectedId = state.organisationsList[0].id;
+          }
+          await loadOrgOverview(state.orgAdminSelectedId);
+        }
+        renderOrgState();
+      } catch (_) {
+        if (!silent) setModalAlert(tr("msg_network_error"), "err");
+      }
+    }
+
+    async function onOrgAdminSelectChange() {
+      const sel = document.getElementById("orgAdminSelect");
+      if (!sel || !sel.value) return;
+      state.orgAdminSelectedId = sel.value;
+      await loadOrgOverview(state.orgAdminSelectedId);
+    }
+
+    async function loadOrgOverview(orgId) {
+      if (!orgId) return;
+      try {
+        const res = await fetch(`/api/organisations/${encodeURIComponent(orgId)}/overview`, {
+          headers: apiHeaders(false),
+        });
+        const data = await res.json();
+        if (checkSessionExpired(res, data)) return;
+        if (!res.ok || !data.ok) {
+          setModalAlert(data.error || tr("msg_network_error"), "err");
+          return;
+        }
+        state.orgOverview = data;
+        renderOrgState();
+      } catch (_) {
+        setModalAlert(tr("msg_network_error"), "err");
+      }
+    }
+
+    function switchOrgSubTab(subTab) {
+      state.orgSubTab = subTab;
+      ["rfids", "users", "stations"].forEach(k => {
+        const pane = document.getElementById(`orgSubPane${k.charAt(0).toUpperCase() + k.slice(1)}`);
+        const btn = document.getElementById(`orgSubTab${k.charAt(0).toUpperCase() + k.slice(1)}Btn`);
+        if (pane) pane.style.display = k === subTab ? "block" : "none";
+        if (btn) btn.classList.toggle("active", k === subTab);
+      });
+    }
+
+    function renderOrgOverview() {
+      const ov = state.orgOverview;
+      if (!ov) return;
+      const counts = ov.counts || {};
+      const elS = document.getElementById("orgKpiStations");
+      const elO = document.getElementById("orgKpiOnline");
+      const elU = document.getElementById("orgKpiUsers");
+      const elR = document.getElementById("orgKpiRfids");
+      if (elS) elS.textContent = String(counts.stations ?? 0);
+      if (elO) elO.textContent = String(counts.online ?? 0);
+      if (elU) elU.textContent = String(counts.users ?? 0);
+      if (elR) elR.textContent = String(counts.active_rfids ?? 0);
+
+      const pEl = document.getElementById("orgPartnerInfo");
+      if (pEl) {
+        if (ov.partner && ov.partner.name) {
+          const contact = [ov.partner.email, ov.partner.phone].filter(Boolean).join(" · ");
+          pEl.textContent = `${tr("org_partner_label")}: ${ov.partner.name}${contact ? ` (${contact})` : ""}`;
+          pEl.style.display = "block";
+        } else {
+          pEl.style.display = "none";
+        }
+      }
+
+      const rfidWrap = document.getElementById("orgRfidsList");
+      if (rfidWrap) {
+        const rfids = ov.rfids || [];
+        if (!rfids.length) {
+          rfidWrap.innerHTML = `<div style="font-size:0.8rem; color:var(--text-muted);">${escapeHtml(tr("org_rfids_empty"))}</div>`;
+        } else {
+          rfidWrap.innerHTML = rfids.map(r => `
+            <div class="item-row">
+              <div>
+                <span class="rfid-mono">${escapeHtml(r.rfid)}</span>
+                <span class="hint-badge ${r.active ? 'saved' : ''}" style="margin-left:0.35rem;">${escapeHtml(r.active ? tr("org_badge_active") : tr("org_badge_revoked"))}</span>
+              </div>
+              ${r.active ? `<button type="button" class="btn btn-secondary btn-sm" data-rfid="${escapeHtml(r.rfid)}" onclick="revokeOrgRfid(this.dataset.rfid)">${escapeHtml(tr("btn_org_revoke_rfid"))}</button>` : ""}
+            </div>
+          `).join("");
+        }
+      }
+
+      const usersWrap = document.getElementById("orgUsersList");
+      if (usersWrap) {
+        const users = ov.users || [];
+        if (!users.length) {
+          usersWrap.innerHTML = `<div style="font-size:0.8rem; color:var(--text-muted);">${escapeHtml(tr("org_users_empty"))}</div>`;
+        } else {
+          usersWrap.innerHTML = users.map(u => `
+            <div class="item-row">
+              <div>
+                <strong>${escapeHtml([u.first_name, u.last_name].filter(Boolean).join(" ") || u.email || u.id)}</strong>
+                <div style="font-size:0.74rem; color:var(--text-muted);">${escapeHtml(u.email)}</div>
+              </div>
+              <div style="display:flex; gap:0.3rem; align-items:center;">
+                <span class="hint-badge ${u.user_status === 'Valid' ? 'saved' : ''}">${escapeHtml(u.user_status)}</span>
+                ${u.rfid_count > 0 ? `<span class="hint-badge">💳 ${u.rfid_count}</span>` : ""}
+              </div>
+            </div>
+          `).join("");
+        }
+      }
+
+      const stWrap = document.getElementById("orgStationsList");
+      if (stWrap) {
+        const stations = ov.stations || [];
+        if (!stations.length) {
+          stWrap.innerHTML = `<div style="font-size:0.8rem; color:var(--text-muted);">${escapeHtml(tr("org_stations_empty"))}</div>`;
+        } else {
+          stWrap.innerHTML = stations.map(st => `
+            <div class="item-row">
+              <div>
+                <strong>${escapeHtml(st.name)}</strong>
+                <div style="font-size:0.74rem; color:var(--text-muted);">${escapeHtml(st.id)}${st.type ? ` · ${escapeHtml(st.type)}` : ""} · #${st.connectors_count}</div>
+              </div>
+              <span class="hint-badge ${String(st.status || '').toLowerCase() === 'online' ? 'saved' : ''}">${escapeHtml(st.status)}</span>
+            </div>
+          `).join("");
+        }
+      }
+      switchOrgSubTab(state.orgSubTab || "rfids");
+    }
+
+    async function createOrgRfid(e) {
+      e.preventDefault();
+      const orgId = state.orgAdminSelectedId;
+      const rfid = document.getElementById("orgNewRfidInput").value.trim().toUpperCase();
+      const rfid_format = document.getElementById("orgNewRfidFormatSelect").value;
+      const btn = document.getElementById("orgAddRfidBtn");
+      if (!orgId || !rfid) return;
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch(`/api/organisations/${encodeURIComponent(orgId)}/rfids`, {
+          method: "POST",
+          headers: apiHeaders(true),
+          body: JSON.stringify({ rfid, rfid_format }),
+        });
+        const data = await res.json();
+        if (checkSessionExpired(res, data)) return;
+        if (!res.ok || !data.ok) {
+          setModalAlert(data.error || tr("msg_network_error"), "err");
+          return;
+        }
+        document.getElementById("orgNewRfidInput").value = "";
+        setModalAlert(data.message || tr("ok_org_rfid_created"), "ok");
+        await loadOrgOverview(orgId);
+      } catch (_) {
+        setModalAlert(tr("msg_network_error"), "err");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function revokeOrgRfid(rfid) {
+      const orgId = state.orgAdminSelectedId;
+      if (!orgId || !rfid) return;
+      if (!window.confirm(tr("confirm_revoke_rfid", { rfid }))) return;
+      try {
+        const res = await fetch(`/api/organisations/${encodeURIComponent(orgId)}/rfids/${encodeURIComponent(rfid)}/revoke`, {
+          method: "PUT",
+          headers: apiHeaders(false),
+        });
+        const data = await res.json();
+        if (checkSessionExpired(res, data)) return;
+        if (!res.ok || !data.ok) {
+          setModalAlert(data.error || tr("msg_network_error"), "err");
+          return;
+        }
+        setModalAlert(data.message || tr("ok_org_rfid_revoked"), "ok");
+        await loadOrgOverview(orgId);
+      } catch (_) {
+        setModalAlert(tr("msg_network_error"), "err");
+      }
+    }
+
+    async function createOrgUser(e) {
+      e.preventDefault();
+      const orgId = state.orgAdminSelectedId;
+      const first_name = document.getElementById("orgNewUserFirst").value.trim();
+      const last_name = document.getElementById("orgNewUserLast").value.trim();
+      const email = document.getElementById("orgNewUserEmail").value.trim();
+      const mobile = document.getElementById("orgNewUserMobile").value.trim();
+      const btn = document.getElementById("orgAddUserBtn");
+      if (!orgId) return;
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch(`/api/organisations/${encodeURIComponent(orgId)}/users`, {
+          method: "POST",
+          headers: apiHeaders(true),
+          body: JSON.stringify({ first_name, last_name, email, mobile }),
+        });
+        const data = await res.json();
+        if (checkSessionExpired(res, data)) return;
+        if (!res.ok || !data.ok) {
+          setModalAlert(data.error || tr("msg_network_error"), "err");
+          return;
+        }
+        document.getElementById("orgNewUserFirst").value = "";
+        document.getElementById("orgNewUserLast").value = "";
+        document.getElementById("orgNewUserEmail").value = "";
+        document.getElementById("orgNewUserMobile").value = "";
+        setModalAlert(data.message || tr("ok_org_user_created"), "ok");
+        await loadOrgOverview(orgId);
+      } catch (_) {
+        setModalAlert(tr("msg_network_error"), "err");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     }
 
     function renderMqttState() {
@@ -3521,6 +4027,7 @@
       if (bodyEl) bodyEl.scrollTop = 0;
       renderConnectionState();
       renderMqttState();
+      renderOrgState();
       bd.classList.add("open");
       const apiPane = document.getElementById("connPaneApi");
       if (!apiPane || apiPane.style.display !== "none") {
@@ -3667,7 +4174,8 @@
     }
 
     function openPowerGraphFromFilter() {
-      const cpId = document.getElementById("cpSelect").value || null;
+      const rawCp = document.getElementById("cpSelect").value;
+      const cpId = (rawCp && rawCp !== "all") ? rawCp : null;
       const rawConn = document.getElementById("connectorSelect").value;
       const connId = rawConn && rawConn !== "all" ? Number(rawConn) : null;
       openPowerGraphModal(cpId, connId, null);
@@ -4553,6 +5061,9 @@
       if (state.isConfigured) {
         loadMetadata(true);
         loadWallboxStatus();
+        if (state.organisations && state.organisations.enabled) {
+          loadOrganisations(true, false);
+        }
       }
     });
   </script>

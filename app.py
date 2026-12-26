@@ -4,6 +4,7 @@ import os
 import re
 import secrets
 import time
+from types import SimpleNamespace
 from urllib.parse import urlparse
 from aiohttp import ClientError, ClientResponseError
 from dotenv import load_dotenv
@@ -25,6 +26,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 from chargeampscfgparser import ChargeAmpsCfgParser, DEFAULT_BASE_URL
 from chargeampsclient import Client, UNUSED_RFID_SLOT
+from chargeampsdata import RfidTagCreate, UserCreate
 from exportwriters import CsvResult, PdfResult
 from utils.auth import (
     LoginRateLimiter,
@@ -108,6 +110,9 @@ if os.getenv("TRUST_PROXY", "").lower() in ("1", "true", "yes"):
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)  # type: ignore[assignment]
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+ORG_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+RFID_TAG_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_VALID_RFID_FORMATS = ("Hex", "Dec", "ReverseDec")
 login_limiter = LoginRateLimiter(max_failures=8, window_seconds=300)
 
 PUBLIC_AUTH_PATHS = {
@@ -128,6 +133,7 @@ ADMIN_ONLY_PREFIXES = (
     "/api/config/connection",
     "/api/config/oidc",
     "/api/config/mqtt",
+    "/api/config/organisations",
     "/api/config/test",
     "/api/config/price",
     "/api/config/rfid_alias",
@@ -481,6 +487,24 @@ def _parse_date_range(start_str: str | None, end_str: str | None, lang: str) -> 
     return start_dt, end_dt
 
 
+def _is_admin() -> bool:
+    return bool(getattr(g, "current_user", None) and g.current_user.get("role") == "admin")
+
+
+def _validate_org_scope(
+    cfg: ChargeAmpsCfgParser, raw_org_id: str | None, lang: str
+) -> str | None:
+    """Validate optional organisation scope; returns None for private wallboxes."""
+    org_id = str(raw_org_id or "").strip()
+    if not org_id:
+        return None
+    if not cfg.get_organisations_config().get("enabled"):
+        raise PermissionError(translate("err_org_disabled", lang))
+    if not ORG_ID_RE.match(org_id):
+        raise ValueError(translate("err_invalid_org_id", lang))
+    return org_id
+
+
 async def _fetch_filtered_sessions(
     conn: dict,
     start_dt: datetime,
@@ -489,10 +513,59 @@ async def _fetch_filtered_sessions(
     rfid: str | None = None,
     charge_point_id: str | None = None,
     connector_id: str | int | None = None,
+    organisation_id: str | None = None,
 ):
     async with Client(
         conn["email"], conn["password"], conn["api_key"], conn["base_url"]
     ) as client:
+        rfid_clean = (rfid or "").strip()
+        if organisation_id:
+            org_cps = await client.get_organisation_chargepoints(organisation_id) or []
+            org_name = organisation_id
+            try:
+                org_obj = await client.get_organisation(organisation_id)
+                if getattr(org_obj, "name", None):
+                    org_name = str(org_obj.name)
+            except Exception:
+                pass
+
+            sessions = await client.get_organisation_chargingsessions(
+                organisation_id,
+                start_time=start_dt,
+                end_time=end_dt,
+                rfid=rfid_clean if (rfid_clean and rfid_clean.lower() != "all") else None,
+            ) or []
+
+            cp_str = str(charge_point_id or "").strip()
+            if cp_str and cp_str.lower() not in ("all", "none"):
+                sessions = [s for s in sessions if str(s.charge_point_id) == cp_str]
+                target_cp = next(
+                    (cp for cp in org_cps if str(cp.id) == cp_str),
+                    SimpleNamespace(id=cp_str, name=cp_str),
+                )
+            else:
+                target_cp = SimpleNamespace(id=organisation_id, name=org_name)
+
+            conn_str = str(connector_id).strip().lower() if connector_id is not None else "all"
+            if conn_str and conn_str not in ("all", "", "none"):
+                try:
+                    parsed_connector = int(conn_str)
+                except ValueError as exc:
+                    raise ValueError(translate("err_invalid_connector", lang)) from exc
+                if parsed_connector < 1:
+                    raise ValueError(translate("err_invalid_connector", lang))
+                sessions = [s for s in sessions if int(s.connector_id) == parsed_connector]
+
+            if rfid_clean and rfid_clean.lower() != "all":
+                sessions = [
+                    s
+                    for s in sessions
+                    if (s.rfid or "").strip().lower() == rfid_clean.lower()
+                ]
+
+            sessions.sort(key=lambda s: s.start_time.timestamp() if s.start_time else 0.0)
+            return sessions, target_cp
+
         charge_points = await client.get_chargepoints()
         if not charge_points:
             raise LookupError(translate("err_no_chargepoints", lang))
@@ -525,7 +598,6 @@ async def _fetch_filtered_sessions(
                 end_time=end_dt,
             )
 
-        rfid_clean = (rfid or "").strip()
         if rfid_clean and rfid_clean.lower() != "all":
             sessions = [
                 s
@@ -566,6 +638,7 @@ async def index():
             if price_kwh < 0:
                 return jsonify({"error": translate("err_invalid_price", lang)}), 400
 
+            org_id = _validate_org_scope(cfg, request.form.get("organisation_id"), lang)
             sessions, _ = await _fetch_filtered_sessions(
                 conn=conn,
                 start_dt=start_dt,
@@ -574,6 +647,7 @@ async def index():
                 rfid=rfid,
                 charge_point_id=request.form.get("charge_point_id"),
                 connector_id=request.form.get("connector_id"),
+                organisation_id=org_id,
             )
             raw_use_history = request.form.get("use_price_history")
             use_history = (
@@ -599,6 +673,8 @@ async def index():
                 download_name=dl_name,
                 mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 403
         except LookupError as exc:
             return jsonify({"error": str(exc)}), 404
         except ValueError as exc:
@@ -610,12 +686,14 @@ async def index():
     is_admin = bool(g.current_user and g.current_user.get("role") == "admin")
     oidc_cfg = cfg.get_oidc_config(key)
     mqtt_cfg = cfg.get_mqtt_config(key)
+    org_cfg = cfg.get_organisations_config()
     return render_template(
         "index.html",
         current_user=g.current_user,
         connection=_safe_connection_payload(conn, include_admin_details=is_admin),
         oidc=_safe_oidc_payload(oidc_cfg, include_admin_details=is_admin),
         mqtt=_safe_mqtt_payload(mqtt_cfg, include_admin_details=is_admin),
+        organisations=org_cfg,
         price_kwh=saved_price,
         price_history=cfg.get_price_history(),
         rfid_aliases=cfg.get_rfid_aliases(),
@@ -1370,6 +1448,304 @@ async def api_test_oidc_discovery():
         return jsonify({"ok": False, "error": translate("err_oidc_discovery_failed", lang)}), 502
 
 
+@app.route("/api/config/organisations", methods=["GET", "POST"])
+def api_config_organisations():
+    """Get or update opt-in Enterprise Organisations mode (admin-only)."""
+    cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg)
+    if request.method == "GET":
+        return jsonify({"ok": True, "organisations": cfg.get_organisations_config()})
+    data = _request_data()
+    enabled = bool(data.get("enabled"))
+    updated = cfg.save_organisations_config(enabled)
+    log.info("Organisations mode updated: enabled=%s", updated["enabled"])
+    return jsonify({
+        "ok": True,
+        "organisations": updated,
+        "message": translate("ok_org_saved", lang),
+    })
+
+
+@app.route("/api/organisations", methods=["GET"])
+async def api_list_organisations():
+    """List Charge Amps organisations (requires opt-in Organisations mode)."""
+    cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg)
+    if not cfg.get_organisations_config().get("enabled"):
+        return jsonify({"ok": False, "error": translate("err_org_disabled", lang)}), 403
+    key = get_or_create_encryption_key()
+    conn = cfg.get_connection_config(key)
+    if not conn["is_configured"]:
+        return jsonify({"ok": False, "error": translate("err_not_configured", lang)}), 400
+    try:
+        async with Client(
+            conn["email"], conn["password"], conn["api_key"], conn["base_url"]
+        ) as client:
+            orgs = await client.get_organisations() or []
+            return jsonify({
+                "ok": True,
+                "organisations": [
+                    {
+                        "id": str(o.id),
+                        "name": str(o.name or o.id),
+                        "description": str(o.description or ""),
+                    }
+                    for o in orgs
+                ],
+            })
+    except Exception as exc:
+        msg, status = _format_api_error(exc, lang)
+        return jsonify({"ok": False, "error": msg}), status
+
+
+@app.route("/api/organisations/<org_id>/overview", methods=["GET"])
+async def api_organisation_overview(org_id: str):
+    """Fetch stations, statuses, users, RFIDs and partner info for an organisation (admin-only)."""
+    cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg)
+    if not _is_admin():
+        return jsonify({"ok": False, "error": translate("err_forbidden_admin", lang)}), 403
+    try:
+        valid_org_id = _validate_org_scope(cfg, org_id, lang)
+        if not valid_org_id:
+            raise ValueError(translate("err_invalid_org_id", lang))
+    except PermissionError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 403
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+    key = get_or_create_encryption_key()
+    conn = cfg.get_connection_config(key)
+    if not conn["is_configured"]:
+        return jsonify({"ok": False, "error": translate("err_not_configured", lang)}), 400
+    try:
+        async with Client(
+            conn["email"], conn["password"], conn["api_key"], conn["base_url"]
+        ) as client:
+            org = await client.get_organisation(valid_org_id)
+            org_cps = await client.get_organisation_chargepoints(valid_org_id) or []
+            org_statuses = await client.get_organisation_chargepoint_statuses(valid_org_id) or []
+            org_users = await client.get_organisation_users(valid_org_id) or []
+            org_rfids = await client.get_organisation_rfids(valid_org_id) or []
+            partner_out = None
+            try:
+                partner = await client.get_organisation_partner(valid_org_id)
+                if partner is not None:
+                    partner_out = {
+                        "id": partner.id,
+                        "name": partner.name or "",
+                        "email": partner.email or "",
+                        "phone": partner.phone or "",
+                    }
+            except Exception:
+                partner_out = None
+
+            status_by_id = {str(st.id): st for st in org_statuses}
+            stations_out = []
+            online_cnt = 0
+            for cp in org_cps:
+                st = status_by_id.get(str(cp.id))
+                st_label = str(st.status or "Unknown") if st else "Unknown"
+                if st_label.lower() == "online":
+                    online_cnt += 1
+                stations_out.append({
+                    "id": str(cp.id),
+                    "name": str(cp.name or cp.id),
+                    "type": str(cp.type or ""),
+                    "status": st_label,
+                    "connectors_count": len(cp.connectors or []),
+                    "firmware_version": str(cp.firmware_version or ""),
+                })
+
+            rfids_out = [
+                {
+                    "rfid": str(r.rfid or ""),
+                    "active": bool(r.active),
+                    "rfid_dec": str(r.rfidDec or ""),
+                }
+                for r in org_rfids
+                if getattr(r, "rfid", None) and r.rfid != UNUSED_RFID_SLOT
+            ]
+            users_out = [
+                {
+                    "id": str(u.id),
+                    "first_name": str(u.firstName or ""),
+                    "last_name": str(u.lastName or ""),
+                    "email": str(u.email or ""),
+                    "user_status": str(u.userStatus or "Valid"),
+                    "rfid_count": len(u.rfidTags or []),
+                }
+                for u in org_users
+            ]
+            return jsonify({
+                "ok": True,
+                "organisation": {
+                    "id": str(org.id),
+                    "name": str(org.name or org.id),
+                    "description": str(org.description or ""),
+                },
+                "partner": partner_out,
+                "counts": {
+                    "stations": len(stations_out),
+                    "online": online_cnt,
+                    "users": len(users_out),
+                    "active_rfids": sum(1 for r in rfids_out if r["active"]),
+                    "total_rfids": len(rfids_out),
+                },
+                "stations": stations_out,
+                "users": users_out,
+                "rfids": rfids_out,
+            })
+    except Exception as exc:
+        msg, status = _format_api_error(exc, lang)
+        return jsonify({"ok": False, "error": msg}), status
+
+
+@app.route("/api/organisations/<org_id>/rfids", methods=["POST"])
+async def api_organisation_create_rfid(org_id: str):
+    """Create an RFID tag in an organisation (admin-only)."""
+    cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg)
+    if not _is_admin():
+        return jsonify({"ok": False, "error": translate("err_forbidden_admin", lang)}), 403
+    try:
+        valid_org_id = _validate_org_scope(cfg, org_id, lang)
+        if not valid_org_id:
+            raise ValueError(translate("err_invalid_org_id", lang))
+    except PermissionError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 403
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+    data = _request_data()
+    rfid_val = str(data.get("rfid") or "").strip().upper()
+    rfid_format = str(data.get("rfid_format") or "Hex").strip()
+    if not rfid_val or not RFID_TAG_RE.match(rfid_val):
+        return jsonify({"ok": False, "error": translate("err_invalid_rfid", lang)}), 400
+    if rfid_format not in _VALID_RFID_FORMATS:
+        return jsonify({"ok": False, "error": translate("err_invalid_rfid_format", lang)}), 400
+    rfid_length = (len(rfid_val) // 2) if (rfid_format == "Hex" and len(rfid_val) % 2 == 0) else len(rfid_val)
+
+    key = get_or_create_encryption_key()
+    conn = cfg.get_connection_config(key)
+    if not conn["is_configured"]:
+        return jsonify({"ok": False, "error": translate("err_not_configured", lang)}), 400
+    try:
+        async with Client(
+            conn["email"], conn["password"], conn["api_key"], conn["base_url"]
+        ) as client:
+            created = await client.create_organisation_rfid(
+                valid_org_id,
+                RfidTagCreate(rfid_length=rfid_length, rfid_format=rfid_format, rfid=rfid_val),
+            )
+            log.info("Organisation RFID created: org=%s", valid_org_id)
+            return jsonify({
+                "ok": True,
+                "tag": {
+                    "rfid": str(created.rfid or rfid_val),
+                    "active": bool(created.active),
+                    "rfid_dec": str(created.rfidDec or ""),
+                },
+                "message": translate("ok_org_rfid_created", lang),
+            }), 201
+    except Exception as exc:
+        msg, status = _format_api_error(exc, lang)
+        return jsonify({"ok": False, "error": msg}), status
+
+
+@app.route("/api/organisations/<org_id>/rfids/<rfid>/revoke", methods=["PUT"])
+async def api_organisation_revoke_rfid(org_id: str, rfid: str):
+    """Revoke an RFID tag in an organisation (admin-only)."""
+    cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg)
+    if not _is_admin():
+        return jsonify({"ok": False, "error": translate("err_forbidden_admin", lang)}), 403
+    try:
+        valid_org_id = _validate_org_scope(cfg, org_id, lang)
+        if not valid_org_id:
+            raise ValueError(translate("err_invalid_org_id", lang))
+    except PermissionError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 403
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+    clean_rfid = str(rfid or "").strip().upper()
+    if not clean_rfid or not RFID_TAG_RE.match(clean_rfid):
+        return jsonify({"ok": False, "error": translate("err_invalid_rfid", lang)}), 400
+
+    key = get_or_create_encryption_key()
+    conn = cfg.get_connection_config(key)
+    if not conn["is_configured"]:
+        return jsonify({"ok": False, "error": translate("err_not_configured", lang)}), 400
+    try:
+        async with Client(
+            conn["email"], conn["password"], conn["api_key"], conn["base_url"]
+        ) as client:
+            await client.revoke_organisation_rfid(valid_org_id, clean_rfid)
+            log.info("Organisation RFID revoked: org=%s", valid_org_id)
+            return jsonify({
+                "ok": True,
+                "message": translate("ok_org_rfid_revoked", lang),
+            })
+    except Exception as exc:
+        msg, status = _format_api_error(exc, lang)
+        return jsonify({"ok": False, "error": msg}), status
+
+
+@app.route("/api/organisations/<org_id>/users", methods=["POST"])
+async def api_organisation_create_user(org_id: str):
+    """Create a user in an organisation (admin-only)."""
+    cfg = _get_cfg()
+    lang = _resolve_request_lang(cfg)
+    if not _is_admin():
+        return jsonify({"ok": False, "error": translate("err_forbidden_admin", lang)}), 403
+    try:
+        valid_org_id = _validate_org_scope(cfg, org_id, lang)
+        if not valid_org_id:
+            raise ValueError(translate("err_invalid_org_id", lang))
+    except PermissionError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 403
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+    data = _request_data()
+    first_name = str(data.get("first_name") or "").strip()[:80]
+    last_name = str(data.get("last_name") or "").strip()[:80]
+    email = str(data.get("email") or "").strip()
+    mobile = str(data.get("mobile") or "").strip()[:40] or None
+    if not first_name or not last_name or not email or not EMAIL_RE.match(email):
+        return jsonify({"ok": False, "error": translate("err_org_user_fields_required", lang)}), 400
+
+    key = get_or_create_encryption_key()
+    conn = cfg.get_connection_config(key)
+    if not conn["is_configured"]:
+        return jsonify({"ok": False, "error": translate("err_not_configured", lang)}), 400
+    try:
+        async with Client(
+            conn["email"], conn["password"], conn["api_key"], conn["base_url"]
+        ) as client:
+            created = await client.create_organisation_user(
+                valid_org_id,
+                UserCreate(first_name=first_name, last_name=last_name, email=email, mobile=mobile),
+            )
+            log.info("Organisation user created: org=%s", valid_org_id)
+            return jsonify({
+                "ok": True,
+                "user": {
+                    "id": str(created.id),
+                    "first_name": str(created.firstName or first_name),
+                    "last_name": str(created.lastName or last_name),
+                    "email": str(created.email or email),
+                    "user_status": str(created.userStatus or "New"),
+                    "rfid_count": len(created.rfidTags or []),
+                },
+                "message": translate("ok_org_user_created", lang),
+            }), 201
+    except Exception as exc:
+        msg, status = _format_api_error(exc, lang)
+        return jsonify({"ok": False, "error": msg}), status
+
+
 @app.route("/api/config/rfid_alias", methods=["POST"])
 def api_save_rfid_alias():
     data = _request_data()
@@ -1570,9 +1946,58 @@ async def api_wallbox_status():
 
     requested_cp_id = (data.get("charge_point_id") or "").strip()
     try:
+        org_id = _validate_org_scope(cfg, data.get("organisation_id"), lang)
+    except PermissionError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 403
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+
+    try:
         async with Client(
             conn["email"], conn["password"], conn["api_key"], conn["base_url"]
         ) as client:
+            if org_id:
+                org_cps = await client.get_organisation_chargepoints(org_id) or []
+                if not org_cps:
+                    return jsonify({"ok": True, "stations": []})
+                org_statuses = await client.get_organisation_chargepoint_statuses(org_id) or []
+                status_by_id = {str(st.id): st for st in org_statuses}
+                targets = [
+                    cp for cp in org_cps
+                    if not requested_cp_id
+                    or requested_cp_id.lower() == "all"
+                    or str(cp.id) == requested_cp_id
+                ] or [org_cps[0]]
+                stations = []
+                for cp in targets:
+                    cp_status = status_by_id.get(str(cp.id))
+                    connectors_out = []
+                    station_power_kw = 0.0
+                    for cs in (cp_status.connector_statuses if cp_status else None) or []:
+                        m = extract_connector_power_metrics(cs)
+                        power_kw = round(m["power_kw"], 2)
+                        station_power_kw += power_kw
+                        connectors_out.append({
+                            "connector_id": m["connector_id"],
+                            "status": m["status"],
+                            "power_kw": power_kw,
+                            "l1_kw": round(m["l1_kw"], 2),
+                            "l2_kw": round(m["l2_kw"], 2),
+                            "l3_kw": round(m["l3_kw"], 2),
+                            "phases": m["phases"],
+                            "session_kwh": m["session_kwh"],
+                            "start_time": cs.start_time.isoformat() if cs.start_time else None,
+                        })
+                    stations.append({
+                        "id": cp.id,
+                        "name": cp.name or cp.id,
+                        "type": cp.type,
+                        "status": (cp_status.status if cp_status else None) or "Unknown",
+                        "total_power_kw": round(station_power_kw, 2),
+                        "connectors": connectors_out,
+                    })
+                return jsonify({"ok": True, "stations": stations})
+
             charge_points = await client.get_chargepoints()
             if not charge_points:
                 return jsonify({"ok": True, "stations": []})
@@ -1754,10 +2179,40 @@ async def api_metadata():
     if not conn["is_configured"]:
         return jsonify({"error": translate("err_not_configured", lang)}), 400
 
+    data = _request_data()
+    try:
+        org_id = _validate_org_scope(cfg, data.get("organisation_id"), lang)
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 403
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
     try:
         async with Client(
             conn["email"], conn["password"], conn["api_key"], conn["base_url"]
         ) as client:
+            if org_id:
+                org_cps = await client.get_organisation_chargepoints(org_id) or []
+                cp_payload = [
+                    {
+                        "id": cp.id,
+                        "name": cp.name or cp.id,
+                        "type": cp.type,
+                        "connectors": [c.connector_id for c in (cp.connectors or [])],
+                    }
+                    for cp in org_cps
+                ]
+                all_tags = []
+                try:
+                    org_rfids = await client.get_organisation_rfids(org_id) or []
+                    for tag_obj in org_rfids:
+                        tag = getattr(tag_obj, "rfid", None)
+                        if tag and tag != UNUSED_RFID_SLOT and tag not in all_tags:
+                            all_tags.append(tag)
+                except Exception:
+                    pass
+                return jsonify({"chargepoints": cp_payload, "tags": all_tags})
+
             charge_points = await client.get_chargepoints()
             if not charge_points:
                 return jsonify({"chargepoints": [], "tags": []})
@@ -1819,6 +2274,7 @@ async def api_sessions():
         return jsonify({"error": translate("err_not_configured", lang)}), 400
 
     try:
+        org_id = _validate_org_scope(cfg, data.get("organisation_id"), lang)
         start_dt, end_dt = _parse_date_range(
             data.get("start_date"), data.get("end_date"), lang
         )
@@ -1830,6 +2286,7 @@ async def api_sessions():
             rfid=data.get("rfid"),
             charge_point_id=data.get("charge_point_id"),
             connector_id=data.get("connector_id"),
+            organisation_id=org_id,
         )
         price_history = cfg.get_price_history()
         default_rate = cfg.get_price_kwh() or 0.0
@@ -1861,6 +2318,8 @@ async def api_sessions():
             "price_history": price_history,
             "sessions": items,
         })
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 403
     except LookupError as exc:
         return jsonify({"error": str(exc)}), 404
     except ValueError as exc:
@@ -1881,6 +2340,7 @@ async def _run_export(fmt: str):
         return jsonify({"error": translate("err_not_configured", lang)}), 400
 
     try:
+        org_id = _validate_org_scope(cfg, data.get("organisation_id"), lang)
         start_dt, end_dt = _parse_date_range(
             data.get("start_date"), data.get("end_date"), lang
         )
@@ -1919,6 +2379,7 @@ async def _run_export(fmt: str):
             rfid=data.get("rfid"),
             charge_point_id=data.get("charge_point_id"),
             connector_id=data.get("connector_id"),
+            organisation_id=org_id,
         )
         aliases = cfg.get_rfid_aliases()
         log.info(
@@ -1979,6 +2440,8 @@ async def _run_export(fmt: str):
             download_name=build_export_filename(prefix, start_dt, end_dt, "xlsx", rfid_suffix),
             mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 403
     except LookupError as exc:
         return jsonify({"error": str(exc)}), 404
     except ValueError as exc:
