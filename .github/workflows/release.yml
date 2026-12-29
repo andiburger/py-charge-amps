@@ -17,6 +17,13 @@ on:
         default: false
         type: boolean
 
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
@@ -36,7 +43,10 @@ jobs:
           cache: "pip"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt coverage
+        run: pip install -r requirements.txt coverage pip-audit
+
+      - name: Audit Python dependencies
+        run: pip-audit -r requirements.txt --progress-spinner off
 
       - name: Run unit tests with coverage
         run: |

@@ -1,0 +1,33 @@
+name: Feature Request
+description: Suggest a new feature or enhancement for py-charge-amps
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Web UI / Dashboard
+        - Home Assistant MQTT
+        - Reports & Exports (Excel / PDF / CSV)
+        - Power Curves & Telemetry (SQLite)
+        - Charge Amps API / Enterprise Organisations
+        - Authentication (Passkeys / OIDC)
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What problem would this feature solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe how you envision this working.
+    validations:
+      required: true

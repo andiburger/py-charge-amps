@@ -7,7 +7,7 @@ services:
     ports:
       - "5000:5000"
     volumes:
-      - ./config:/data  # persists cfg.ini, users.json, and .env
+      - ./config:/data  # persists cfg.ini, users.json, power_telemetry.db, and .env
     environment:
       - ENV_PATH=/data/.env
       - CFG_PATH=/data/cfg.ini
@@ -35,6 +35,14 @@ services:
       # - MQTT_DISCOVERY_PREFIX=homeassistant
       # - MQTT_BASE_TOPIC=chargeamps
       # - MQTT_POLL_INTERVAL=30
+      # - MQTT_CLIENT_ID=py-charge-amps
+      # Optional: opt-in Enterprise Organisations mode (disabled by default; zero impact on private wallboxes)
+      # - ORG_ENABLED=false
+      # Optional: maximum completed sessions retained in power_telemetry.db (SQLite WAL)
+      # - TELEMETRY_MAX_SESSIONS=2000
+      # Optional: protect the web UI with an additional HTTP Basic Auth wall
+      # - APP_USERNAME=admin
+      # - APP_PASSWORD=change-me
     healthcheck:
       test: ["CMD", "python", "-c", "import os, ssl, urllib.request; s = 'https' if os.getenv('TLS_CERT_FILE') else 'http'; ctx = ssl._create_unverified_context() if s == 'https' else None; urllib.request.urlopen(f'{s}://127.0.0.1:5000/healthz', timeout=3, context=ctx)"]
       interval: 30s

@@ -1,0 +1,55 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in py-charge-amps
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version / Docker Tag
+      placeholder: e.g. v1.13.0 or main (commit SHA)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment Environment
+      options:
+        - Docker (Raspberry Pi / arm64)
+        - Docker (x86_64 / amd64)
+        - Local Python (macOS / Linux)
+        - Behind Reverse Proxy / Cloudflare Tunnel
+    validations:
+      required: true
+
+  - type: input
+    id: wallbox
+    attributes:
+      label: Charge Amps Wallbox Model
+      placeholder: e.g. Halo, Aura, Dawn, Luna
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Go to ...
+        2. Click ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs (redacted)
+      description: Paste relevant output from `docker logs py-charge-amps` (remove any personal emails/secrets).
+      render: text
