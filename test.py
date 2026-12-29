@@ -94,7 +94,10 @@ from utils.mqtt_ha import (
     test_mqtt_connection,
 )
 from utils.power_telemetry import (
+    MAX_STORED_SESSIONS,
     PowerTelemetryStore,
+    STALE_ACTIVE_SESSION_SECONDS,
+    _BackgroundTelemetryPoller,
     _downsample_points,
     extract_connector_power_metrics,
     poll_telemetry_once,
@@ -2617,7 +2620,7 @@ class TestPowerTelemetryAndCurveEndpoint(unittest.TestCase):
         self.env_file = os.path.join(self.tmpdir.name, ".env")
         self.cfg_file = os.path.join(self.tmpdir.name, "cfg.ini")
         self.users_file = os.path.join(self.tmpdir.name, "users.json")
-        self.telemetry_file = os.path.join(self.tmpdir.name, "power_telemetry.json")
+        self.telemetry_file = os.path.join(self.tmpdir.name, "power_telemetry.db")
         self.env_patcher = patch.dict(
             os.environ,
             {
@@ -2644,7 +2647,7 @@ class TestPowerTelemetryAndCurveEndpoint(unittest.TestCase):
     def test_telemetry_store_lifecycle_downsampling_and_poller(self):
         self.assertEqual(resolve_telemetry_path(), self.telemetry_file)
         with patch.dict(os.environ, {"TELEMETRY_PATH": ""}):
-            self.assertTrue(resolve_telemetry_path(self.cfg_file).endswith("power_telemetry.json"))
+            self.assertTrue(resolve_telemetry_path(self.cfg_file).endswith("power_telemetry.db"))
 
         store = PowerTelemetryStore(self.telemetry_file)
 
@@ -2898,6 +2901,254 @@ class TestPowerTelemetryAndCurveEndpoint(unittest.TestCase):
             )
         )
 
+    def test_sqlite_wal_migration_stale_active_recovery_and_pruning(self):
+        import sqlite3
+
+        # Default multi-year retention limit is > 40
+        self.assertGreaterEqual(MAX_STORED_SESSIONS, 1000)
+
+        # 1. Legacy JSON auto-migration when passing a `.json` path
+        legacy_dir = os.path.join(self.tmpdir.name, "legacy")
+        os.makedirs(legacy_dir, exist_ok=True)
+        legacy_json = os.path.join(legacy_dir, "power_telemetry.json")
+        with open(legacy_json, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "version": 1,
+                    "sessions": [
+                        {
+                            "key": "CP-1:1:sid:777",
+                            "charge_point_id": "CP-1",
+                            "charge_point_name": "Zuhause",
+                            "connector_id": 1,
+                            "session_id": "777",
+                            "rfid": "04A1B2C3",
+                            "active": False,
+                            "start_time": "2026-12-01T10:00:00+00:00",
+                            "end_time": "2026-12-01T11:00:00+00:00",
+                            "updated_at": "2026-12-01T11:00:00+00:00",
+                            "peak_kw": 11.0,
+                            "max_kwh": 11.0,
+                            "phases": 3,
+                            "points": [
+                                {"ts": "2026-12-01T10:00:00+00:00", "kw": 11.0, "l1": 3.67, "l2": 3.67, "l3": 3.66, "kwh": 0.0, "st": "Charging"},
+                                {"ts": "2026-12-01T11:00:00+00:00", "kw": 0.0, "l1": 0.0, "l2": 0.0, "l3": 0.0, "kwh": 11.0, "st": "Available"},
+                            ],
+                        }
+                    ],
+                },
+                fh,
+            )
+        migrated_store = PowerTelemetryStore(legacy_json)
+        self.assertTrue(migrated_store.path.endswith("power_telemetry.db"))
+        sessions = migrated_store.build_sessions_payload("CP-1")
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0]["session_id"], "777")
+        self.assertTrue(sessions[0]["has_phase_data"])
+        self.assertEqual(len(sessions[0]["points"]), 2)
+        self.assertFalse(os.path.exists(legacy_json))
+        self.assertTrue(os.path.exists(f"{legacy_json}.migrated"))
+
+        # Verify WAL mode & 0600 file permissions
+        mode = stat.S_IMODE(os.stat(migrated_store.path).st_mode)
+        self.assertEqual(mode, 0o600)
+        db_conn = sqlite3.connect(migrated_store.path)
+        try:
+            self.assertEqual(db_conn.execute("PRAGMA journal_mode;").fetchone()[0].lower(), "wal")
+        finally:
+            db_conn.close()
+
+        # 2. Corrupt legacy JSON is moved aside cleanly without crashing
+        corrupt_dir = os.path.join(self.tmpdir.name, "corrupt_legacy")
+        os.makedirs(corrupt_dir, exist_ok=True)
+        corrupt_json = os.path.join(corrupt_dir, "power_telemetry.json")
+        with open(corrupt_json, "w", encoding="utf-8") as fh:
+            fh.write("{not-valid-json")
+        c_store = PowerTelemetryStore(corrupt_json)
+        self.assertEqual(c_store.build_sessions_payload("CP-1"), [])
+        self.assertTrue(os.path.exists(f"{corrupt_json}.corrupt"))
+
+        # 3. Stale active session (> 72h without updates) is automatically closed
+        base_dt = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+        st_store = PowerTelemetryStore(os.path.join(self.tmpdir.name, "stale.db"))
+        active_st = ChargePointStatus(
+            id="CP-1",
+            status="Online",
+            connector_statuses=[
+                ChargePointConnectorStatus(
+                    charge_point_id="CP-1",
+                    connector_id=1,
+                    total_consumption_kwh=5.0,
+                    status="Charging",
+                    measurements=[ChargePointMeasurement("L1", 16.0, 230.0)],
+                    start_time=base_dt,
+                    session_id=900,
+                )
+            ],
+        )
+        idle_st = ChargePointStatus(
+            id="CP-1",
+            status="Online",
+            connector_statuses=[
+                ChargePointConnectorStatus(
+                    charge_point_id="CP-1",
+                    connector_id=1,
+                    total_consumption_kwh=0.0,
+                    status="Available",
+                )
+            ],
+        )
+        self.assertTrue(st_store.record_chargepoint_status("CP-1", "Home", active_st, now=base_dt))
+        self.assertTrue(st_store.build_sessions_payload("CP-1")[0]["active"])
+        later_dt = base_dt + timedelta(seconds=STALE_ACTIVE_SESSION_SECONDS + 60)
+        st_store.record_chargepoint_status("CP-1", "Home", idle_st, now=later_dt)
+        closed = st_store.build_sessions_payload("CP-1")[0]
+        self.assertFalse(closed["active"])
+
+        # 4. Completed session pruning respects max_sessions and cascades sample deletion
+        pruned_db = os.path.join(self.tmpdir.name, "pruned.db")
+        pr_store = PowerTelemetryStore(pruned_db, max_sessions=10)
+        for i in range(14):
+            s_t = base_dt + timedelta(hours=i * 3)
+            ch_st = ChargePointStatus(
+                id="CP-1",
+                status="Online",
+                connector_statuses=[
+                    ChargePointConnectorStatus(
+                        charge_point_id="CP-1",
+                        connector_id=1,
+                        total_consumption_kwh=2.0,
+                        status="Charging",
+                        measurements=[ChargePointMeasurement("L1", 10.0, 230.0)],
+                        start_time=s_t,
+                        session_id=1000 + i,
+                    )
+                ],
+            )
+            pr_store.record_chargepoint_status("CP-1", "Home", ch_st, now=s_t + timedelta(minutes=1))
+            pr_store.record_chargepoint_status("CP-1", "Home", idle_st, now=s_t + timedelta(minutes=30))
+        db_conn = sqlite3.connect(pruned_db)
+        try:
+            sess_cnt = db_conn.execute("SELECT COUNT(*) FROM telemetry_sessions").fetchone()[0]
+            orphan_cnt = db_conn.execute(
+                "SELECT COUNT(*) FROM telemetry_samples WHERE session_row_id NOT IN (SELECT id FROM telemetry_sessions)"
+            ).fetchone()[0]
+        finally:
+            db_conn.close()
+        self.assertEqual(sess_cnt, 10)
+        self.assertEqual(orphan_cnt, 0)
+
+        # 5. Per-session SQLite downsampling when sample_count > MAX_POINTS_PER_SESSION
+        compact_db = os.path.join(self.tmpdir.name, "compact.db")
+        with patch("utils.power_telemetry.MAX_POINTS_PER_SESSION", 6):
+            cp_store = PowerTelemetryStore(compact_db)
+            for idx in range(10):
+                t_sample = base_dt + timedelta(minutes=idx * 2)
+                kw_cur = 32.0 if idx == 4 else 16.0
+                st_sample = ChargePointStatus(
+                    id="CP-1",
+                    status="Online",
+                    connector_statuses=[
+                        ChargePointConnectorStatus(
+                            charge_point_id="CP-1",
+                            connector_id=1,
+                            total_consumption_kwh=float(idx),
+                            status="Charging",
+                            measurements=[ChargePointMeasurement("L1", kw_cur, 230.0)],
+                            start_time=base_dt,
+                            session_id=2000,
+                        )
+                    ],
+                )
+                cp_store.record_chargepoint_status("CP-1", "Home", st_sample, now=t_sample)
+        compacted_sess = cp_store.build_sessions_payload("CP-1")[0]
+        self.assertLessEqual(len(compacted_sess["points"]), 6)
+        self.assertAlmostEqual(compacted_sess["peak_kw"], 7.36)
+
+        # 6. Corrupted SQLite DB recovers cleanly and accepts fresh recordings
+        with open(pruned_db, "wb") as fh:
+            fh.write(b"not a sqlite database file")
+        self.assertEqual(pr_store.build_sessions_payload("CP-1"), [])
+        self.assertTrue(pr_store.record_chargepoint_status("CP-1", "Home", active_st, now=base_dt))
+        self.assertEqual(len(pr_store.build_sessions_payload("CP-1")), 1)
+
+    def test_background_poller_persistent_session_401_retry_and_mqtt_handoff(self):
+        cfg = ChargeAmpsCfgParser(self.cfg_file)
+        key = flask_app.get_or_create_encryption_key(self.env_file)
+        cfg.save_connection_config("ev@example.com", "pw", "api-key-1", "https://eapi.charge.space", key=key)
+
+        cp = ChargePoint(
+            id="CP-1",
+            name="Home",
+            password="x",
+            type="Halo",
+            is_loadbalanced=False,
+            firmware_version="1.0",
+            hardware_version="1.0",
+            connectors=[ChargePointConnector("CP-1", 1, "Charger")],
+        )
+        cp_status = ChargePointStatus(
+            id="CP-1",
+            status="Online",
+            connector_statuses=[
+                ChargePointConnectorStatus(
+                    charge_point_id="CP-1",
+                    connector_id=1,
+                    total_consumption_kwh=1.5,
+                    status="Charging",
+                    measurements=[ChargePointMeasurement("L1", 16.0, 230.0)],
+                    start_time=datetime(2026, 12, 29, 10, 0, tzinfo=timezone.utc),
+                    session_id=42,
+                )
+            ],
+        )
+
+        api_inst = MagicMock()
+        api_inst.init_session = AsyncMock(return_value=None)
+        api_inst.close_session = AsyncMock(return_value=None)
+        api_inst.get_chargepoints = AsyncMock(return_value=[cp])
+        api_inst.get_chargepoint_status = AsyncMock(return_value=cp_status)
+        mock_cls = MagicMock(return_value=api_inst)
+        mqtt_active = {"flag": False}
+
+        poller = _BackgroundTelemetryPoller(
+            flask_app._get_cfg,
+            flask_app.get_or_create_encryption_key,
+            flask_app._get_telemetry_store,
+            mock_cls,
+            skip_when_fn=lambda: mqtt_active["flag"],
+        )
+
+        async def _exercise():
+            # Poll 1 & 2 reuse a single authenticated Client session
+            self.assertTrue(await poller.poll_step())
+            self.assertTrue(await poller.poll_step())
+            self.assertEqual(mock_cls.call_count, 1)
+            self.assertEqual(api_inst.init_session.await_count, 1)
+
+            # HTTP 401 triggers close + 1x re-auth retry and succeeds
+            api_inst.get_chargepoint_status = AsyncMock(
+                side_effect=[_make_http_error(401, "expired"), cp_status]
+            )
+            self.assertTrue(await poller.poll_step())
+            self.assertEqual(api_inst.close_session.await_count, 1)
+            self.assertEqual(api_inst.init_session.await_count, 2)
+
+            # Credential change forces fresh session
+            cfg.save_connection_config("new@example.com", "pw2", "api-key-2", "https://eapi.charge.space", key=key)
+            api_inst.get_chargepoint_status = AsyncMock(return_value=cp_status)
+            self.assertTrue(await poller.poll_step())
+            self.assertEqual(api_inst.close_session.await_count, 2)
+            self.assertEqual(api_inst.init_session.await_count, 3)
+
+            # When MQTT takes over, poller immediately closes persistent client and skips polling
+            mqtt_active["flag"] = True
+            self.assertFalse(await poller.poll_step())
+            self.assertEqual(api_inst.close_session.await_count, 3)
+            self.assertIsNone(poller._client)
+
+        asyncio.run(_exercise())
+
     @patch("app.Client")
     def test_api_power_curve_endpoint_and_poller_configured(self, mock_client_cls):
         # Unconfigured -> 400
@@ -3044,7 +3295,7 @@ class TestMqttHomeAssistantIntegration(unittest.TestCase):
         self.env_file = os.path.join(self.tmpdir.name, ".env")
         self.cfg_file = os.path.join(self.tmpdir.name, "cfg.ini")
         self.users_file = os.path.join(self.tmpdir.name, "users.json")
-        self.telemetry_file = os.path.join(self.tmpdir.name, "power_telemetry.json")
+        self.telemetry_file = os.path.join(self.tmpdir.name, "power_telemetry.db")
         self.env_patcher = patch.dict(
             os.environ,
             {
@@ -3802,7 +4053,7 @@ class TestTariffHistoryAndRfidMqttSensors(unittest.TestCase):
         self.env_file = os.path.join(self.tmpdir.name, ".env")
         self.cfg_file = os.path.join(self.tmpdir.name, "cfg.ini")
         self.users_file = os.path.join(self.tmpdir.name, "users.json")
-        self.telemetry_file = os.path.join(self.tmpdir.name, "power_telemetry.json")
+        self.telemetry_file = os.path.join(self.tmpdir.name, "power_telemetry.db")
         self.env_patcher = patch.dict(
             os.environ,
             {
@@ -4846,6 +5097,84 @@ class TestTariffHistoryAndRfidMqttSensors(unittest.TestCase):
                 self.client.post("/api/organisations/org-1/users", json={"first_name": "A", "last_name": "B", "email": "a@b.de"}).status_code,
                 403,
             )
+
+    def test_mqtt_instant_price_publish_without_cloud_wait(self):
+        cfg = ChargeAmpsCfgParser(self.cfg_file)
+        key = flask_app.get_or_create_encryption_key(self.env_file)
+        cfg.save_connection_config("ev@example.com", "pw", "api-1234", "https://eapi.charge.space", key=key)
+        cfg.save_price_kwh("28.0")
+        cfg.save_rfid_alias("04A1B2C3", "Enyaq")
+        cfg.save_mqtt_config(enabled=True, host="broker.local", key=key)
+
+        cp, cp_settings, c_settings, cp_status, schedules = TestMqttHomeAssistantIntegration._make_sample_hardware(self)
+        now_utc = datetime.now(timezone.utc)
+        month_sess = ChargingSession(
+            id=801,
+            charge_point_id=cp.id,
+            connector_id=1,
+            user_id="u1",
+            rfid="04A1B2C3",
+            rfidDec="1",
+            rfidDecReverse="1",
+            organisationId=None,
+            session_type="ThreePhase",
+            total_consumption_kwh=10.0,
+            externalTransactionId=None,
+            externalId=None,
+            start_time=now_utc - timedelta(hours=2),
+            end_time=now_utc - timedelta(hours=1),
+        )
+
+        api_inst = MagicMock()
+        api_inst.__aenter__ = AsyncMock(return_value=api_inst)
+        api_inst.__aexit__ = AsyncMock(return_value=None)
+        api_inst.get_chargepoints = AsyncMock(return_value=[cp])
+        api_inst.get_chargepoint_status = AsyncMock(return_value=cp_status)
+        api_inst.get_chargepoint_settings = AsyncMock(return_value=cp_settings)
+        api_inst.get_chargepoint_connector_settings = AsyncMock(side_effect=lambda _cp, cid: c_settings[cid])
+        api_inst.get_chargepoint_override_statuses = AsyncMock(return_value=[])
+        api_inst.get_chargepoint_schedules = AsyncMock(return_value=schedules)
+        api_inst.get_chargingsessions = AsyncMock(return_value=[month_sess])
+
+        bridge = ChargeAmpsMqttBridge(
+            flask_app._get_cfg,
+            flask_app.get_or_create_encryption_key,
+            flask_app._get_telemetry_store,
+            MagicMock(return_value=api_inst),
+        )
+        # Disconnected without publish override -> safe no-op returning 0
+        self.assertEqual(bridge.publish_price_update(), 0)
+
+        published: list[tuple[str, str, bool]] = []
+        pub = lambda t, p, r=False: published.append((t, p, r))
+        asyncio.run(bridge.poll_and_publish_once(mqtt_publish_fn=pub))
+
+        # Reset API call counters and update price -> immediate retained MQTT publish with 0 Cloud calls
+        api_inst.get_chargepoints.reset_mock()
+        api_inst.get_chargepoint_status.reset_mock()
+        published.clear()
+        cfg.save_price_kwh("34.5")
+        updated = bridge.publish_price_update(mqtt_publish_fn=pub)
+        self.assertEqual(updated, 1)
+        self.assertEqual(api_inst.get_chargepoints.await_count, 0)
+        self.assertEqual(api_inst.get_chargepoint_status.await_count, 0)
+
+        st_pub = json.loads(next(p for t, p, r in published if t == "chargeamps/ca-12345/state" and r))
+        self.assertAlmostEqual(st_pub["price_eur_kwh"], 0.345)
+        c1_pub = json.loads(next(p for t, p, r in published if t == "chargeamps/ca-12345/connector/1/state" and r))
+        self.assertAlmostEqual(c1_pub["session_cost_eur"], round(c1_pub["session_kwh"] * 0.345, 2))
+        rfid_pub = json.loads(next(p for t, p, r in published if t == "chargeamps/ca-12345/rfid/04a1b2c3/state" and r))
+        self.assertAlmostEqual(rfid_pub["month_cost_eur"], 3.45)
+
+        # Verify all price/tariff API routes trigger instant MQTT publish
+        with patch.object(flask_app.mqtt_bridge, "publish_price_update") as mock_pub:
+            self.assertEqual(self.client.post("/api/config/price", json={"price_kwh": "31.0"}).status_code, 200)
+            self.assertEqual(
+                self.client.post("/api/config/price-history", json={"effective_date": "2026-01-01", "price_kwh": "29.0"}).status_code,
+                200,
+            )
+            self.assertEqual(self.client.delete("/api/config/price-history/2026-01-01").status_code, 200)
+            self.assertEqual(mock_pub.call_count, 3)
 
 
 if __name__ == "__main__":

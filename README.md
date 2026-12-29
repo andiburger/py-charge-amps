@@ -18,7 +18,7 @@ A modern Flask web application for querying, live wallbox monitoring & power cur
   - **Historical Electricity Tariffs (`[PRICE_HISTORY]`):** Define effective-date tariffs (`YYYY-MM-DD → ct/kWh`) applied automatically per session across live preview, monthly charts, Excel (per row in column F), PDF (noting multi-tariff ranges), CSV exports, and Home Assistant MQTT cost sensors — with a toggle to override using a single flat rate
 - **Interactive Charging Power Curves & 24/7 Telemetry:**
   - Click the **Live Wallbox Status Strip**, connector pills, or any session row's chart button to open an interactive SVG charging power curve (`kW` over time) with touch/pointer inspection
-  - Supports optional per-phase **`L1–L3`** overlay, separates active charging duration from overnight parked idle time (`0 kW`), and persists bounded telemetry curves in `power_telemetry.json`
+  - Supports optional per-phase **`L1–L3`** overlay, separates active charging duration from overnight parked idle time (`0 kW`), and persists multi-year telemetry curves in an embedded SQLite WAL database (`power_telemetry.db`, with automatic one-time migration from legacy `power_telemetry.json`)
 - **Home Assistant MQTT Auto-Discovery:** Built-in, live-toggleable bridge exposing Charge Amps EAPI v5 sensors, interactive controls (Downlight, LED Ring, locks, modes, current limits, selectable **Remote Start RFID**, controllable **CAPI schedule switches**, remote start/stop, reboot), active/last RFID & last session sensors, per-RFID monthly aggregates, `expand=settings` API-call optimization, `ownerReadOnly` safety guard, low-latency command dispatch, and offline `session_kwh` spike protection (see details below).
 - **Complete Charge Amps EAPI v5 Client & Opt-In Enterprise Organisations UI:** `chargeampsclient.py` and `chargeampsdata.py` cover the full Swagger EAPI v5 specification — including opt-in Enterprise (`/organisations/*`), Partner RFID (`/partners/{id}/rfids/*`), and user registration (`POST /auth/register`) methods. The web app also includes an **optional Organisations mode** (disabled by default via `ORG_ENABLED=false` with zero visual, functional, or API-call impact on private wallboxes): enable it under **⚙️ Connection & API → 🏢 Organisations** to unlock a **Scope** switcher on the dashboard (fleet-wide or per-station previews, charts, and Excel/PDF/CSV exports) plus an admin management panel (KPI summary, partner info, RFID tag create/revoke, organisation user creation, and station overview).
 - **Hardened Security & Reliability:**
@@ -57,7 +57,7 @@ A modern Flask web application for querying, live wallbox monitoring & power cur
        ports:
          - "5000:5000"
        volumes:
-         - ./config:/data  # persists cfg.ini, users.json, power_telemetry.json, and .env
+         - ./config:/data  # persists cfg.ini, users.json, power_telemetry.db, and .env
        environment:
          - ENV_PATH=/data/.env
          - CFG_PATH=/data/cfg.ini
@@ -99,7 +99,7 @@ A modern Flask web application for querying, live wallbox monitoring & power cur
 
 3. Open [http://localhost:5000](http://localhost:5000) in your browser.
 
-Your encrypted configuration (`cfg.ini`), user/passkey store (`users.json`), recorded power curves (`power_telemetry.json`), and encryption key (`.env`) are persisted in `./config`.
+Your encrypted configuration (`cfg.ini`), user/passkey store (`users.json`), recorded power curves (`power_telemetry.db` — SQLite WAL, auto-migrated from `power_telemetry.json`), and encryption key (`.env`) are persisted in `./config`.
 
 ### Run Directly with `docker run`
 
@@ -172,6 +172,7 @@ hypercorn app:app --bind 0.0.0.0:5000
   - Runs a continuous `asyncio` worker loop with a persistent authenticated Charge Amps API session (transparent 1× retry on HTTP `401`, explicit `aiohttp` response release), cached station/connector settings, and **immediate retained MQTT state updates** right after `PUT` succeeds — control commands execute instantly regardless of `poll_interval`
   - **Offline / Reboot Spike Guard:** Preserves the last known `session_kwh` across transient Cloud failures, station `Offline` reports with empty `connectorStatuses`, `null` energy values, or idle `0.0` glitches, resetting only on a genuine new session (preventing false double-counts in Home Assistant `total_increasing` Energy Dashboard statistics)
   - **Reduced Cloud API Traffic (`expand=settings`):** Fetches `installationCurrent` via `/settings` on the first poll, then switches to a single `GET /api/v5/chargepoints/{id}?expand=settings` call per poll instead of separate station/connector `/settings` requests (with automatic fallback to `/settings` on errors)
+  - **Instant Price Sync for HA Energy Dashboard:** Saving a default electricity price or tariff-history entry publishes the updated `sensor.<station>_electricity_price` (`EUR/kWh`) plus recalculated session/monthly cost sensors immediately via retained MQTT (zero Cloud API wait) — link that entity directly in the Home Assistant Energy Dashboard as the current price entity
   - **Deduplicated Cloud Polling:** The background power telemetry sampler automatically pauses its own API requests while the MQTT bridge is connected and actively syncing
 - **Configuration:** Enable and configure directly in **⚙️ Connection & API → 🏠 Home Assistant (MQTT)** (password stored Fernet-encrypted in `cfg.ini`) or via environment variables (`MQTT_ENABLED`, `MQTT_HOST`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TLS`, `MQTT_DISCOVERY_PREFIX`, `MQTT_BASE_TOPIC`, `MQTT_POLL_INTERVAL`, `MQTT_CLIENT_ID`). Setting `MQTT_ENABLED=false` disables MQTT regardless of UI settings.
 

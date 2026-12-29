@@ -1786,6 +1786,7 @@ def api_save_price():
     raw_price = data.get("price_kwh")
     try:
         saved = cfg.save_price_kwh(raw_price)
+        mqtt_bridge.publish_price_update()
         mqtt_bridge.trigger_sync()
         log.info("Electricity price saved: %.4f ct/kWh", saved)
         return jsonify({
@@ -1806,6 +1807,7 @@ def api_save_price_history():
     raw_price = data.get("price_kwh")
     try:
         history = cfg.save_price_history_entry(eff_date, raw_price)
+        mqtt_bridge.publish_price_update()
         mqtt_bridge.trigger_sync()
         log.info("Tariff history entry saved: %s", eff_date)
         return jsonify({
@@ -1825,6 +1827,7 @@ def api_delete_price_history(effective_date: str):
     lang = _resolve_request_lang(cfg)
     try:
         history = cfg.delete_price_history_entry(effective_date)
+        mqtt_bridge.publish_price_update()
         mqtt_bridge.trigger_sync()
         log.info("Tariff history entry deleted: %s", effective_date)
         return jsonify({
@@ -2522,6 +2525,7 @@ def generate_cfg():
     )
     if price_raw:
         cfg.save_price_kwh(price_raw)
+        mqtt_bridge.publish_price_update()
     mqtt_bridge.trigger_sync()
 
     return render_template(

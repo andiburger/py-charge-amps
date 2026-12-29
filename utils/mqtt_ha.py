@@ -1242,6 +1242,77 @@ class ChargeAmpsMqttBridge:
                 self._last_sessions_fetch_mono.clear()
         self._signal_wakeup()
 
+    def publish_price_update(
+        self,
+        mqtt_publish_fn: Callable[[str, str, bool], None] | None = None,
+    ) -> int:
+        """Immediately publish updated electricity price & dependent cost sensors without any Cloud API call."""
+        if mqtt_publish_fn is None:
+            with self._state_lock:
+                ready = bool(self._connected and self._mqtt_client is not None)
+            if not ready:
+                return 0
+
+        cfg = self._cfg_getter()
+        key = self._key_getter()
+        mqtt_cfg = cfg.get_mqtt_config(key)
+        base_topic = mqtt_cfg["base_topic"].strip("/") or "chargeamps"
+        price_kwh = cfg.get_effective_price_kwh()
+        price_history = cfg.get_price_history()
+        rfid_aliases = cfg.get_rfid_aliases()
+        price_eur = round(float(price_kwh) / 100.0, 4) if price_kwh is not None else None
+
+        messages: list[tuple[str, dict[str, Any]]] = []
+        updated_stations = 0
+
+        with self._state_lock:
+            for cp_id, st in list(self._cached_station_state.items()):
+                patched = dict(st)
+                patched["price_eur_kwh"] = price_eur
+                self._cached_station_state[cp_id] = dict(patched)
+                cp_slug = _sanitize_id(cp_id)
+                messages.append((f"{base_topic}/{cp_slug}/state", patched))
+                updated_stations += 1
+
+            conn_states_by_cp: dict[str, dict[int, dict[str, Any]]] = {}
+            for (cp_id, cid), c_st in list(self._cached_connector_state.items()):
+                patched_c = dict(c_st)
+                start_dt: datetime | None = None
+                raw_start = patched_c.get("start_time")
+                if raw_start:
+                    try:
+                        start_dt = datetime.fromisoformat(str(raw_start))
+                    except ValueError:
+                        start_dt = None
+                eff_rate = _resolve_effective_rate(start_dt, price_kwh, price_history)
+                sess_kwh = float(patched_c.get("session_kwh") or 0.0)
+                patched_c["session_cost_eur"] = (
+                    round((sess_kwh * float(eff_rate)) / 100.0, 2)
+                    if eff_rate is not None
+                    else None
+                )
+                self._cached_connector_state[(cp_id, cid)] = dict(patched_c)
+                conn_states_by_cp.setdefault(cp_id, {})[cid] = patched_c
+                cp_slug = _sanitize_id(cp_id)
+                messages.append((f"{base_topic}/{cp_slug}/connector/{cid}/state", patched_c))
+
+            for cp_id, cached_sessions in list(self._cached_cloud_sessions.items()):
+                _rfid_entries, rfid_states = build_rfid_month_payloads(
+                    cloud_sessions=list(cached_sessions),
+                    rfid_aliases=rfid_aliases,
+                    price_kwh=price_kwh,
+                    price_history=price_history,
+                    connector_states=conn_states_by_cp.get(cp_id),
+                )
+                cp_slug = _sanitize_id(cp_id)
+                for rfid_slug, r_state in rfid_states.items():
+                    messages.append((f"{base_topic}/{cp_slug}/rfid/{rfid_slug}/state", r_state))
+
+        publish = mqtt_publish_fn or self._publish_with_active_client
+        for topic, payload in messages:
+            publish(topic, json.dumps(payload, separators=(",", ":")), True)
+        return updated_stations
+
     def start_if_enabled(self) -> bool:
         """Start the MQTT bridge thread if enabled & configured (disabled in unit tests)."""
         if "unittest" in sys.modules or os.getenv("PYTEST_CURRENT_TEST"):

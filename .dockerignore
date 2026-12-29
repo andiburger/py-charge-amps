@@ -8,6 +8,10 @@ __pycache__
 cfg.ini
 users.json
 power_telemetry.json
+power_telemetry.json.migrated
+power_telemetry.db
+power_telemetry.db-wal
+power_telemetry.db-shm
 *.key
 *.crt
 *.pem

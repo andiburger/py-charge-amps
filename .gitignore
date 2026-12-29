@@ -166,6 +166,10 @@ cython_debug/
 cfg.ini
 users.json
 power_telemetry.json
+power_telemetry.json.migrated
+power_telemetry.db
+power_telemetry.db-wal
+power_telemetry.db-shm
 mycfg.ini
 *.key
 *.crt
