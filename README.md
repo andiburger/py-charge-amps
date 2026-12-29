@@ -120,7 +120,7 @@ docker run -d \
 
 ### Requirements
 
-- Python **3.10+** (tested on Python 3.13)
+- Python **3.10+** (tested on Python 3.15)
 
 ### Using the Startup Script (macOS / Linux)
 
